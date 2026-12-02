@@ -61,6 +61,9 @@ import { WhatsAppView } from './components/WhatsAppView';
 import { ComposeInitialState, ComposeModal } from './components/ComposeModal';
 import {
   ConversationOrder,
+  FONT_SCALE_OPTIONS,
+  FontScaleId,
+  PreviewLinesCount,
   ReadingPaneLayout,
   SettingsModal,
 } from './components/SettingsModal';
@@ -122,6 +125,30 @@ export default function App() {
       // ignore
     }
     return 'theme';
+  });
+
+  const [fontScale, setFontScale] = useState<FontScaleId>(() => {
+    try {
+      const saved = localStorage.getItem('zeno_font_scale');
+      if (saved === 'sm' || saved === 'md' || saved === 'lg' || saved === 'xl') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'md';
+  });
+
+  const [previewLines, setPreviewLines] = useState<PreviewLinesCount>(() => {
+    try {
+      const saved = Number(localStorage.getItem('zeno_preview_lines'));
+      if (saved === 1 || saved === 2 || saved === 3 || saved === 4) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 2;
   });
 
   const [appearanceTab, setAppearanceTab] = useState<'theme' | 'font'>('theme');
@@ -200,6 +227,25 @@ export default function App() {
       // ignore
     }
   }, [themeId, fontId]);
+
+  useEffect(() => {
+    const opt = FONT_SCALE_OPTIONS.find((o) => o.id === fontScale) || FONT_SCALE_OPTIONS[1];
+    document.documentElement.style.fontSize = `${opt.percent}%`;
+    try {
+      localStorage.setItem('zeno_font_scale', fontScale);
+    } catch {
+      // ignore
+    }
+  }, [fontScale]);
+
+  const handleChangePreviewLines = (lines: PreviewLinesCount) => {
+    setPreviewLines(lines);
+    try {
+      localStorage.setItem('zeno_preview_lines', String(lines));
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -450,7 +496,7 @@ export default function App() {
       {/* Top Outlook Header Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white">
         {/* Zone 1: Uploaded Zeno Brand Logo */}
-        <div className="flex items-center whitespace-nowrap shrink-0">
+        <div className="flex shrink-0 items-center whitespace-nowrap">
           <img
             src="/assets/aistudio/Zeno_Mail_d5c66c2d.png"
             alt="Zeno"
@@ -489,7 +535,7 @@ export default function App() {
         </form>
 
         {/* Zone 3: Gemini + PWA Install + Account */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex shrink-0 items-center gap-2.5">
           <button
             type="button"
             onClick={() => setGeminiOpen((v) => !v)}
@@ -528,7 +574,6 @@ export default function App() {
                   playNotificationChime();
                   notify('Notifiche desktop Windows/macOS attivate.', 'success');
                 } else {
-                  // Enable in-app chime + banner + badge counter so alerts still work everywhere
                   setInAppAlertsEnabled(true);
                   setDesktopNotifOn(true);
                   playNotificationChime();
@@ -825,6 +870,7 @@ export default function App() {
               onChangeReadingPaneLayout={handleChangeReadingPaneLayout}
               conversationOrder={conversationOrder}
               onChangeConversationOrder={handleChangeConversationOrder}
+              previewLines={previewLines}
               onOpenCompose={handleOpenCompose}
               onScheduleFromEmail={(summary, description, attendees, extra) => {
                 setDraftEventFromMail({
@@ -1023,10 +1069,14 @@ export default function App() {
         onChangeReadingPaneLayout={handleChangeReadingPaneLayout}
         conversationOrder={conversationOrder}
         onChangeConversationOrder={handleChangeConversationOrder}
+        previewLines={previewLines}
+        onChangePreviewLines={handleChangePreviewLines}
         themeId={themeId}
         onChangeTheme={setThemeId}
         fontId={fontId}
         onChangeFont={setFontId}
+        fontScale={fontScale}
+        onChangeFontScale={setFontScale}
       />
 
       {/* Toast Notification */}
