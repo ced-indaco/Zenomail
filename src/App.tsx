@@ -238,6 +238,15 @@ export default function App() {
     }
   }, [fontScale]);
 
+  const handleChangeFontScale = (scale: FontScaleId) => {
+    setFontScale(scale);
+    try {
+      localStorage.setItem('zeno_font_scale', scale);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleChangePreviewLines = (lines: PreviewLinesCount) => {
     setPreviewLines(lines);
     try {
@@ -1076,7 +1085,7 @@ export default function App() {
         fontId={fontId}
         onChangeFont={setFontId}
         fontScale={fontScale}
-        onChangeFontScale={setFontScale}
+        onChangeFontScale={handleChangeFontScale}
       />
 
       {/* Toast Notification */}
