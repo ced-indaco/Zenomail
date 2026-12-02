@@ -299,6 +299,12 @@ export const MailView: React.FC<MailViewProps> = ({
   onNotify,
   refreshTrigger,
 }) => {
+  const folderCacheRef = useRef>(new Map());
+  const threadDetailCacheRef = useRef>(new Map());
+  const listRequestSeqRef = useRef(0);
+  const labelsFetchedAtRef = useRef(0);
+  const inlineImageUrlsRef = useRef<Record<string, string>>({});
+
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments'>('all');
@@ -329,22 +335,17 @@ export const MailView: React.FC<MailViewProps> = ({
   const [pendingMutation, setPendingMutation] = useState<PendingMailMutation | null>(null);
   const [mutating, setMutating] = useState(false);
 
-  const folderCacheRef = useRef>(new Map());
-  const threadDetailCacheRef = useRef>(new Map());
-  const listRequestSeqRef = useRef(0);
-  const labelsFetchedAtRef = useRef(0);
-  const inlineImageUrlsRef = useRef<Record<string, string>>({});
   inlineImageUrlsRef.current = inlineImageUrls;
 
   useEffect(() => {
-    folderCacheRef.current.clear();
-    threadDetailCacheRef.current.clear();
+    folderCacheRef.current?.clear();
+    threadDetailCacheRef.current?.clear();
     labelsFetchedAtRef.current = 0;
   }, [token]);
 
   useEffect(() => {
     return () => {
-      Object.values(inlineImageUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+      Object.values(inlineImageUrlsRef.current || {}).forEach((u) => URL.revokeObjectURL(u));
     };
   }, []);
 
@@ -375,7 +376,7 @@ export const MailView: React.FC<MailViewProps> = ({
       const pageToken = options?.pageToken;
       const forceRefresh = Boolean(options?.forceRefresh);
       const cacheKey = getFolderCacheKey(activeFolder, searchQuery);
-      const cached = !pageToken ? folderCacheRef.current.get(cacheKey) : undefined;
+      const cached = !pageToken ? folderCacheRef.current?.get(cacheKey) : undefined;
       const hasFreshCache =
         Boolean(cached) &&
         !forceRefresh &&
@@ -425,7 +426,7 @@ export const MailView: React.FC<MailViewProps> = ({
           setThreads((prev) => {
             const seen = new Set(prev.map((item) => item.id));
             const merged = [...prev, ...res.threads.filter((item) => !seen.has(item.id))];
-            folderCacheRef.current.set(cacheKey, {
+            folderCacheRef.current?.set(cacheKey, {
               threads: merged,
               nextPageToken: res.nextPageToken,
               fetchedAt: Date.now(),
@@ -436,7 +437,7 @@ export const MailView: React.FC<MailViewProps> = ({
         } else {
           setThreads(res.threads);
           setNextPageToken(res.nextPageToken);
-          folderCacheRef.current.set(cacheKey, {
+          folderCacheRef.current?.set(cacheKey, {
             threads: res.threads,
             nextPageToken: res.nextPageToken,
             fetchedAt: Date.now(),
@@ -477,8 +478,8 @@ export const MailView: React.FC<MailViewProps> = ({
         setThreads((prev) =>
           prev.map((t) => (t.id === threadId ? { ...t, isUnread: false } : t))
         );
-        folderCacheRef.current.forEach((entry, key) => {
-          folderCacheRef.current.set(key, {
+        folderCacheRef.current?.forEach((entry, key) => {
+          folderCacheRef.current?.set(key, {
             ...entry,
             threads: entry.threads.map((t) =>
               t.id === threadId ? { ...t, isUnread: false } : t
@@ -488,7 +489,7 @@ export const MailView: React.FC<MailViewProps> = ({
         setActiveThread((prev) => {
           if (!prev || prev.id !== threadId) return prev;
           const updated = { ...prev, isUnread: false };
-          threadDetailCacheRef.current.set(threadId, updated);
+          threadDetailCacheRef.current?.set(threadId, updated);
           return updated;
         });
         void loadLabelsAndFolders(true);
@@ -543,7 +544,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const handleSelectThread = async (summary: ThreadSummary) => {
     setSelectedThreadId(summary.id);
     setThreadSummary(null);
-    const cachedDetail = threadDetailCacheRef.current.get(summary.id);
+    const cachedDetail = threadDetailCacheRef.current?.get(summary.id);
     const initialThread = cachedDetail || summary;
     setActiveThread(initialThread);
     setExpandedMessages({ [initialThread.lastMessage.id]: true });
@@ -555,7 +556,7 @@ export const MailView: React.FC<MailViewProps> = ({
     setLoadingThread(true);
     try {
       const full = await getThread(token, summary.id);
-      threadDetailCacheRef.current.set(summary.id, full);
+      threadDetailCacheRef.current?.set(summary.id, full);
       setActiveThread((curr) => (curr?.id === summary.id ? full : curr));
       setExpandedMessages({ [full.lastMessage.id]: true });
     } catch (err) {
@@ -597,7 +598,7 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [activeFolder, labelById]);
 
   const refreshAll = async () => {
-    folderCacheRef.current.clear();
+    folderCacheRef.current?.clear();
     await Promise.all([
       loadLabelsAndFolders(true),
       loadFolderThreads({ forceRefresh: true }),
@@ -612,7 +613,7 @@ export const MailView: React.FC<MailViewProps> = ({
         setSelectedThreadId(null);
         setActiveThread(null);
       }
-      ids.forEach((id) => threadDetailCacheRef.current.delete(id));
+      ids.forEach((id) => threadDetailCacheRef.current?.delete(id));
       onNotify(`${ids.length} conversazione/i spostata/e nel Cestino.`, 'success');
       await refreshAll();
     } catch (err) {
@@ -681,8 +682,8 @@ export const MailView: React.FC<MailViewProps> = ({
       setThreads((prev) =>
         prev.map((t) => (ids.includes(t.id) ? { ...t, isUnread: !markAsRead } : t))
       );
-      folderCacheRef.current.forEach((entry, key) => {
-        folderCacheRef.current.set(key, {
+      folderCacheRef.current?.forEach((entry, key) => {
+        folderCacheRef.current?.set(key, {
           ...entry,
           threads: entry.threads.map((t) =>
             ids.includes(t.id) ? { ...t, isUnread: !markAsRead } : t
@@ -723,7 +724,7 @@ export const MailView: React.FC<MailViewProps> = ({
         await refreshAll();
         if (selectedThreadId === thread.id) {
           const updated = await getThread(token, thread.id);
-          threadDetailCacheRef.current.set(thread.id, updated);
+          threadDetailCacheRef.current?.set(thread.id, updated);
           setActiveThread(updated);
         }
       },
