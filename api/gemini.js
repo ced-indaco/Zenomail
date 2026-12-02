@@ -14,7 +14,7 @@ export default async function handler(req, res) {
       contents,
       systemInstruction,
       generationConfig,
-      model = 'gemini-2.5-flash',
+      model = 'gemini-4-hydrogen',
     } = req.body || {};
 
     // Accetta sia un semplice { prompt } sia la struttura completa { contents } di Gemini
