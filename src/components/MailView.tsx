@@ -300,8 +300,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onNotify,
   refreshTrigger,
 }) => {
-  const folderCacheRef = useRef>(new Map());
-  const threadDetailCacheRef = useRef>(new Map());
+const folderCacheRef = useRef>(new Map());
+const threadDetailCacheRef = useRef>(new Map());
   const listRequestSeqRef = useRef(0);
   const labelsFetchedAtRef = useRef(0);
   const inlineImageUrlsRef = useRef<Record<string, string>>({});
