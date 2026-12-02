@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlignLeft,
   ArrowDownToLine,
   ArrowUpToLine,
   Bell,
@@ -29,6 +30,15 @@ import { FontId, ThemeId, ZENO_FONTS, ZENO_THEMES } from '../lib/themes';
 
 export type ReadingPaneLayout = 'right' | 'bottom' | 'hidden';
 export type ConversationOrder = 'oldest-first' | 'newest-first';
+export type FontScaleId = 'sm' | 'md' | 'lg' | 'xl';
+export type PreviewLinesCount = 1 | 2 | 3 | 4;
+
+export const FONT_SCALE_OPTIONS: { id: FontScaleId; label: string; percent: number }[] = [
+  { id: 'sm', label: 'Piccolo', percent: 90 },
+  { id: 'md', label: 'Normale', percent: 100 },
+  { id: 'lg', label: 'Grande', percent: 112 },
+  { id: 'xl', label: 'Molto grande', percent: 125 },
+];
 
 interface SettingsModalProps {
   open: boolean;
@@ -39,10 +49,14 @@ interface SettingsModalProps {
   onChangeReadingPaneLayout: (layout: ReadingPaneLayout) => void;
   conversationOrder: ConversationOrder;
   onChangeConversationOrder: (order: ConversationOrder) => void;
+  previewLines: PreviewLinesCount;
+  onChangePreviewLines: (lines: PreviewLinesCount) => void;
   themeId: ThemeId;
   onChangeTheme: (id: ThemeId) => void;
   fontId: FontId;
   onChangeFont: (id: FontId) => void;
+  fontScale: FontScaleId;
+  onChangeFontScale: (scale: FontScaleId) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -54,10 +68,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeReadingPaneLayout,
   conversationOrder,
   onChangeConversationOrder,
+  previewLines,
+  onChangePreviewLines,
   themeId,
   onChangeTheme,
   fontId,
   onChangeFont,
+  fontScale,
+  onChangeFontScale,
 }) => {
   const [draftSig, setDraftSig] = useState(signature);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -136,7 +154,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         : 'border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/70'
                     }`}
                   >
-                    {/* Mini UI swatch preview */}
                     <div
                       className="flex h-9 w-11 shrink-0 overflow-hidden rounded border border-slate-300/80 dark:border-slate-600"
                       style={{ backgroundColor: theme.swatchBg }}
@@ -184,17 +201,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Font interfaccia */}
+          {/* Font interfaccia & Dimensione testo */}
           <div>
             <div className="flex items-center gap-2">
               <Type className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
               <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Carattere tipografico (Font)
+                Carattere tipografico e grandezza testo
               </label>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Scegli il font preferito per l’intera interfaccia o mantieni quello predefinito del tema.
+              Scegli il font preferito e regola la dimensione dei caratteri per tutta l’applicazione.
             </p>
+
+            {/* Selettore dimensione font */}
+            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {FONT_SCALE_OPTIONS.map((opt) => {
+                const active = fontScale === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeFontScale(opt.id)}
+                    className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors ${
+                      active
+                        ? 'border-[#0F6CBD] bg-sky-50/70 font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/40 dark:text-[#479EF5]'
+                        : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-xs font-semibold">{opt.label}</p>
+                      <p className="font-mono text-[10px] opacity-75">{opt.percent}%</p>
+                    </div>
+                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+
             <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {ZENO_FONTS.map((font) => {
                 const active = fontId === font.id;
@@ -215,6 +258,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       {font.name}
                     </span>
+                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Righe di anteprima messaggi nella lista */}
+          <div>
+            <div className="flex items-center gap-2">
+              <AlignLeft className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Righe di anteprima nell’elenco messaggi
+              </label>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Scegli quante righe di testo visualizzare sotto l’oggetto nella lista delle email.
+            </p>
+            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {([1, 2, 3, 4] as PreviewLinesCount[]).map((count) => {
+                const active = previewLines === count;
+                return (
+                  <button
+                    key={count}
+                    type="button"
+                    onClick={() => onChangePreviewLines(count)}
+                    className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span>{count === 1 ? '1 riga' : `${count} righe`}</span>
                     {active && <Check className="h-3.5 w-3.5 shrink-0" />}
                   </button>
                 );
