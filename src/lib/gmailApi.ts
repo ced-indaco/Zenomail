@@ -118,7 +118,7 @@ async function gmailFetch<T>(
   init: RequestInit = {},
   options: GmailFetchOptions = {}
 ): Promise<T> {
-  const maxRetries = options.maxRetries ?? 4;
+  const maxRetries = options.maxRetries ?? 3;
   let attempt = 0;
 
   while (true) {
@@ -156,8 +156,8 @@ async function gmailFetch<T>(
         const baseDelay =
           Number.isFinite(retryAfterSec) && retryAfterSec > 0
             ? retryAfterSec * 1000
-            : Math.min(32000, 2500 * Math.pow(2, attempt - 1));
-        const waitMs = baseDelay + Math.round(Math.random() * 600);
+            : Math.min(16000, 1200 * Math.pow(2, attempt - 1));
+        const waitMs = baseDelay + Math.round(Math.random() * 350);
         options.onRateLimitWait?.(waitMs, attempt);
         await sleep(waitMs, options.signal ?? (init.signal ?? undefined));
         continue;
@@ -261,6 +261,29 @@ function extractHeaders(headers: { name: string; value: string }[] = []): Record
   return map;
 }
 
+function hasNonInlineAttachmentInPart(part: RawGmailPart | undefined): boolean {
+  if (!part) return false;
+  const headers = extractHeaders(part.headers);
+  const disposition = (headers['content-disposition'] || '').toLowerCase();
+  const contentId = headers['content-id']?.replace(/^<|>$/g, '').trim();
+  const mime = (part.mimeType || '').toLowerCase();
+
+  if (
+    part.filename &&
+    part.filename.length > 0 &&
+    !disposition.includes('inline') &&
+    !contentId &&
+    !(disposition.length === 0 && mime.startsWith('image/'))
+  ) {
+    return true;
+  }
+
+  if (part.parts && part.parts.length > 0) {
+    return part.parts.some((child) => hasNonInlineAttachmentInPart(child));
+  }
+  return false;
+}
+
 function walkParts(
   part: RawGmailPart | undefined,
   acc: { html: string; text: string; attachments: EmailAttachment[] }
@@ -318,13 +341,19 @@ function walkParts(
   }
 }
 
-export function parseGmailMessage(raw: RawGmailMessage): ParsedMessage {
+export function parseGmailMessage(
+  raw: RawGmailMessage,
+  options: { metadataOnly?: boolean } = {}
+): ParsedMessage {
   const headers = extractHeaders(raw.payload?.headers);
   const fromRaw = headers['from'] || '';
   const { name: fromName, email: fromEmail } = parseEmailAddress(fromRaw);
   const labelIds = raw.labelIds || [];
   const acc = { html: '', text: '', attachments: [] as EmailAttachment[] };
-  walkParts(raw.payload, acc);
+
+  if (!options.metadataOnly) {
+    walkParts(raw.payload, acc);
+  }
 
   return {
     id: raw.id,
@@ -360,20 +389,31 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&#39;/g, "'");
 }
 
+let cachedLabelsByToken: { token: string; labels: GmailLabel[]; fetchedAt: number } | null = null;
+
 export async function listLabels(token: string, hydrateCounts = true): Promise<GmailLabel[]> {
+  if (
+    cachedLabelsByToken &&
+    cachedLabelsByToken.token === token &&
+    Date.now() - cachedLabelsByToken.fetchedAt < 25_000
+  ) {
+    return cachedLabelsByToken.labels;
+  }
+
   const data = await gmailFetch<{ labels?: GmailLabel[] }>(token, '/labels');
   const rawLabels = data.labels || [];
   if (!hydrateCounts) {
+    cachedLabelsByToken = { token, labels: rawLabels, fetchedAt: Date.now() };
     return rawLabels;
   }
 
-  const priorityIds = new Set(['INBOX', 'DRAFT', 'SENT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT']);
+  const priorityIds = new Set(['INBOX', 'DRAFT', 'SENT', 'SPAM', 'TRASH', 'STARRED']);
   const toHydrate = rawLabels
     .filter((l) => priorityIds.has(l.id) || l.type === 'user')
-    .slice(0, 27);
+    .slice(0, 20);
 
   const hydrated: GmailLabel[] = [];
-  const batchSize = 5;
+  const batchSize = 8;
   for (let i = 0; i < toHydrate.length; i += batchSize) {
     const slice = toHydrate.slice(i, i + batchSize);
     const batch = await Promise.all(
@@ -391,10 +431,13 @@ export async function listLabels(token: string, hydrateCounts = true): Promise<G
   const map = new Map<string, GmailLabel>();
   for (const l of rawLabels) map.set(l.id, l);
   for (const l of hydrated) map.set(l.id, l);
-  return Array.from(map.values());
+  const result = Array.from(map.values());
+  cachedLabelsByToken = { token, labels: result, fetchedAt: Date.now() };
+  return result;
 }
 
 export async function createLabel(token: string, name: string): Promise<GmailLabel> {
+  cachedLabelsByToken = null;
   return gmailFetch<GmailLabel>(token, '/labels', {
     method: 'POST',
     body: JSON.stringify({
@@ -437,30 +480,37 @@ export async function listThreads(
     return { threads: [], nextPageToken: undefined, resultSizeEstimate: 0 };
   }
 
+  const metadataHeadersQuery =
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References';
+
   const detailed: ThreadSummary[] = [];
-  const batchSize = 5;
+  const batchSize = 10;
   for (let i = 0; i < rawThreads.length; i += batchSize) {
     const slice = rawThreads.slice(i, i + batchSize);
     const results = await Promise.all(
       slice.map(async (t) => {
         try {
-          const full = await gmailFetch<{
+          const meta = await gmailFetch<{
             id: string;
             historyId?: string;
             messages?: RawGmailMessage[];
-          }>(token, `/threads/${encodeURIComponent(t.id)}?format=full`);
-          const parsedMsgs = (full.messages || []).map(parseGmailMessage);
+          }>(
+            token,
+            `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`
+          );
+          const rawMsgs = meta.messages || [];
+          const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
           if (parsedMsgs.length === 0) return null;
           const lastMessage = parsedMsgs[parsedMsgs.length - 1];
           return {
-            id: full.id,
+            id: meta.id,
             snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
-            historyId: full.historyId,
-            messages: parsedMsgs,
+            historyId: meta.historyId,
+            messages: [],
             lastMessage,
             isUnread: parsedMsgs.some((m) => m.isUnread),
             isStarred: parsedMsgs.some((m) => m.isStarred),
-            hasAttachments: parsedMsgs.some((m) => m.attachments.some((a) => !a.isInline)),
+            hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
             messageCount: parsedMsgs.length,
           } as ThreadSummary;
         } catch {
@@ -487,7 +537,9 @@ export async function getThread(token: string, threadId: string): Promise<Thread
     messages?: RawGmailMessage[];
   }>(token, `/threads/${encodeURIComponent(threadId)}?format=full`);
 
-  const parsedMsgs = (full.messages || []).map(parseGmailMessage);
+  const parsedMsgs = (full.messages || []).map((m) =>
+    parseGmailMessage(m, { metadataOnly: false })
+  );
   const lastMessage = parsedMsgs[parsedMsgs.length - 1];
   return {
     id: full.id,
@@ -508,6 +560,7 @@ export async function modifyThreadLabels(
   addLabelIds: string[] = [],
   removeLabelIds: string[] = []
 ): Promise<void> {
+  cachedLabelsByToken = null;
   await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/modify`, {
     method: 'POST',
     body: JSON.stringify({ addLabelIds, removeLabelIds }),
@@ -515,12 +568,14 @@ export async function modifyThreadLabels(
 }
 
 export async function trashThread(token: string, threadId: string): Promise<void> {
+  cachedLabelsByToken = null;
   await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/trash`, {
     method: 'POST',
   });
 }
 
 export async function untrashThread(token: string, threadId: string): Promise<void> {
+  cachedLabelsByToken = null;
   await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/untrash`, {
     method: 'POST',
   });
