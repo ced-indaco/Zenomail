@@ -9,7 +9,6 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { askGeminiAssist } from '../lib/geminiClient';
 
 interface GeminiMessage {
   id: string;
@@ -51,12 +50,10 @@ const QUICK_PROMPTS = [
 ];
 
 export const GeminiPanel: React.FC<GeminiPanelProps> = ({
-  token,
   activeModuleLabel,
   mailContext,
   onClose,
   onUseAsEmail,
-  onAuthExpired,
   onNotify,
 }) => {
   const [messages, setMessages] = useState<GeminiMessage[]>([]);
@@ -100,11 +97,29 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
         contextParts.push(`Cronologia recente chat:\n${historySnapshot}`);
       }
 
-      const reply = await askGeminiAssist(token, {
-        task: 'chat',
-        prompt: trimmed,
-        context: contextParts.join('\n\n'),
+      const fullPrompt = `${contextParts.join('\n\n')}\n\nRichiesta utente:\n${trimmed}`;
+
+      const response = await fetch('/api/gemini', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          prompt: fullPrompt,
+          systemInstruction:
+            "Sei Gemini, l'assistente AI integrato in Zeno Mail. Rispondi in italiano (salvo diversa richiesta) in modo chiaro, professionale e direttamente utilizzabile.",
+        }),
       });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || `Errore del server (${response.status}) durante la chiamata a Gemini.`
+        );
+      }
+
+      const reply: string = data.text || '';
 
       setMessages((prev) => [
         ...prev,
@@ -116,19 +131,15 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
       ]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Errore durante la richiesta a Gemini.';
-      if (msg.toLowerCase().includes('scaduta') || msg.toLowerCase().includes('401')) {
-        onAuthExpired();
-      } else {
-        onNotify(msg, 'error');
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `e-${Date.now()}`,
-            role: 'assistant',
-            text: `Impossibile completare la richiesta: ${msg}`,
-          },
-        ]);
-      }
+      onNotify(msg, 'error');
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          role: 'assistant',
+          text: `Impossibile completare la richiesta: ${msg}`,
+        },
+      ]);
     } finally {
       setLoading(false);
     }
