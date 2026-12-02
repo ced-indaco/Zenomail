@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import {
   Archive,
@@ -7,7 +7,9 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Eye,
   FileEdit,
+  FileText,
   Folder,
   FolderInput,
   FolderPlus,
@@ -96,6 +98,16 @@ interface PendingMailMutation {
   execute: () => Promise<void>;
 }
 
+interface AttachmentPreviewState {
+  filename: string;
+  mimeType: string;
+  kind: 'pdf' | 'docx' | 'image';
+  objectUrl?: string;
+  docxParagraphs?: string[];
+  messageId: string;
+  attachment: EmailAttachment;
+}
+
 const SYSTEM_FOLDERS: {
   id: SystemFolderKey;
   label: string;
@@ -135,6 +147,116 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function getPreviewKind(att: EmailAttachment): 'pdf' | 'docx' | 'image' | null {
+  const name = att.filename.toLowerCase();
+  const mime = (att.mimeType || '').toLowerCase();
+  if (mime === 'application/pdf' || name.endsWith('.pdf')) return 'pdf';
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    name.endsWith('.docx')
+  ) {
+    return 'docx';
+  }
+  if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)) {
+    return 'image';
+  }
+  return null;
+}
+
+// Estrae i paragrafi leggibili da un file .docx (archivio ZIP contenente word/document.xml) usando API native del browser
+async function extractDocxParagraphs(blob: Blob): Promise<string[]> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+
+  let offset = 0;
+  while (offset + 30 <= bytes.length) {
+    // Local file header signature: 0x04034b50
+    if (view.getUint32(offset, true) !== 0x04034b50) break;
+
+    const compression = view.getUint16(offset + 8, true);
+    const compressedSize = view.getUint32(offset + 18, true);
+    const fileNameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+
+    const fileNameBytes = bytes.slice(offset + 30, offset + 30 + fileNameLen);
+    const entryName = new TextDecoder('utf-8').decode(fileNameBytes);
+    const dataStart = offset + 30 + fileNameLen + extraLen;
+    const dataEnd = dataStart + compressedSize;
+
+    if (entryName === 'word/document.xml' && dataEnd <= bytes.length) {
+      const compressedData = bytes.slice(dataStart, dataEnd);
+      let xmlText = '';
+
+      if (compression === 0) {
+        xmlText = new TextDecoder('utf-8').decode(compressedData);
+      } else if (compression === 8 && typeof DecompressionStream !== 'undefined') {
+        const ds = new DecompressionStream('deflate-raw');
+        const writer = ds.writable.getWriter();
+        writer.write(compressedData);
+        writer.close();
+        const decompressedBuf = await new Response(ds.readable).arrayBuffer();
+        xmlText = new TextDecoder('utf-8').decode(decompressedBuf);
+      }
+
+      if (xmlText) {
+        const parser = new DOMParser();
+        const xmlDoc = parser.parseFromString(xmlText, 'application/xml');
+        const paragraphs = Array.from(xmlDoc.getElementsByTagName('w:p'));
+        const lines = paragraphs
+          .map((p) =>
+            Array.from(p.getElementsByTagName('w:t'))
+              .map((t) => t.textContent || '')
+              .join('')
+              .trim()
+          )
+          .filter(Boolean);
+        return lines;
+      }
+      break;
+    }
+
+    if (compressedSize === 0 && fileNameLen === 0) break;
+    offset = dataEnd;
+  }
+
+  return [];
+}
+
+function sanitizeEmailHtml(
+  rawHtml: string,
+  inlineUrls: Record<string, string>
+): string {
+  const clean = DOMPurify.sanitize(rawHtml, {
+    USE_PROFILES: { html: true },
+    ALLOWED_URI_REGEXP:
+      /^(?:(?:https?|mailto|tel|data|blob|cid):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
+    ADD_ATTR: ['target', 'rel', 'src', 'alt', 'width', 'height', 'style'],
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
+  });
+
+  const doc = new DOMParser().parseFromString(clean, 'text/html');
+  const images = Array.from(doc.querySelectorAll('img'));
+  for (const img of images) {
+    const src = img.getAttribute('src') || '';
+    if (src.startsWith('cid:')) {
+      const cidKey = src.slice(4).replace(/^<|>$/g, '').toLowerCase();
+      if (inlineUrls[cidKey]) {
+        img.setAttribute('src', inlineUrls[cidKey]);
+      }
+    }
+    img.setAttribute('loading', 'eager');
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    const existingStyle = img.getAttribute('style') || '';
+    img.setAttribute(
+      'style',
+      `${existingStyle};max-width:100%;height:auto;display:inline-block;`
+    );
+  }
+
+  return doc.body.innerHTML;
+}
+
 export const MailView: React.FC<MailViewProps> = ({
   token,
   userEmail,
@@ -168,6 +290,9 @@ export const MailView: React.FC<MailViewProps> = ({
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
+  const [previewingAttId, setPreviewingAttId] = useState<string | null>(null);
+  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreviewState | null>(null);
+  const [inlineImageUrls, setInlineImageUrls] = useState<Record<string, string>>({});
 
   const [threadSummary, setThreadSummary] = useState<string | null>(null);
   const [summarizingThread, setSummarizingThread] = useState(false);
@@ -177,6 +302,15 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [pendingMutation, setPendingMutation] = useState<PendingMailMutation | null>(null);
   const [mutating, setMutating] = useState(false);
+
+  const inlineImageUrlsRef = useRef<Record<string, string>>({});
+  inlineImageUrlsRef.current = inlineImageUrls;
+
+  useEffect(() => {
+    return () => {
+      Object.values(inlineImageUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
 
   const loadLabelsAndFolders = useCallback(async () => {
     try {
@@ -198,7 +332,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
       try {
         let labelIds: string[] | undefined = undefined;
-        let queryParts: string[] = [];
+        const queryParts: string[] = [];
 
         if (activeFolder === 'ARCHIVE') {
           queryParts.push('-in:inbox -in:spam -in:trash');
@@ -244,6 +378,72 @@ export const MailView: React.FC<MailViewProps> = ({
   useEffect(() => {
     loadFolderThreads();
   }, [loadFolderThreads, refreshTrigger]);
+
+  // [1] Segna automaticamente come letto dopo 20 secondi dall'apertura di una conversazione non letta
+  useEffect(() => {
+    if (!activeThread || !activeThread.isUnread) return;
+    const threadId = activeThread.id;
+
+    const timer = window.setTimeout(async () => {
+      try {
+        await modifyThreadLabels(token, threadId, [], ['UNREAD']);
+        setThreads((prev) =>
+          prev.map((t) => (t.id === threadId ? { ...t, isUnread: false } : t))
+        );
+        setActiveThread((prev) =>
+          prev && prev.id === threadId ? { ...prev, isUnread: false } : prev
+        );
+        loadLabelsAndFolders();
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+      }
+    }, 20_000);
+
+    return () => window.clearTimeout(timer);
+  }, [activeThread?.id, activeThread?.isUnread, token, loadLabelsAndFolders, onAuthExpired]);
+
+  // [3] Precarica eventuali immagini incorporate come allegati (es. cid:) nei messaggi della conversazione aperta
+  useEffect(() => {
+    if (!activeThread || activeThread.messages.length === 0) return;
+    let cancelled = false;
+
+    const resolveCidImages = async () => {
+      const updates: Record<string, string> = {};
+      for (const msg of activeThread.messages) {
+        if (!msg.htmlBody || !msg.htmlBody.includes('cid:')) continue;
+        const imageAtts = msg.attachments.filter((a) =>
+          (a.mimeType || '').toLowerCase().startsWith('image/')
+        );
+        for (const att of imageAtts) {
+          const keyByName = att.filename.toLowerCase();
+          if (inlineImageUrlsRef.current[keyByName]) continue;
+          try {
+            const blob = await downloadAttachment(token, msg.id, att);
+            if (cancelled) return;
+            const url = URL.createObjectURL(blob);
+            updates[keyByName] = url;
+            const cidMatch = msg.htmlBody.match(/cid:([^"'\s>]+)/i);
+            if (cidMatch?.[1]) {
+              const cidClean = cidMatch[1].toLowerCase();
+              if (!inlineImageUrlsRef.current[cidClean] && !updates[cidClean]) {
+                updates[cidClean] = url;
+              }
+            }
+          } catch {
+            // ignore single inline image failure
+          }
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setInlineImageUrls((prev) => ({ ...prev, ...updates }));
+      }
+    };
+
+    void resolveCidImages();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThread, token]);
 
   const handleSelectThread = async (summary: ThreadSummary) => {
     setSelectedThreadId(summary.id);
@@ -304,52 +504,48 @@ export const MailView: React.FC<MailViewProps> = ({
     await Promise.all([loadLabelsAndFolders(), loadFolderThreads()]);
   };
 
-  const requestTrash = (ids: string[]) => {
+  // [2] Elimina immediatamente senza banner di conferma
+  const handleTrashImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
-    setPendingMutation({
-      title: `Spostare ${ids.length} conversazione/i nel Cestino?`,
-      description: 'I messaggi selezionati verranno spostati nella cartella Posta eliminata di Gmail.',
-      details: ids.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: 'Sposta nel Cestino',
-      variant: 'danger',
-      execute: async () => {
-        for (const id of ids) {
-          await trashThread(token, id);
-        }
-        if (selectedThreadId && ids.includes(selectedThreadId)) {
-          setSelectedThreadId(null);
-          setActiveThread(null);
-        }
-        onNotify(`${ids.length} conversazione/i spostata/e nel Cestino.`, 'success');
-        await refreshAll();
-      },
-    });
+    try {
+      for (const id of ids) {
+        await trashThread(token, id);
+      }
+      if (selectedThreadId && ids.includes(selectedThreadId)) {
+        setSelectedThreadId(null);
+        setActiveThread(null);
+      }
+      onNotify(`${ids.length} conversazione/i spostata/e nel Cestino.`, 'success');
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Eliminazione non riuscita.', 'error');
+      }
+    }
   };
 
-  const requestArchive = (ids: string[]) => {
+  // [2] Archivia immediatamente senza banner di conferma
+  const handleArchiveImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
-    setPendingMutation({
-      title: `Archiviare ${ids.length} conversazione/i?`,
-      description: 'Le conversazioni verranno rimosse da Posta in arrivo e conservate in Archivio.',
-      details: ids.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: 'Archivia',
-      variant: 'primary',
-      execute: async () => {
-        for (const id of ids) {
-          await modifyThreadLabels(token, id, [], ['INBOX']);
-        }
-        if (selectedThreadId && ids.includes(selectedThreadId)) {
-          setSelectedThreadId(null);
-          setActiveThread(null);
-        }
-        onNotify('Conversazione/i archiviata/e.', 'success');
-        await refreshAll();
-      },
-    });
+    try {
+      for (const id of ids) {
+        await modifyThreadLabels(token, id, [], ['INBOX']);
+      }
+      if (selectedThreadId && ids.includes(selectedThreadId)) {
+        setSelectedThreadId(null);
+        setActiveThread(null);
+      }
+      onNotify('Conversazione/i archiviata/e.', 'success');
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Archiviazione non riuscita.', 'error');
+      }
+    }
   };
 
   const requestSpam = (ids: string[]) => {
@@ -376,38 +572,33 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   };
 
-  const requestToggleRead = (ids: string[], markAsRead: boolean) => {
+  // [2] Segna come letto / da leggere immediatamente senza banner di conferma
+  const handleToggleReadImmediate = async (ids: string[], markAsRead: boolean) => {
     if (ids.length === 0) return;
-    setPendingMutation({
-      title: markAsRead
-        ? `Segnare ${ids.length} conversazione/i come già letta/e?`
-        : `Segnare ${ids.length} conversazione/i come da leggere?`,
-      description: 'Verrà aggiornato lo stato di lettura su Google Workspace.',
-      details: ids.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: markAsRead ? 'Segna come letto' : 'Segna come da leggere',
-      variant: 'primary',
-      execute: async () => {
-        for (const id of ids) {
-          await modifyThreadLabels(
-            token,
-            id,
-            markAsRead ? [] : ['UNREAD'],
-            markAsRead ? ['UNREAD'] : []
-          );
-        }
-        onNotify(
-          markAsRead ? 'Segnato come già letto.' : 'Segnato come da leggere.',
-          'success'
+    try {
+      for (const id of ids) {
+        await modifyThreadLabels(
+          token,
+          id,
+          markAsRead ? [] : ['UNREAD'],
+          markAsRead ? ['UNREAD'] : []
         );
-        await refreshAll();
-        if (selectedThreadId && ids.includes(selectedThreadId)) {
-          const updated = await getThread(token, selectedThreadId);
-          setActiveThread(updated);
-        }
-      },
-    });
+      }
+      setThreads((prev) =>
+        prev.map((t) => (ids.includes(t.id) ? { ...t, isUnread: !markAsRead } : t))
+      );
+      if (selectedThreadId && ids.includes(selectedThreadId)) {
+        setActiveThread((prev) => (prev ? { ...prev, isUnread: !markAsRead } : prev));
+      }
+      onNotify(markAsRead ? 'Segnato come già letto.' : 'Segnato come da leggere.', 'success');
+      await loadLabelsAndFolders();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Aggiornamento stato non riuscito.', 'error');
+      }
+    }
   };
 
   const requestToggleStar = (thread: ThreadSummary) => {
@@ -537,6 +728,65 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  // [4] Anteprima rapida per PDF, DOCX e Immagini
+  const handlePreviewAttachment = async (messageId: string, att: EmailAttachment) => {
+    const kind = getPreviewKind(att);
+    if (!kind) return;
+
+    setPreviewingAttId(att.attachmentId);
+    try {
+      const rawBlob = await downloadAttachment(token, messageId, att);
+
+      if (kind === 'pdf') {
+        const pdfBlob = new Blob([rawBlob], { type: 'application/pdf' });
+        const objectUrl = URL.createObjectURL(pdfBlob);
+        setAttachmentPreview({
+          filename: att.filename,
+          mimeType: 'application/pdf',
+          kind: 'pdf',
+          objectUrl,
+          messageId,
+          attachment: att,
+        });
+      } else if (kind === 'image') {
+        const objectUrl = URL.createObjectURL(rawBlob);
+        setAttachmentPreview({
+          filename: att.filename,
+          mimeType: att.mimeType,
+          kind: 'image',
+          objectUrl,
+          messageId,
+          attachment: att,
+        });
+      } else if (kind === 'docx') {
+        const paragraphs = await extractDocxParagraphs(rawBlob);
+        setAttachmentPreview({
+          filename: att.filename,
+          mimeType: att.mimeType,
+          kind: 'docx',
+          docxParagraphs: paragraphs,
+          messageId,
+          attachment: att,
+        });
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify('Impossibile aprire l’anteprima dell’allegato.', 'error');
+      }
+    } finally {
+      setPreviewingAttId(null);
+    }
+  };
+
+  const closeAttachmentPreview = () => {
+    if (attachmentPreview?.objectUrl) {
+      URL.revokeObjectURL(attachmentPreview.objectUrl);
+    }
+    setAttachmentPreview(null);
+  };
+
   const requestSaveAttachmentToDrive = (messageId: string, att: EmailAttachment) => {
     setPendingMutation({
       title: `Salvare "${att.filename}" su Google Drive?`,
@@ -565,10 +815,7 @@ export const MailView: React.FC<MailViewProps> = ({
     initialBodyText?: string
   ) => {
     const safeBodyHtml = msg.htmlBody
-      ? DOMPurify.sanitize(msg.htmlBody, {
-          USE_PROFILES: { html: true },
-          FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
-        })
+      ? sanitizeEmailHtml(msg.htmlBody, inlineImageUrls)
       : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
 
     const quotedHeader = `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">
@@ -582,9 +829,10 @@ export const MailView: React.FC<MailViewProps> = ({
       onOpenCompose({
         mode: 'forward',
         to: '',
-        subject: msg.subject.startsWith('Fwd:') || msg.subject.startsWith('I:')
-          ? msg.subject
-          : `I: ${msg.subject}`,
+        subject:
+          msg.subject.startsWith('Fwd:') || msg.subject.startsWith('I:')
+            ? msg.subject
+            : `I: ${msg.subject}`,
         quotedHtml: quotedHeader,
         initialBodyText,
       });
@@ -603,7 +851,12 @@ export const MailView: React.FC<MailViewProps> = ({
         .join(', ')
         .split(',')
         .map((s) => s.trim())
-        .filter((s) => s && !s.toLowerCase().includes(userEmail.toLowerCase()) && !s.toLowerCase().includes(msg.fromEmail.toLowerCase()));
+        .filter(
+          (s) =>
+            s &&
+            !s.toLowerCase().includes(userEmail.toLowerCase()) &&
+            !s.toLowerCase().includes(msg.fromEmail.toLowerCase())
+        );
       ccList = Array.from(new Set(combined)).join(', ');
     }
 
@@ -703,10 +956,9 @@ export const MailView: React.FC<MailViewProps> = ({
       const extracted = await extractCalendarEventFromEmail(token, serialized);
       const attendeesSet = Array.from(
         new Set(
-          [
-            ...(extracted.attendees || []),
-            activeThread.lastMessage.fromEmail,
-          ].filter((e) => e && e.includes('@') && e.toLowerCase() !== userEmail.toLowerCase())
+          [...(extracted.attendees || []), activeThread.lastMessage.fromEmail].filter(
+            (e) => e && e.includes('@') && e.toLowerCase() !== userEmail.toLowerCase()
+          )
         )
       );
       onScheduleFromEmail(
@@ -775,7 +1027,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={targetThreadIds.length === 0}
-            onClick={() => requestTrash(targetThreadIds)}
+            onClick={() => handleTrashImmediate(targetThreadIds)}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
             title="Elimina"
           >
@@ -786,7 +1038,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={targetThreadIds.length === 0}
-            onClick={() => requestArchive(targetThreadIds)}
+            onClick={() => handleArchiveImmediate(targetThreadIds)}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
             title="Archivia"
           >
@@ -808,7 +1060,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={targetThreadIds.length === 0}
-            onClick={() => requestToggleRead(targetThreadIds, activeAnyUnread)}
+            onClick={() => handleToggleReadImmediate(targetThreadIds, activeAnyUnread)}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             {activeAnyUnread ? (
@@ -939,7 +1191,8 @@ export const MailView: React.FC<MailViewProps> = ({
               {(['INBOX', 'SENT', 'DRAFT'] as SystemFolderKey[]).map((fId) => {
                 const f = SYSTEM_FOLDERS.find((item) => item.id === fId)!;
                 const Icon = f.icon;
-                const unread = labelById.get(f.id)?.threadsUnread || labelById.get(f.id)?.messagesUnread || 0;
+                const unread =
+                  labelById.get(f.id)?.threadsUnread || labelById.get(f.id)?.messagesUnread || 0;
                 const active = activeFolder === f.id;
                 return (
                   <button
@@ -1345,9 +1598,7 @@ export const MailView: React.FC<MailViewProps> = ({
                         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                           <span>{activeThread.messageCount} messaggi nella conversazione</span>
                           <span aria-hidden="true">·</span>
-                          <span>
-                            {activeThread.isUnread ? 'Da leggere' : 'Già letto'}
-                          </span>
+                          <span>{activeThread.isUnread ? 'Da leggere' : 'Già letto'}</span>
                         </div>
                       </div>
 
@@ -1522,10 +1773,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       orderedMessages.map((msg) => {
                         const isExpanded = expandedMessages[msg.id] ?? true;
                         const sanitizedHtml = msg.htmlBody
-                          ? DOMPurify.sanitize(msg.htmlBody, {
-                              USE_PROFILES: { html: true },
-                              FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
-                            })
+                          ? sanitizeEmailHtml(msg.htmlBody, inlineImageUrls)
                           : '';
 
                         return (
@@ -1586,45 +1834,74 @@ export const MailView: React.FC<MailViewProps> = ({
                               <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
                                 {msg.attachments.length > 0 && (
                                   <div className="mb-4 flex flex-wrap gap-2">
-                                    {msg.attachments.map((att) => (
-                                      <div
-                                        key={att.attachmentId}
-                                        className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                                      >
-                                        <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                                        <span className="max-w-[180px] truncate">
-                                          {att.filename}
-                                        </span>
-                                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                          {formatBytes(att.size)}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={downloadingAttId === att.attachmentId}
-                                          onClick={() => handleDownloadAttachment(msg.id, att)}
-                                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
-                                          title="Scarica allegato"
+                                    {msg.attachments.map((att) => {
+                                      const previewKind = getPreviewKind(att);
+                                      return (
+                                        <div
+                                          key={att.attachmentId}
+                                          className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                                         >
-                                          <Download className="h-3.5 w-3.5" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
-                                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                                          title="Salva allegato su Google Drive"
-                                        >
-                                          <HardDriveUpload className="h-3.5 w-3.5" />
-                                        </button>
-                                      </div>
-                                    ))}
+                                          <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                                          <span
+                                            onClick={() =>
+                                              previewKind && handlePreviewAttachment(msg.id, att)
+                                            }
+                                            className={`max-w-[180px] truncate ${
+                                              previewKind
+                                                ? 'cursor-pointer hover:text-[#0F6CBD] hover:underline dark:hover:text-[#479EF5]'
+                                                : ''
+                                            }`}
+                                          >
+                                            {att.filename}
+                                          </span>
+                                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                            {formatBytes(att.size)}
+                                          </span>
+                                          {previewKind && (
+                                            <button
+                                              type="button"
+                                              disabled={previewingAttId === att.attachmentId}
+                                              onClick={() => handlePreviewAttachment(msg.id, att)}
+                                              className="rounded p-1 text-indigo-600 hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-400 dark:hover:bg-indigo-950/60"
+                                              title="Anteprima rapida"
+                                            >
+                                              {previewingAttId === att.attachmentId ? (
+                                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                              ) : (
+                                                <Eye className="h-3.5 w-3.5" />
+                                              )}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            disabled={downloadingAttId === att.attachmentId}
+                                            onClick={() => handleDownloadAttachment(msg.id, att)}
+                                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
+                                            title="Scarica allegato"
+                                          >
+                                            <Download className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              requestSaveAttachmentToDrive(msg.id, att)
+                                            }
+                                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                                            title="Salva allegato su Google Drive"
+                                          >
+                                            <HardDriveUpload className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
                                   </div>
                                 )}
 
                                 {/* White paper container preserves HTML email contrast in both light & dark modes */}
-                                <div className="rounded-lg bg-white p-3 text-slate-900">
+                                <div className="overflow-x-auto rounded-lg bg-white p-3 text-slate-900">
                                   {sanitizedHtml ? (
                                     <div
-                                      className="email-html-body"
+                                      className="email-html-body [&_img]:h-auto [&_img]:max-w-full"
                                       dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
                                     />
                                   ) : (
@@ -1673,6 +1950,92 @@ export const MailView: React.FC<MailViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* [4] Quick Preview Modal per PDF, DOCX e Immagini */}
+      {attachmentPreview && (
+        <div
+          onClick={closeAttachmentPreview}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <FileText className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
+                  {attachmentPreview.filename}
+                </span>
+                <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {attachmentPreview.kind}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleDownloadAttachment(
+                      attachmentPreview.messageId,
+                      attachmentPreview.attachment
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Scarica
+                </button>
+                <button
+                  type="button"
+                  onClick={closeAttachmentPreview}
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+                  title="Chiudi anteprima"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-slate-100 p-4 dark:bg-slate-950">
+              {attachmentPreview.kind === 'pdf' && attachmentPreview.objectUrl && (
+                <iframe
+                  src={attachmentPreview.objectUrl}
+                  title={attachmentPreview.filename}
+                  className="h-full w-full rounded-lg border border-slate-200 bg-white dark:border-slate-800"
+                />
+              )}
+
+              {attachmentPreview.kind === 'image' && attachmentPreview.objectUrl && (
+                <div className="flex h-full items-center justify-center">
+                  <img
+                    src={attachmentPreview.objectUrl}
+                    alt={attachmentPreview.filename}
+                    className="max-h-full max-w-full rounded-lg object-contain shadow-md"
+                  />
+                </div>
+              )}
+
+              {attachmentPreview.kind === 'docx' && (
+                <div className="mx-auto min-h-full max-w-3xl rounded-xl border border-slate-200 bg-white p-8 text-slate-900 shadow-sm">
+                  {attachmentPreview.docxParagraphs &&
+                  attachmentPreview.docxParagraphs.length > 0 ? (
+                    <div className="space-y-3 text-sm leading-relaxed">
+                      {attachmentPreview.docxParagraphs.map((line, i) => (
+                        <p key={i}>{line}</p>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="py-12 text-center text-sm text-slate-500">
+                      Nessun testo estraibile da questo documento DOCX. Usa il pulsante{' '}
+                      <strong>Scarica</strong> in alto per aprirlo con Word o LibreOffice.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={pendingMutation !== null}
