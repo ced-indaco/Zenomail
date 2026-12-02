@@ -163,7 +163,6 @@ function getPreviewKind(att: EmailAttachment): 'pdf' | 'docx' | 'image' | null {
   return null;
 }
 
-// Estrae i paragrafi leggibili da un file .docx (archivio ZIP contenente word/document.xml) usando API native del browser
 async function extractDocxParagraphs(blob: Blob): Promise<string[]> {
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
@@ -171,7 +170,6 @@ async function extractDocxParagraphs(blob: Blob): Promise<string[]> {
 
   let offset = 0;
   while (offset + 30 <= bytes.length) {
-    // Local file header signature: 0x04034b50
     if (view.getUint32(offset, true) !== 0x04034b50) break;
 
     const compression = view.getUint16(offset + 8, true);
@@ -239,10 +237,12 @@ function sanitizeEmailHtml(
   const images = Array.from(doc.querySelectorAll('img'));
   for (const img of images) {
     const src = img.getAttribute('src') || '';
-    if (src.startsWith('cid:')) {
-      const cidKey = src.slice(4).replace(/^<|>$/g, '').toLowerCase();
-      if (inlineUrls[cidKey]) {
-        img.setAttribute('src', inlineUrls[cidKey]);
+    if (src.toLowerCase().startsWith('cid:')) {
+      const cidKey = src.slice(4).replace(/^<|>$/g, '').trim().toLowerCase();
+      const cidNoDomain = cidKey.split('@')[0];
+      const matchedUrl = inlineUrls[cidKey] || inlineUrls[cidNoDomain];
+      if (matchedUrl) {
+        img.setAttribute('src', matchedUrl);
       }
     }
     img.setAttribute('loading', 'eager');
@@ -402,7 +402,7 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, activeThread?.isUnread, token, loadLabelsAndFolders, onAuthExpired]);
 
-  // [3] Precarica eventuali immagini incorporate come allegati (es. cid:) nei messaggi della conversazione aperta
+  // [3] Risolve e scarica tutte le immagini incorporate con Content-ID (cid:) nei messaggi
   useEffect(() => {
     if (!activeThread || activeThread.messages.length === 0) return;
     let cancelled = false;
@@ -410,25 +410,23 @@ export const MailView: React.FC<MailViewProps> = ({
     const resolveCidImages = async () => {
       const updates: Record<string, string> = {};
       for (const msg of activeThread.messages) {
-        if (!msg.htmlBody || !msg.htmlBody.includes('cid:')) continue;
-        const imageAtts = msg.attachments.filter((a) =>
-          (a.mimeType || '').toLowerCase().startsWith('image/')
+        if (!msg.htmlBody || !msg.htmlBody.toLowerCase().includes('cid:')) continue;
+        const inlineCandidates = msg.attachments.filter(
+          (a) => a.contentId || (a.mimeType || '').toLowerCase().startsWith('image/')
         );
-        for (const att of imageAtts) {
-          const keyByName = att.filename.toLowerCase();
-          if (inlineImageUrlsRef.current[keyByName]) continue;
+        for (const att of inlineCandidates) {
+          const cidFull = att.contentId?.trim().toLowerCase();
+          const cidShort = cidFull?.split('@')[0];
+          const lookupKey = cidFull || `${msg.id}-${att.attachmentId}`;
+
+          if (inlineImageUrlsRef.current[lookupKey]) continue;
           try {
             const blob = await downloadAttachment(token, msg.id, att);
             if (cancelled) return;
             const url = URL.createObjectURL(blob);
-            updates[keyByName] = url;
-            const cidMatch = msg.htmlBody.match(/cid:([^"'\s>]+)/i);
-            if (cidMatch?.[1]) {
-              const cidClean = cidMatch[1].toLowerCase();
-              if (!inlineImageUrlsRef.current[cidClean] && !updates[cidClean]) {
-                updates[cidClean] = url;
-              }
-            }
+            updates[lookupKey] = url;
+            if (cidFull) updates[cidFull] = url;
+            if (cidShort) updates[cidShort] = url;
           } catch {
             // ignore single inline image failure
           }
@@ -1517,7 +1515,6 @@ export const MailView: React.FC<MailViewProps> = ({
                           </p>
                         </div>
 
-                        {/* Quick hover star */}
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1775,6 +1772,7 @@ export const MailView: React.FC<MailViewProps> = ({
                         const sanitizedHtml = msg.htmlBody
                           ? sanitizeEmailHtml(msg.htmlBody, inlineImageUrls)
                           : '';
+                        const visibleAttachments = msg.attachments.filter((a) => !a.isInline);
 
                         return (
                           <div
@@ -1832,9 +1830,9 @@ export const MailView: React.FC<MailViewProps> = ({
                             {/* Message Body + Attachments */}
                             {isExpanded && (
                               <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
-                                {msg.attachments.length > 0 && (
+                                {visibleAttachments.length > 0 && (
                                   <div className="mb-4 flex flex-wrap gap-2">
-                                    {msg.attachments.map((att) => {
+                                    {visibleAttachments.map((att) => {
                                       const previewKind = getPreviewKind(att);
                                       return (
                                         <div
