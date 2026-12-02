@@ -26,6 +26,8 @@ export interface EmailAttachment {
   size: number;
   partId?: string;
   contentId?: string;
+  inlineBase64Data?: string;
+  isInline?: boolean;
 }
 
 export interface ParsedMessage {
@@ -189,6 +191,18 @@ function decodeBase64Url(data?: string): string {
   }
 }
 
+function base64UrlToBlob(data: string, mimeType: string): Blob {
+  const base64 = (data || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = base64.length % 4;
+  const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+}
+
 function encodeBase64Url(str: string): string {
   const bytes = new TextEncoder().encode(str);
   let binary = '';
@@ -201,7 +215,6 @@ function encodeBase64Url(str: string): string {
 }
 
 function encodeUtf8Header(text: string): string {
-  // Check if ASCII-safe
   if (/^[\x20-\x7E]*$/.test(text)) return text;
   const bytes = new TextEncoder().encode(text);
   let binary = '';
@@ -255,22 +268,47 @@ function walkParts(
   if (!part) return;
   const mime = (part.mimeType || '').toLowerCase();
   const headers = extractHeaders(part.headers);
-  const contentId = headers['content-id']?.replace(/[<>]/g, '');
+  const contentId = headers['content-id']?.replace(/^<|>$/g, '').trim();
   const disposition = (headers['content-disposition'] || '').toLowerCase();
 
-  if (part.filename && part.filename.length > 0 && part.body?.attachmentId) {
+  const hasAttachmentId = Boolean(part.body?.attachmentId);
+  const hasInlineData = Boolean(part.body?.data);
+  const isTextBodyPart =
+    (mime === 'text/html' || mime === 'text/plain') &&
+    hasInlineData &&
+    !disposition.includes('attachment') &&
+    (!part.filename || part.filename.length === 0);
+
+  if (isTextBodyPart) {
+    if (mime === 'text/html') {
+      acc.html += decodeBase64Url(part.body!.data);
+    } else {
+      acc.text += decodeBase64Url(part.body!.data);
+    }
+  } else if (
+    (part.filename && part.filename.length > 0 && (hasAttachmentId || hasInlineData)) ||
+    (contentId && (hasAttachmentId || hasInlineData)) ||
+    (mime.startsWith('image/') && (hasAttachmentId || hasInlineData))
+  ) {
+    const ext = mime.split('/')[1]?.split(';')[0] || 'bin';
+    const fallbackName = contentId
+      ? `inline-${contentId.replace(/[^a-zA-Z0-9._-]/g, '_')}.${ext}`
+      : `allegato-${part.partId || acc.attachments.length + 1}.${ext}`;
+    const isInline =
+      Boolean(contentId) ||
+      disposition.includes('inline') ||
+      (!part.filename && mime.startsWith('image/'));
+
     acc.attachments.push({
-      attachmentId: part.body.attachmentId,
-      filename: part.filename,
+      attachmentId: part.body?.attachmentId || `inline-${part.partId || acc.attachments.length}`,
+      filename: part.filename && part.filename.length > 0 ? part.filename : fallbackName,
       mimeType: part.mimeType || 'application/octet-stream',
-      size: part.body.size || 0,
+      size: part.body?.size || (part.body?.data ? Math.round((part.body.data.length * 3) / 4) : 0),
       partId: part.partId,
       contentId,
+      inlineBase64Data: !hasAttachmentId && hasInlineData ? part.body!.data : undefined,
+      isInline,
     });
-  } else if (mime === 'text/html' && part.body?.data && !disposition.includes('attachment')) {
-    acc.html += decodeBase64Url(part.body.data);
-  } else if (mime === 'text/plain' && part.body?.data && !disposition.includes('attachment')) {
-    acc.text += decodeBase64Url(part.body.data);
   }
 
   if (part.parts && part.parts.length > 0) {
@@ -329,7 +367,6 @@ export async function listLabels(token: string, hydrateCounts = true): Promise<G
     return rawLabels;
   }
 
-  // Hydrate unread counts in gentle batches for core system folders + up to 20 user labels
   const priorityIds = new Set(['INBOX', 'DRAFT', 'SENT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT']);
   const toHydrate = rawLabels
     .filter((l) => priorityIds.has(l.id) || l.type === 'user')
@@ -400,7 +437,6 @@ export async function listThreads(
     return { threads: [], nextPageToken: undefined, resultSizeEstimate: 0 };
   }
 
-  // Fetch thread metadata concurrently in batches of 5 to stay well within Gmail per-minute quota
   const detailed: ThreadSummary[] = [];
   const batchSize = 5;
   for (let i = 0; i < rawThreads.length; i += batchSize) {
@@ -412,10 +448,7 @@ export async function listThreads(
             id: string;
             historyId?: string;
             messages?: RawGmailMessage[];
-          }>(
-            token,
-            `/threads/${encodeURIComponent(t.id)}?format=full`
-          );
+          }>(token, `/threads/${encodeURIComponent(t.id)}?format=full`);
           const parsedMsgs = (full.messages || []).map(parseGmailMessage);
           if (parsedMsgs.length === 0) return null;
           const lastMessage = parsedMsgs[parsedMsgs.length - 1];
@@ -427,7 +460,7 @@ export async function listThreads(
             lastMessage,
             isUnread: parsedMsgs.some((m) => m.isUnread),
             isStarred: parsedMsgs.some((m) => m.isStarred),
-            hasAttachments: parsedMsgs.some((m) => m.attachments.length > 0),
+            hasAttachments: parsedMsgs.some((m) => m.attachments.some((a) => !a.isInline)),
             messageCount: parsedMsgs.length,
           } as ThreadSummary;
         } catch {
@@ -464,7 +497,7 @@ export async function getThread(token: string, threadId: string): Promise<Thread
     lastMessage,
     isUnread: parsedMsgs.some((m) => m.isUnread),
     isStarred: parsedMsgs.some((m) => m.isStarred),
-    hasAttachments: parsedMsgs.some((m) => m.attachments.length > 0),
+    hasAttachments: parsedMsgs.some((m) => m.attachments.some((a) => !a.isInline)),
     messageCount: parsedMsgs.length,
   };
 }
@@ -498,19 +531,14 @@ export async function downloadAttachment(
   messageId: string,
   attachment: EmailAttachment
 ): Promise<Blob> {
+  if (attachment.inlineBase64Data) {
+    return base64UrlToBlob(attachment.inlineBase64Data, attachment.mimeType);
+  }
   const res = await gmailFetch<{ data: string }>(
     token,
     `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachment.attachmentId)}`
   );
-  const base64 = (res.data || '').replace(/-/g, '+').replace(/_/g, '/');
-  const pad = base64.length % 4;
-  const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: attachment.mimeType || 'application/octet-stream' });
+  return base64UrlToBlob(res.data || '', attachment.mimeType);
 }
 
 export interface ComposePayload {
