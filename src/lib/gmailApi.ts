@@ -118,7 +118,7 @@ async function gmailFetch<T>(
   init: RequestInit = {},
   options: GmailFetchOptions = {}
 ): Promise<T> {
-  const maxRetries = options.maxRetries ?? 3;
+  const maxRetries = options.maxRetries ?? 1;
   let attempt = 0;
 
   while (true) {
@@ -151,13 +151,7 @@ async function gmailFetch<T>(
 
       if (attempt < maxRetries && isQuotaRateLimitError(res.status, errReason, errMsg)) {
         attempt++;
-        const retryAfterRaw = res.headers.get('Retry-After');
-        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
-        const baseDelay =
-          Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? retryAfterSec * 1000
-            : Math.min(16000, 1200 * Math.pow(2, attempt - 1));
-        const waitMs = baseDelay + Math.round(Math.random() * 350);
+        const waitMs = 1500 * attempt + Math.round(Math.random() * 250);
         options.onRateLimitWait?.(waitMs, attempt);
         await sleep(waitMs, options.signal ?? (init.signal ?? undefined));
         continue;
@@ -172,6 +166,26 @@ async function gmailFetch<T>(
 
     return res.json() as Promise<T>;
   }
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runner() {
+    while (nextIndex < items.length) {
+      const current = nextIndex++;
+      results[current] = await worker(items[current]);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runner());
+  await Promise.all(workers);
+  return results;
 }
 
 function decodeBase64Url(data?: string): string {
@@ -391,11 +405,11 @@ function decodeHtmlEntities(str: string): string {
 
 let cachedLabelsByToken: { token: string; labels: GmailLabel[]; fetchedAt: number } | null = null;
 
-export async function listLabels(token: string, hydrateCounts = true): Promise<GmailLabel[]> {
+export async function listLabels(token: string, hydrateCounts = false): Promise<GmailLabel[]> {
   if (
     cachedLabelsByToken &&
     cachedLabelsByToken.token === token &&
-    Date.now() - cachedLabelsByToken.fetchedAt < 25_000
+    Date.now() - cachedLabelsByToken.fetchedAt < 60_000
   ) {
     return cachedLabelsByToken.labels;
   }
@@ -408,25 +422,15 @@ export async function listLabels(token: string, hydrateCounts = true): Promise<G
   }
 
   const priorityIds = new Set(['INBOX', 'DRAFT', 'SENT', 'SPAM', 'TRASH', 'STARRED']);
-  const toHydrate = rawLabels
-    .filter((l) => priorityIds.has(l.id) || l.type === 'user')
-    .slice(0, 20);
+  const toHydrate = rawLabels.filter((l) => priorityIds.has(l.id)).slice(0, 6);
 
-  const hydrated: GmailLabel[] = [];
-  const batchSize = 8;
-  for (let i = 0; i < toHydrate.length; i += batchSize) {
-    const slice = toHydrate.slice(i, i + batchSize);
-    const batch = await Promise.all(
-      slice.map(async (l) => {
-        try {
-          return await gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(l.id)}`);
-        } catch {
-          return l;
-        }
-      })
-    );
-    hydrated.push(...batch);
-  }
+  const hydrated = await runWithConcurrency(toHydrate, 2, async (l) => {
+    try {
+      return await gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(l.id)}`);
+    } catch {
+      return l;
+    }
+  });
 
   const map = new Map<string, GmailLabel>();
   for (const l of rawLabels) map.set(l.id, l);
@@ -460,7 +464,7 @@ export async function listThreads(
   options: ListThreadsOptions = {}
 ): Promise<{ threads: ThreadSummary[]; nextPageToken?: string; resultSizeEstimate?: number }> {
   const params = new URLSearchParams();
-  params.set('maxResults', String(options.maxResults ?? 25));
+  params.set('maxResults', String(options.maxResults ?? 15));
   if (options.pageToken) params.set('pageToken', options.pageToken);
   if (options.q && options.q.trim()) params.set('q', options.q.trim());
   if (options.labelIds && options.labelIds.length > 0) {
@@ -483,48 +487,38 @@ export async function listThreads(
   const metadataHeadersQuery =
     '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References';
 
-  const detailed: ThreadSummary[] = [];
-  const batchSize = 10;
-  for (let i = 0; i < rawThreads.length; i += batchSize) {
-    const slice = rawThreads.slice(i, i + batchSize);
-    const results = await Promise.all(
-      slice.map(async (t) => {
-        try {
-          const meta = await gmailFetch<{
-            id: string;
-            historyId?: string;
-            messages?: RawGmailMessage[];
-          }>(
-            token,
-            `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`
-          );
-          const rawMsgs = meta.messages || [];
-          const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
-          if (parsedMsgs.length === 0) return null;
-          const lastMessage = parsedMsgs[parsedMsgs.length - 1];
-          return {
-            id: meta.id,
-            snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
-            historyId: meta.historyId,
-            messages: [],
-            lastMessage,
-            isUnread: parsedMsgs.some((m) => m.isUnread),
-            isStarred: parsedMsgs.some((m) => m.isStarred),
-            hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
-            messageCount: parsedMsgs.length,
-          } as ThreadSummary;
-        } catch {
-          return null;
-        }
-      })
-    );
-    for (const item of results) {
-      if (item) detailed.push(item);
+  const mapped = await runWithConcurrency(rawThreads, 2, async (t) => {
+    try {
+      const meta = await gmailFetch<{
+        id: string;
+        historyId?: string;
+        messages?: RawGmailMessage[];
+      }>(
+        token,
+        `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`
+      );
+      const rawMsgs = meta.messages || [];
+      const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
+      if (parsedMsgs.length === 0) return null;
+      const lastMessage = parsedMsgs[parsedMsgs.length - 1];
+      return {
+        id: meta.id,
+        snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
+        historyId: meta.historyId,
+        messages: [],
+        lastMessage,
+        isUnread: parsedMsgs.some((m) => m.isUnread),
+        isStarred: parsedMsgs.some((m) => m.isStarred),
+        hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
+        messageCount: parsedMsgs.length,
+      } as ThreadSummary;
+    } catch {
+      return null;
     }
-  }
+  });
 
   return {
-    threads: detailed,
+    threads: mapped.filter((item): item is ThreadSummary => item !== null),
     nextPageToken: listRes.nextPageToken,
     resultSizeEstimate: listRes.resultSizeEstimate,
   };
