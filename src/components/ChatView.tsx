@@ -58,6 +58,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 }) => {
   const [spaces, setSpaces] = useState<ChatSpace[]>([]);
   const [spaceLabelMap, setSpaceLabelMap] = useState<Record<string, string>>({});
+  const [spaceEmailMap, setSpaceEmailMap] = useState<Record<string, string>>({});
   const [myChatUserIds, setMyChatUserIds] = useState<Record<string, string>>({});
   const [activeSpace, setActiveSpace] = useState<ChatSpace | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -80,34 +81,78 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const prevMsgCountRef = useRef<number>(0);
 
-  const resolveDmSpaceNames = useCallback(
-    async (rawSpaces: ChatSpace[]) => {
-      const dmSpaces = rawSpaces.filter(
-        (sp) => sp.spaceType === 'DIRECT_MESSAGE' && !sp.displayName
+  // [5] Risolve i nomi e le email dei partecipanti per tutte le chat dirette e di gruppo senza titolo
+  const resolveSpaceParticipants = useCallback(
+    async (rawSpaces: ChatSpace[], currentMessages: ChatMessage[] = []) => {
+      const targetSpaces = rawSpaces.filter(
+        (sp) => !sp.displayName && !sp.singleUserBotDm
       );
-      if (dmSpaces.length === 0) return;
+      if (targetSpaces.length === 0) return;
 
       const labelUpdates: Record<string, string> = {};
+      const emailUpdates: Record<string, string> = {};
       const selfIdUpdates: Record<string, string> = {};
 
       await Promise.all(
-        dmSpaces.slice(0, 20).map(async (sp) => {
-          const members = await listChatMembers(token, sp.name);
-          const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
-          const selfMember = humanMembers.find(
-            (m) =>
-              m.member?.displayName &&
-              userName &&
-              m.member.displayName.toLowerCase() === userName.toLowerCase()
-          );
-          if (selfMember?.member?.name) {
-            selfIdUpdates[sp.name] = selfMember.member.name;
-          }
-          const other =
-            humanMembers.find((m) => m.member?.name !== selfMember?.member?.name) ||
-            humanMembers[0];
-          if (other?.member?.displayName) {
-            labelUpdates[sp.name] = other.member.displayName;
+        targetSpaces.slice(0, 30).map(async (sp) => {
+          try {
+            const members = await listChatMembers(token, sp.name);
+            const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
+
+            const selfMember = humanMembers.find((m) => {
+              const dName = (m.member?.displayName || '').toLowerCase();
+              return (
+                (userName && dName === userName.toLowerCase()) ||
+                (userEmail && dName === userEmail.toLowerCase())
+              );
+            });
+
+            if (selfMember?.member?.name) {
+              selfIdUpdates[sp.name] = selfMember.member.name;
+            }
+
+            const others = humanMembers.filter(
+              (m) => m.member?.name !== selfMember?.member?.name
+            );
+
+            if (others.length > 0) {
+              const names = others
+                .map((m) => {
+                  const rawName = m.member?.displayName?.trim();
+                  if (rawName) {
+                    const matchedContact = contacts.find(
+                      (c) =>
+                        c.name.toLowerCase() === rawName.toLowerCase() ||
+                        c.email.toLowerCase() === rawName.toLowerCase()
+                    );
+                    if (matchedContact && others.length === 1) {
+                      emailUpdates[sp.name] = matchedContact.email;
+                    }
+                    return matchedContact?.name || rawName;
+                  }
+                  return null;
+                })
+                .filter((n): n is string => Boolean(n));
+
+              if (names.length > 0) {
+                labelUpdates[sp.name] = names.join(', ');
+                return;
+              }
+            }
+
+            // Fallback: ricava l'interlocutore dai mittenti dei messaggi se i membri non espongono displayName
+            if (activeSpace?.name === sp.name && currentMessages.length > 0) {
+              const otherSender = currentMessages.find(
+                (msg) =>
+                  msg.sender?.displayName &&
+                  msg.sender.displayName.toLowerCase() !== userName.toLowerCase()
+              );
+              if (otherSender?.sender?.displayName) {
+                labelUpdates[sp.name] = otherSender.sender.displayName;
+              }
+            }
+          } catch {
+            // ignore member lookup error for single space
           }
         })
       );
@@ -115,11 +160,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (Object.keys(labelUpdates).length > 0) {
         setSpaceLabelMap((prev) => ({ ...prev, ...labelUpdates }));
       }
+      if (Object.keys(emailUpdates).length > 0) {
+        setSpaceEmailMap((prev) => ({ ...prev, ...emailUpdates }));
+      }
       if (Object.keys(selfIdUpdates).length > 0) {
         setMyChatUserIds((prev) => ({ ...prev, ...selfIdUpdates }));
       }
     },
-    [token, userName]
+    [token, userName, userEmail, contacts, activeSpace?.name]
   );
 
   const loadSpaces = useCallback(
@@ -133,7 +181,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setSpaces(list);
         if (list.length > 0) {
           setActiveSpace((prev) => prev || list[0]);
-          resolveDmSpaceNames(list);
+          void resolveSpaceParticipants(list);
         }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
@@ -147,7 +195,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (!silent) setLoadingSpaces(false);
       }
     },
-    [token, onAuthExpired, onNotify, resolveDmSpaceNames]
+    [token, onAuthExpired, onNotify, resolveSpaceParticipants]
   );
 
   const loadMessages = useCallback(
@@ -155,6 +203,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (!silent) setLoadingMsgs(true);
       try {
         const list = await listChatMessages(token, space.name);
+        if (!space.displayName && !spaceLabelMap[space.name]) {
+          void resolveSpaceParticipants([space], list);
+        }
         setMessages((prev) => {
           if (silent && prev.length > 0 && list.length > prev.length) {
             const newest = list[list.length - 1];
@@ -165,6 +216,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             if (!isSelf && onIncomingMessage) {
               const senderLabel =
                 newest.sender?.displayName ||
+                spaceLabelMap[space.name] ||
                 space.resolvedDisplayName ||
                 space.displayName ||
                 'Collega Google Chat';
@@ -185,7 +237,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (!silent) setLoadingMsgs(false);
       }
     },
-    [token, myChatUserIds, userName, onIncomingMessage, onAuthExpired, onNotify]
+    [token, myChatUserIds, userName, onIncomingMessage, onAuthExpired, onNotify, spaceLabelMap, resolveSpaceParticipants]
   );
 
   useEffect(() => {
@@ -196,8 +248,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (activeSpace && !configError) {
       prevMsgCountRef.current = 0;
       loadMessages(activeSpace, false);
+      if (!activeSpace.displayName && !spaceLabelMap[activeSpace.name]) {
+        void resolveSpaceParticipants([activeSpace]);
+      }
     }
-  }, [activeSpace, configError, loadMessages]);
+  }, [activeSpace, configError, loadMessages, spaceLabelMap, resolveSpaceParticipants]);
 
   // Automatic real-time polling for incoming messages (every 4s) and new spaces (every 15s)
   useEffect(() => {
@@ -230,10 +285,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (sp.displayName) return sp.displayName;
       if (sp.resolvedDisplayName) return sp.resolvedDisplayName;
       if (spaceLabelMap[sp.name]) return spaceLabelMap[sp.name];
+      if (sp.partnerEmail) return sp.partnerEmail;
+      if (spaceEmailMap[sp.name]) return spaceEmailMap[sp.name];
       if (sp.singleUserBotDm) return 'App / Bot Google Chat';
       return sp.spaceType === 'DIRECT_MESSAGE' ? 'Chat diretta' : sp.name;
     },
-    [spaceLabelMap]
+    [spaceLabelMap, spaceEmailMap]
+  );
+
+  const getSpaceSubtitle = useCallback(
+    (sp: ChatSpace): string => {
+      const email = sp.partnerEmail || spaceEmailMap[sp.name];
+      if (email) return email;
+      return sp.spaceType === 'DIRECT_MESSAGE'
+        ? 'Messaggio diretto Google Chat'
+        : 'Spazio Google Chat';
+    },
+    [spaceEmailMap]
   );
 
   const filteredContacts = useMemo(() => {
@@ -253,8 +321,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const filteredSpaces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return spaces;
-    return spaces.filter((sp) => getSpaceTitle(sp).toLowerCase().includes(q));
-  }, [spaces, searchQuery, getSpaceTitle]);
+    return spaces.filter(
+      (sp) =>
+        getSpaceTitle(sp).toLowerCase().includes(q) ||
+        getSpaceSubtitle(sp).toLowerCase().includes(q)
+    );
+  }, [spaces, searchQuery, getSpaceTitle, getSpaceSubtitle]);
 
   const directEmailCandidate = useMemo(() => {
     const trimmed = searchQuery.trim();
@@ -278,6 +350,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setSpaceLabelMap((prev) => ({
           ...prev,
           [existing.name]: displayName || email,
+        }));
+        setSpaceEmailMap((prev) => ({
+          ...prev,
+          [existing.name]: email,
         }));
         setSpaces((prev) =>
           prev.some((s) => s.name === existing.name)
@@ -306,6 +382,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           setSpaceLabelMap((prev) => ({
             ...prev,
             [created.name]: displayName || email,
+          }));
+          setSpaceEmailMap((prev) => ({
+            ...prev,
+            [created.name]: email,
           }));
           setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
           setActiveSpace(enriched);
@@ -412,19 +492,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
       {/* Header */}
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+        <div className="flex min-w-0 items-center gap-2">
+          <MessageSquare className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
           <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
             Google Chat
           </span>
-          {userEmail && (
-            <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 md:inline">
-              · {userEmail}
-            </span>
-          )}
           {!configError && activeSpace && (
-            <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 sm:inline">
-              · Sincronizzazione attiva
+            <span className="truncate text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+              · Con: {getSpaceTitle(activeSpace)}
             </span>
           )}
         </div>
@@ -608,6 +683,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       const active = activeSpace?.name === sp.name;
                       const isDm = sp.spaceType === 'DIRECT_MESSAGE';
                       const title = getSpaceTitle(sp);
+                      const subtitle = sp.partnerEmail || spaceEmailMap[sp.name];
                       return (
                         <button
                           key={sp.name}
@@ -630,9 +706,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           )}
                           <div className="min-w-0 flex-1">
                             <p className="truncate">{title}</p>
-                            {sp.partnerEmail && (
+                            {subtitle && (
                               <p className="truncate text-[10px] font-normal text-slate-400">
-                                {sp.partnerEmail}
+                                {subtitle}
                               </p>
                             )}
                           </div>
@@ -656,8 +732,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ) : (
                     filteredContacts.map((c) => {
                       const isOpening = startingChatEmail === c.email;
+                      const activeEmail =
+                        activeSpace?.partnerEmail ||
+                        (activeSpace ? spaceEmailMap[activeSpace.name] : '');
                       const isSelectedContact =
-                        activeSpace?.partnerEmail?.toLowerCase() === c.email.toLowerCase();
+                        activeEmail?.toLowerCase() === c.email.toLowerCase();
                       return (
                         <button
                           key={`${c.source}-${c.resourceName}-${c.email}`}
@@ -706,22 +785,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <div className="flex min-w-0 flex-1 flex-col">
             {activeSpace && (
               <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3 dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex min-w-0 items-center gap-3">
                   {activeSpace.spaceType === 'DIRECT_MESSAGE' ? (
-                    <Users className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/10 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/15 dark:text-[#479EF5]">
+                      {getSpaceTitle(activeSpace).slice(0, 2).toUpperCase()}
+                    </div>
                   ) : (
-                    <Hash className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-[#0F6CBD] dark:bg-slate-800 dark:text-[#479EF5]">
+                      <Hash className="h-4 w-4" />
+                    </div>
                   )}
                   <div className="min-w-0">
-                    <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
-                      {getSpaceTitle(activeSpace)}
-                    </h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
+                        {getSpaceTitle(activeSpace)}
+                      </h2>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                        Chat aperta
+                      </span>
+                    </div>
                     <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                      {activeSpace.partnerEmail
-                        ? activeSpace.partnerEmail
-                        : activeSpace.spaceType === 'DIRECT_MESSAGE'
-                        ? 'Messaggio diretto Google Chat'
-                        : 'Spazio Google Chat'}
+                      {getSpaceSubtitle(activeSpace)}
                     </p>
                   </div>
                 </div>
@@ -752,7 +837,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
               ) : messages.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <p className="text-xs font-medium text-slate-500">
-                    Nessun messaggio ancora in questa chat. Scrivi qui sotto per iniziare!
+                    Nessun messaggio ancora in questa chat con{' '}
+                    <strong>{getSpaceTitle(activeSpace)}</strong>. Scrivi qui sotto per iniziare!
                   </p>
                 </div>
               ) : (
