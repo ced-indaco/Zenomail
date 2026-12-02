@@ -1,0 +1,220 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    --zeno-accent: #0F6CBD;
+    --zeno-accent-hover: #0C5AA0;
+    --zeno-canvas: #F5F7FA;
+    --zeno-rail: #EEF2F6;
+    --zeno-surface: #FFFFFF;
+    --zeno-elevated: #F1F5F9;
+    --zeno-border: #E2E8F0;
+    --zeno-ui-font: var(--font-sans);
+    --zeno-display-font: var(--font-display);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--zeno-ui-font);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--zeno-display-font);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Official Google Sign-In Material Button styling */
+.gsi-material-button {
+  -moz-user-select: none;
+  -webkit-user-select: none;
+  -ms-user-select: none;
+  -webkit-appearance: none;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid #747775;
+  border-radius: 8px;
+  box-sizing: border-box;
+  color: #1f1f1f;
+  cursor: pointer;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 600;
+  height: 44px;
+  letter-spacing: 0.15px;
+  outline: none;
+  overflow: hidden;
+  padding: 0 18px;
+  position: relative;
+  text-align: center;
+  transition: background-color 0.18s, border-color 0.18s, box-shadow 0.18s;
+  vertical-align: middle;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gsi-material-button:hover {
+  background-color: #f8fafc;
+  box-shadow: 0 1px 3px 0 rgba(15, 23, 42, 0.12);
+}
+
+.gsi-material-button:active {
+  background-color: #f1f5f9;
+}
+
+.gsi-material-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.gsi-material-button-content-wrapper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.gsi-material-button-icon {
+  height: 20px;
+  width: 20px;
+  flex-shrink: 0;
+}
+
+/* Subtle enterprise scrollbars */
+.zeno-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.zeno-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.zeno-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.25);
+  border-radius: 3px;
+}
+
+.zeno-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.42);
+}
+
+/* Email HTML body containment */
+.email-html-body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  color: #1e293b;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.email-html-body img {
+  max-width: 100%;
+  height: auto;
+}
+
+.email-html-body a {
+  color: var(--zeno-accent);
+  text-decoration: underline;
+}
+
+.email-html-body blockquote {
+  margin: 0.75rem 0;
+  padding-left: 0.875rem;
+  border-left: 2px solid #cbd5e1;
+  color: #475569;
+}
+
+.email-html-body table {
+  max-width: 100%;
+}
+
+.email-html-body pre {
+  white-space: pre-wrap;
+  background: #f8fafc;
+  padding: 0.75rem;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Dynamic Theme Token Overrides across all Zeno modules */
+.bg-\[\#0F6CBD\] {
+  background-color: var(--zeno-accent);
+}
+.hover\:bg-\[\#0c5aa0\]:hover {
+  background-color: var(--zeno-accent-hover);
+}
+.text-\[\#0F6CBD\] {
+  color: var(--zeno-accent);
+}
+.border-\[\#0F6CBD\] {
+  border-color: var(--zeno-accent);
+}
+.focus\:border-\[\#0F6CBD\]:focus {
+  border-color: var(--zeno-accent);
+}
+.accent-\[\#0F6CBD\] {
+  accent-color: var(--zeno-accent);
+}
+.bg-\[\#F5F7FA\] {
+  background-color: var(--zeno-canvas);
+}
+.bg-\[\#EEF2F6\] {
+  background-color: var(--zeno-rail);
+}
+.bg-sky-50,
+.bg-sky-50\/70,
+.bg-sky-50\/90,
+.bg-sky-100\/80 {
+  background-color: color-mix(in srgb, var(--zeno-accent) 11%, transparent);
+}
+
+.dark .dark\:bg-\[\#0B1120\] {
+  background-color: var(--zeno-canvas);
+}
+.dark .dark\:bg-slate-950 {
+  background-color: var(--zeno-rail);
+}
+.dark .dark\:bg-slate-900 {
+  background-color: var(--zeno-surface);
+}
+.dark .dark\:bg-slate-800 {
+  background-color: var(--zeno-elevated);
+}
+.dark .dark\:border-slate-800,
+.dark .dark\:border-slate-700 {
+  border-color: var(--zeno-border);
+}
+.dark .dark\:text-\[\#479EF5\] {
+  color: var(--zeno-accent);
+}
+.dark .dark\:border-\[\#479EF5\] {
+  border-color: var(--zeno-accent);
+}
+.dark .dark\:bg-\[\#0F6CBD\] {
+  background-color: var(--zeno-accent);
+}
+.dark .dark\:bg-sky-950\/40,
+.dark .dark\:bg-sky-950\/45,
+.dark .dark\:bg-sky-950\/60,
+.dark .dark\:bg-sky-950\/70 {
+  background-color: color-mix(in srgb, var(--zeno-accent) 18%, transparent);
+}
+

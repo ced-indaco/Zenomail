@@ -1,0 +1,981 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  MapPin,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import {
+  createEvent,
+  deleteEvent,
+  listCalendars,
+  listEvents,
+  WorkspaceCalendar,
+  WorkspaceEvent,
+} from '../lib/workspaceApis';
+import { WorkspaceAuthError } from '../lib/gmailApi';
+import { ConfirmDialog } from './ConfirmDialog';
+
+type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
+
+interface CalendarViewProps {
+  token: string;
+  initialDraftEvent?: {
+    summary: string;
+    description: string;
+    attendees: string;
+    startDateTime?: string;
+    endDateTime?: string;
+    location?: string;
+  } | null;
+  onClearInitialDraftEvent: () => void;
+  onAuthExpired: () => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function startOfDay(date: Date): Date {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function startOfWeekMonday(date: Date): Date {
+  const d = startOfDay(date);
+  const day = d.getDay();
+  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
+  d.setDate(diff);
+  return d;
+}
+
+function startOfMonth(date: Date): Date {
+  const d = startOfDay(date);
+  d.setDate(1);
+  return d;
+}
+
+function addDays(date: Date, days: number): Date {
+  const d = new Date(date);
+  d.setDate(d.getDate() + days);
+  return d;
+}
+
+function addMonths(date: Date, months: number): Date {
+  const d = new Date(date);
+  d.setMonth(d.getMonth() + months);
+  return d;
+}
+
+function isWeekend(date: Date): boolean {
+  const day = date.getDay();
+  return day === 0 || day === 6;
+}
+
+function toLocalDateInput(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
+
+export const CalendarView: React.FC<CalendarViewProps> = ({
+  token,
+  initialDraftEvent,
+  onClearInitialDraftEvent,
+  onAuthExpired,
+  onNotify,
+}) => {
+  const [viewMode, setViewMode] = useState<CalendarViewMode>(() => {
+    try {
+      const saved = localStorage.getItem('zeno_cal_view') as CalendarViewMode | null;
+      if (saved && ['day', 'workweek', 'week', 'month', 'agenda'].includes(saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'week';
+  });
+
+  const [hideWeekends, setHideWeekends] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('zeno_cal_hide_weekends') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [cursorDate, setCursorDate] = useState<Date>(() => startOfDay(new Date()));
+  const [calendars, setCalendars] = useState<WorkspaceCalendar[]>([]);
+  const [selectedCalIds, setSelectedCalIds] = useState<string[]>([]);
+  const [events, setEvents] = useState<WorkspaceEvent[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedEvent, setSelectedEvent] = useState<WorkspaceEvent | null>(null);
+
+  // Create Event modal state
+  const [showNewModal, setShowNewModal] = useState(false);
+  const [summary, setSummary] = useState('');
+  const [location, setLocation] = useState('');
+  const [description, setDescription] = useState('');
+  const [attendees, setAttendees] = useState('');
+  const [startDt, setStartDt] = useState(() => {
+    const d = new Date();
+    d.setMinutes(0, 0, 0);
+    d.setHours(d.getHours() + 1);
+    return toLocalDateInput(d);
+  });
+  const [endDt, setEndDt] = useState(() => {
+    const d = new Date();
+    d.setMinutes(0, 0, 0);
+    d.setHours(d.getHours() + 2);
+    return toLocalDateInput(d);
+  });
+  const [addMeetLink, setAddMeetLink] = useState(true);
+
+  const [pendingAction, setPendingAction] = useState<
+    { type: 'create' } | { type: 'delete'; event: WorkspaceEvent } | null
+  >(null);
+  const [mutating, setMutating] = useState(false);
+
+  const handleChangeViewMode = (mode: CalendarViewMode) => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem('zeno_cal_view', mode);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleHideWeekends = (next: boolean) => {
+    setHideWeekends(next);
+    try {
+      localStorage.setItem('zeno_cal_hide_weekends', String(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const dateRange = useMemo(() => {
+    if (viewMode === 'day') {
+      const start = startOfDay(cursorDate);
+      return { start, end: addDays(start, 1) };
+    }
+    if (viewMode === 'workweek' || viewMode === 'week') {
+      const start = startOfWeekMonday(cursorDate);
+      return { start, end: addDays(start, 7) };
+    }
+    if (viewMode === 'month') {
+      const monthFirst = startOfMonth(cursorDate);
+      const gridStart = startOfWeekMonday(monthFirst);
+      return { start: gridStart, end: addDays(gridStart, 42) };
+    }
+    // agenda: 14 days from cursorDate
+    const start = startOfDay(cursorDate);
+    return { start, end: addDays(start, 14) };
+  }, [viewMode, cursorDate]);
+
+  const loadCalendarData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const calList = await listCalendars(token);
+      setCalendars(calList);
+      const activeIds =
+        selectedCalIds.length > 0
+          ? selectedCalIds
+          : calList.filter((c) => c.primary || c.accessRole === 'owner').map((c) => c.id);
+      const effectiveIds = activeIds.length > 0 ? activeIds : calList.slice(0, 1).map((c) => c.id);
+      if (selectedCalIds.length === 0) setSelectedCalIds(effectiveIds);
+
+      const timeMin = dateRange.start.toISOString();
+      const timeMax = dateRange.end.toISOString();
+
+      const allEvs = await Promise.all(
+        effectiveIds.map((id) => {
+          const cal = calList.find((c) => c.id === id);
+          return listEvents(token, id, timeMin, timeMax, cal?.backgroundColor).catch(() => []);
+        })
+      );
+      setEvents(allEvs.flat());
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Errore caricamento calendario.', 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [token, dateRange, selectedCalIds, onAuthExpired, onNotify]);
+
+  useEffect(() => {
+    loadCalendarData();
+  }, [loadCalendarData]);
+
+  useEffect(() => {
+    if (initialDraftEvent) {
+      setSummary(initialDraftEvent.summary);
+      setDescription(initialDraftEvent.description);
+      setAttendees(initialDraftEvent.attendees);
+      if (initialDraftEvent.location !== undefined) {
+        setLocation(initialDraftEvent.location);
+      }
+      if (initialDraftEvent.startDateTime) {
+        setStartDt(initialDraftEvent.startDateTime.slice(0, 16));
+      }
+      if (initialDraftEvent.endDateTime) {
+        setEndDt(initialDraftEvent.endDateTime.slice(0, 16));
+      }
+      setShowNewModal(true);
+      onClearInitialDraftEvent();
+    }
+  }, [initialDraftEvent, onClearInitialDraftEvent]);
+
+  const visibleDays = useMemo(() => {
+    if (viewMode === 'day') {
+      return [startOfDay(cursorDate)];
+    }
+    if (viewMode === 'workweek' || (viewMode === 'week' && hideWeekends)) {
+      const mon = startOfWeekMonday(cursorDate);
+      return Array.from({ length: 5 }, (_, i) => addDays(mon, i));
+    }
+    if (viewMode === 'week') {
+      const mon = startOfWeekMonday(cursorDate);
+      return Array.from({ length: 7 }, (_, i) => addDays(mon, i));
+    }
+    if (viewMode === 'month') {
+      const monthFirst = startOfMonth(cursorDate);
+      const gridStart = startOfWeekMonday(monthFirst);
+      const all = Array.from({ length: 42 }, (_, i) => addDays(gridStart, i));
+      return hideWeekends ? all.filter((d) => !isWeekend(d)) : all;
+    }
+    // agenda
+    const all = Array.from({ length: 14 }, (_, i) => addDays(startOfDay(cursorDate), i));
+    return hideWeekends ? all.filter((d) => !isWeekend(d)) : all;
+  }, [viewMode, cursorDate, hideWeekends]);
+
+  const toggleCalendar = (id: string) => {
+    setSelectedCalIds((prev) =>
+      prev.includes(id) ? (prev.length > 1 ? prev.filter((x) => x !== id) : prev) : [...prev, id]
+    );
+  };
+
+  const navigateStep = (direction: -1 | 1) => {
+    if (viewMode === 'day') {
+      setCursorDate((d) => addDays(d, direction));
+    } else if (viewMode === 'month') {
+      setCursorDate((d) => addMonths(d, direction));
+    } else if (viewMode === 'agenda') {
+      setCursorDate((d) => addDays(d, direction * 14));
+    } else {
+      setCursorDate((d) => addDays(d, direction * 7));
+    }
+  };
+
+  const rangeLabel = useMemo(() => {
+    if (viewMode === 'day') {
+      return new Intl.DateTimeFormat('it-IT', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      }).format(cursorDate);
+    }
+    if (viewMode === 'month') {
+      return new Intl.DateTimeFormat('it-IT', {
+        month: 'long',
+        year: 'numeric',
+      }).format(cursorDate);
+    }
+    const start = visibleDays[0] || cursorDate;
+    const end = visibleDays[visibleDays.length - 1] || cursorDate;
+    const fmt = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short' });
+    return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
+  }, [viewMode, cursorDate, visibleDays]);
+
+  const handleConfirmMutation = async () => {
+    if (!pendingAction) return;
+    setMutating(true);
+    try {
+      if (pendingAction.type === 'create') {
+        const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
+        await createEvent(token, targetCal, {
+          summary: summary.trim() || 'Nuova riunione',
+          location: location.trim(),
+          description: description.trim(),
+          startDateTime: startDt,
+          endDateTime: endDt,
+          attendees: attendees
+            .split(',')
+            .map((a) => a.trim())
+            .filter(Boolean),
+          addMeetLink,
+        });
+        onNotify('Evento creato in Google Calendar.', 'success');
+        setShowNewModal(false);
+        setSummary('');
+        setLocation('');
+        setDescription('');
+        setAttendees('');
+      } else {
+        await deleteEvent(
+          token,
+          pendingAction.event.calendarId || 'primary',
+          pendingAction.event.id
+        );
+        onNotify('Evento eliminato da Google Calendar.', 'success');
+        setSelectedEvent(null);
+      }
+      setPendingAction(null);
+      await loadCalendarData();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        setPendingAction(null);
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Operazione calendario fallita.', 'error');
+        setPendingAction(null);
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const getEventsForDay = (day: Date) => {
+    const dayIso = day.toDateString();
+    return events.filter((ev) => {
+      const startVal = ev.start.dateTime || ev.start.date;
+      if (!startVal) return false;
+      return new Date(startVal).toDateString() === dayIso;
+    });
+  };
+
+  return (
+    <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
+      {/* Outlook Calendar Ribbon */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowNewModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+          >
+            <Plus className="h-4 w-4" />
+            Nuovo evento
+          </button>
+          <button
+            type="button"
+            onClick={() => setCursorDate(startOfDay(new Date()))}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Oggi
+          </button>
+          <div className="flex items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => navigateStep(-1)}
+              className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
+              title="Periodo precedente"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <span className="px-3 text-xs font-semibold capitalize text-slate-800 tabular-nums dark:text-slate-100">
+              {rangeLabel}
+            </span>
+            <button
+              type="button"
+              onClick={() => navigateStep(1)}
+              className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
+              title="Periodo successivo"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* View Mode Switcher */}
+          <div className="flex flex-wrap items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+            {[
+              { id: 'day' as const, label: 'Giorno' },
+              { id: 'workweek' as const, label: 'Sett. lav.' },
+              { id: 'week' as const, label: 'Settimana' },
+              { id: 'month' as const, label: 'Mese' },
+              { id: 'agenda' as const, label: 'Agenda' },
+            ].map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => handleChangeViewMode(v.id)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  viewMode === v.id
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Hide Weekends Toggle */}
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={hideWeekends || viewMode === 'workweek'}
+              disabled={viewMode === 'workweek' || viewMode === 'day'}
+              onChange={(e) => handleToggleHideWeekends(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+            />
+            <span>Nascondi weekend</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={loadCalendarData}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Sincronizza
+          </button>
+        </div>
+      </div>
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Calendars Sidebar */}
+        <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:flex">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            I miei calendari
+          </h3>
+          <div className="mt-3 space-y-1.5">
+            {calendars.map((cal) => {
+              const checked = selectedCalIds.includes(cal.id);
+              return (
+                <label
+                  key={cal.id}
+                  className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleCalendar(cal.id)}
+                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                  />
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                    style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
+                  />
+                  <span className="truncate font-medium">
+                    {cal.primary ? 'Calendario principale' : cal.summary}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* Main Calendar Canvas */}
+        <div className="zeno-scroll flex-1 overflow-auto p-4">
+          {viewMode === 'month' ? (
+            <div
+              className={`grid min-w-[700px] gap-2 ${
+                hideWeekends ? 'grid-cols-5' : 'grid-cols-7'
+              }`}
+            >
+              {(hideWeekends
+                ? ['Lun', 'Mar', 'Mer', 'Gio', 'Ven']
+                : ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom']
+              ).map((label) => (
+                <div
+                  key={label}
+                  className="px-2 py-1 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                >
+                  {label}
+                </div>
+              ))}
+
+              {visibleDays.map((day) => {
+                const dayEvents = getEventsForDay(day);
+                const isToday = new Date().toDateString() === day.toDateString();
+                const inCurrentMonth = day.getMonth() === cursorDate.getMonth();
+                return (
+                  <div
+                    key={day.toISOString()}
+                    className={`flex min-h-[120px] flex-col rounded-xl border p-2 ${
+                      isToday
+                        ? 'border-[#0F6CBD] bg-sky-50/40 dark:border-[#479EF5] dark:bg-sky-950/30'
+                        : inCurrentMonth
+                        ? 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+                        : 'border-slate-200/60 bg-slate-50/60 opacity-65 dark:border-slate-800/60 dark:bg-slate-900/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`text-xs font-bold tabular-nums ${
+                          isToday
+                            ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                            : 'text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        {day.getDate()}
+                      </span>
+                      {dayEvents.length > 0 && (
+                        <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                          {dayEvents.length}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1.5 space-y-1">
+                      {dayEvents.slice(0, 3).map((ev) => (
+                        <button
+                          key={`${ev.calendarId}-${ev.id}`}
+                          type="button"
+                          onClick={() => setSelectedEvent(ev)}
+                          className="flex w-full items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-left text-[11px] text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
+                          />
+                          <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
+                        </button>
+                      ))}
+                      {dayEvents.length > 3 && (
+                        <p className="px-1 text-[10px] font-medium text-slate-500">
+                          +{dayEvents.length - 3} altri
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : viewMode === 'agenda' ? (
+            <div className="mx-auto max-w-4xl space-y-3">
+              {visibleDays.map((day) => {
+                const dayEvents = getEventsForDay(day);
+                const isToday = new Date().toDateString() === day.toDateString();
+                return (
+                  <div
+                    key={day.toISOString()}
+                    className={`rounded-xl border bg-white p-4 dark:bg-slate-900 ${
+                      isToday
+                        ? 'border-[#0F6CBD] dark:border-[#479EF5]'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2 dark:border-slate-800">
+                      <p
+                        className={`font-display text-sm font-bold capitalize ${
+                          isToday
+                            ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {day.toLocaleDateString('it-IT', {
+                          weekday: 'long',
+                          day: 'numeric',
+                          month: 'long',
+                        })}
+                      </p>
+                      <span className="font-mono text-xs text-slate-400 tabular-nums">
+                        {dayEvents.length} eventi
+                      </span>
+                    </div>
+                    {dayEvents.length === 0 ? (
+                      <p className="pt-2.5 text-xs text-slate-400">Nessun impegno programmato.</p>
+                    ) : (
+                      <div className="mt-2.5 space-y-2">
+                        {dayEvents.map((ev) => {
+                          const startStr = ev.start.dateTime
+                            ? new Date(ev.start.dateTime).toLocaleTimeString('it-IT', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : 'Tutto il giorno';
+                          return (
+                            <button
+                              key={`${ev.calendarId}-${ev.id}`}
+                              type="button"
+                              onClick={() => setSelectedEvent(ev)}
+                              className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-left hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950/60"
+                            >
+                              <div className="flex min-w-0 items-center gap-3">
+                                <span
+                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
+                                />
+                                <span className="w-20 shrink-0 font-mono text-xs font-medium text-slate-500 tabular-nums">
+                                  {startStr}
+                                </span>
+                                <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                  {ev.summary || '(Senza titolo)'}
+                                </span>
+                              </div>
+                              {ev.hangoutLink && (
+                                <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                                  <Video className="h-3.5 w-3.5" /> Meet
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div
+              className={`grid gap-2.5 ${
+                viewMode === 'day'
+                  ? 'mx-auto max-w-3xl grid-cols-1'
+                  : visibleDays.length === 5
+                  ? 'min-w-[680px] grid-cols-5'
+                  : 'min-w-[820px] grid-cols-7'
+              }`}
+            >
+              {visibleDays.map((day) => {
+                const dayIso = day.toDateString();
+                const isToday = new Date().toDateString() === dayIso;
+                const dayEvents = getEventsForDay(day);
+
+                return (
+                  <div
+                    key={dayIso}
+                    className={`flex min-h-[460px] flex-col rounded-xl border bg-white dark:bg-slate-900 ${
+                      isToday
+                        ? 'border-[#0F6CBD] dark:border-[#479EF5]'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div
+                      className={`border-b px-3 py-2.5 ${
+                        isToday
+                          ? 'border-[#0F6CBD]/20 bg-sky-50/70 dark:bg-sky-950/40'
+                          : 'border-slate-100 dark:border-slate-800'
+                      }`}
+                    >
+                      <p className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
+                        {day.toLocaleDateString('it-IT', {
+                          weekday: viewMode === 'day' ? 'long' : 'short',
+                        })}
+                      </p>
+                      <p
+                        className={`mt-0.5 text-lg font-bold tabular-nums ${
+                          isToday
+                            ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {day.getDate()}
+                      </p>
+                    </div>
+
+                    <div className="flex-1 space-y-2 p-2">
+                      {loading && dayEvents.length === 0 ? (
+                        <div className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800" />
+                      ) : dayEvents.length === 0 ? (
+                        <p className="py-6 text-center text-[11px] text-slate-400">Nessun evento</p>
+                      ) : (
+                        dayEvents.map((ev) => {
+                          const startStr = ev.start.dateTime
+                            ? new Date(ev.start.dateTime).toLocaleTimeString('it-IT', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : 'Tutto il giorno';
+                          return (
+                            <button
+                              key={`${ev.calendarId}-${ev.id}`}
+                              type="button"
+                              onClick={() => setSelectedEvent(ev)}
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50/80 p-2 text-left transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5] dark:hover:bg-slate-800"
+                            >
+                              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 tabular-nums dark:text-slate-400">
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
+                                />
+                                <span>{startStr}</span>
+                              </div>
+                              <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                {ev.summary || '(Senza titolo)'}
+                              </p>
+                              {ev.hangoutLink && (
+                                <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                                  <Video className="h-3 w-3" /> Google Meet
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Selected Event Inspector Modal */}
+      {selectedEvent && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/40 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                  <CalendarIcon className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                    {selectedEvent.summary || '(Senza titolo)'}
+                  </h3>
+                  <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                    <Clock className="h-3.5 w-3.5" />
+                    {selectedEvent.start.dateTime
+                      ? `${new Date(selectedEvent.start.dateTime).toLocaleString('it-IT', {
+                          weekday: 'short',
+                          day: 'numeric',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}`
+                      : selectedEvent.start.date}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedEvent(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+              {selectedEvent.location && (
+                <div className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 text-slate-400" />
+                  <span>{selectedEvent.location}</span>
+                </div>
+              )}
+              {selectedEvent.hangoutLink && (
+                <a
+                  href={selectedEvent.hangoutLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-sky-50 px-3 py-2 font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                >
+                  <Video className="h-4 w-4" />
+                  Partecipa con Google Meet
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+              {selectedEvent.attendees && selectedEvent.attendees.length > 0 && (
+                <div className="flex items-start gap-2 pt-1">
+                  <Users className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                  <div className="space-y-0.5">
+                    {selectedEvent.attendees.map((a) => (
+                      <p key={a.email}>
+                        {a.displayName ? `${a.displayName} (${a.email})` : a.email}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {selectedEvent.description && (
+                <p className="whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
+                  {selectedEvent.description}
+                </p>
+              )}
+            </div>
+
+            <div className="mt-6 flex items-center justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setPendingAction({ type: 'delete', event: selectedEvent })}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Elimina evento
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedEvent(null)}
+                className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Chiudi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* New Event Modal */}
+      {showNewModal && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/40 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Nuovo evento in Google Calendar
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowNewModal(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Titolo evento
+                </label>
+                <input
+                  type="text"
+                  value={summary}
+                  onChange={(e) => setSummary(e.target.value)}
+                  placeholder="Es. Allineamento settimanale team"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Inizio
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={startDt}
+                    onChange={(e) => setStartDt(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Fine
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={endDt}
+                    onChange={(e) => setEndDt(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Partecipanti (email separate da virgola)
+                </label>
+                <input
+                  type="text"
+                  value={attendees}
+                  onChange={(e) => setAttendees(e.target.value)}
+                  placeholder="collega@azienda.it, direzione@azienda.it"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Luogo o sala riunioni
+                </label>
+                <input
+                  type="text"
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
+                  placeholder="Sala Riunioni A"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={addMeetLink}
+                  onChange={(e) => setAddMeetLink(e.target.checked)}
+                  className="h-4 w-4 rounded accent-[#0F6CBD]"
+                />
+                Genera automaticamente link Google Meet
+              </label>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Descrizione / Ordine del giorno
+                </label>
+                <textarea
+                  rows={3}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowNewModal(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                disabled={!summary.trim()}
+                onClick={() => setPendingAction({ type: 'create' })}
+                className="rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                Salva evento
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={pendingAction !== null}
+        variant={pendingAction?.type === 'delete' ? 'danger' : 'primary'}
+        title={
+          pendingAction?.type === 'delete'
+            ? 'Eliminare questo evento?'
+            : 'Creare evento in Google Calendar?'
+        }
+        description={
+          pendingAction?.type === 'delete'
+            ? 'L’evento verrà rimosso dal tuo calendario Google Workspace.'
+            : 'L’evento verrà salvato nel tuo calendario e verranno inviati gli inviti agli eventuali partecipanti.'
+        }
+        details={
+          pendingAction?.type === 'delete'
+            ? [pendingAction.event.summary || '(Senza titolo)']
+            : [
+                `Titolo: ${summary || 'Nuova riunione'}`,
+                `Inizio: ${new Date(startDt).toLocaleString('it-IT')}`,
+                ...(attendees.trim() ? [`Invitati: ${attendees}`] : []),
+              ]
+        }
+        confirmLabel={pendingAction?.type === 'delete' ? 'Elimina' : 'Crea evento'}
+        loading={mutating}
+        onConfirm={handleConfirmMutation}
+        onCancel={() => setPendingAction(null)}
+      />
+    </div>
+  );
+};

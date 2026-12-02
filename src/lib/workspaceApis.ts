@@ -1,0 +1,1036 @@
+import { WorkspaceAuthError } from './gmailApi';
+
+async function googleApiFetch<T>(
+  token: string,
+  url: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(init.headers || {}),
+    },
+  });
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+
+  if (!res.ok) {
+    let errMsg = `Errore Google Workspace (${res.status})`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.error?.message) errMsg = errBody.error.message;
+    } catch {
+      // ignore
+    }
+    throw new Error(errMsg);
+  }
+
+  if (res.status === 204) return {} as T;
+  const text = await res.text();
+  return (text ? JSON.parse(text) : {}) as T;
+}
+
+// ==========================================
+// GOOGLE CALENDAR API
+// ==========================================
+
+export interface WorkspaceCalendar {
+  id: string;
+  summary: string;
+  primary?: boolean;
+  backgroundColor?: string;
+  foregroundColor?: string;
+  accessRole?: string;
+}
+
+export interface WorkspaceEvent {
+  id: string;
+  summary?: string;
+  description?: string;
+  location?: string;
+  start: { dateTime?: string; date?: string; timeZone?: string };
+  end: { dateTime?: string; date?: string; timeZone?: string };
+  hangoutLink?: string;
+  htmlLink?: string;
+  status?: string;
+  organizer?: { email?: string; displayName?: string; self?: boolean };
+  attendees?: { email: string; displayName?: string; responseStatus?: string }[];
+  calendarId?: string;
+  calendarColor?: string;
+}
+
+export async function listCalendars(token: string): Promise<WorkspaceCalendar[]> {
+  const res = await googleApiFetch<{ items?: WorkspaceCalendar[] }>(
+    token,
+    'https://www.googleapis.com/calendar/v3/users/me/calendarList'
+  );
+  return res.items || [];
+}
+
+export async function listEvents(
+  token: string,
+  calendarId: string,
+  timeMin: string,
+  timeMax: string,
+  calendarColor?: string
+): Promise<WorkspaceEvent[]> {
+  const params = new URLSearchParams({
+    timeMin,
+    timeMax,
+    singleEvents: 'true',
+    orderBy: 'startTime',
+    maxResults: '150',
+  });
+  const res = await googleApiFetch<{ items?: WorkspaceEvent[] }>(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`
+  );
+  return (res.items || []).map((ev) => ({
+    ...ev,
+    calendarId,
+    calendarColor,
+  }));
+}
+
+export interface CreateEventPayload {
+  summary: string;
+  description?: string;
+  location?: string;
+  startDateTime: string;
+  endDateTime: string;
+  attendees?: string[];
+  addMeetLink?: boolean;
+}
+
+export async function createEvent(
+  token: string,
+  calendarId: string,
+  payload: CreateEventPayload
+): Promise<WorkspaceEvent> {
+  const body: Record<string, unknown> = {
+    summary: payload.summary,
+    description: payload.description || '',
+    location: payload.location || '',
+    start: { dateTime: new Date(payload.startDateTime).toISOString() },
+    end: { dateTime: new Date(payload.endDateTime).toISOString() },
+    attendees: (payload.attendees || [])
+      .filter((e) => e.trim())
+      .map((email) => ({ email: email.trim() })),
+  };
+
+  if (payload.addMeetLink) {
+    body.conferenceData = {
+      createRequest: {
+        requestId: `zeno-${Date.now()}`,
+        conferenceSolutionKey: { type: 'hangoutsMeet' },
+      },
+    };
+  }
+
+  const query = payload.addMeetLink ? '?conferenceDataVersion=1' : '';
+  return googleApiFetch<WorkspaceEvent>(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events${query}`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export async function deleteEvent(
+  token: string,
+  calendarId: string,
+  eventId: string
+): Promise<void> {
+  await googleApiFetch(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+// ==========================================
+// GOOGLE PEOPLE & DIRECTORY API
+// ==========================================
+
+export interface WorkspaceContact {
+  resourceName: string;
+  name: string;
+  email: string;
+  phone?: string;
+  organization?: string;
+  jobTitle?: string;
+  photoUrl?: string;
+  source: 'personal' | 'directory';
+}
+
+interface RawPerson {
+  resourceName: string;
+  names?: { displayName?: string }[];
+  emailAddresses?: { value?: string }[];
+  phoneNumbers?: { value?: string }[];
+  organizations?: { name?: string; title?: string }[];
+  photos?: { url?: string }[];
+}
+
+function mapRawPerson(p: RawPerson, source: 'personal' | 'directory'): WorkspaceContact | null {
+  const email = p.emailAddresses?.[0]?.value || '';
+  const name = p.names?.[0]?.displayName || email;
+  if (!name && !email) return null;
+  return {
+    resourceName: p.resourceName,
+    name: name || email,
+    email,
+    phone: p.phoneNumbers?.[0]?.value,
+    organization: p.organizations?.[0]?.name,
+    jobTitle: p.organizations?.[0]?.title,
+    photoUrl: p.photos?.[0]?.url,
+    source,
+  };
+}
+
+export async function listContacts(token: string): Promise<WorkspaceContact[]> {
+  const res = await googleApiFetch<{ connections?: RawPerson[] }>(
+    token,
+    'https://people.googleapis.com/v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations,photos&pageSize=200&sortOrder=FIRST_NAME_ASCENDING'
+  );
+  return (res.connections || [])
+    .map((p) => mapRawPerson(p, 'personal'))
+    .filter((c): c is WorkspaceContact => c !== null);
+}
+
+export async function listDirectoryPeople(token: string, query = ''): Promise<WorkspaceContact[]> {
+  try {
+    const base = query.trim()
+      ? `https://people.googleapis.com/v1/people:searchDirectoryPeople?query=${encodeURIComponent(query.trim())}&readMask=names,emailAddresses,phoneNumbers,organizations,photos&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=50`
+      : `https://people.googleapis.com/v1/people:listDirectoryPeople?readMask=names,emailAddresses,phoneNumbers,organizations,photos&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=100`;
+
+    const res = await googleApiFetch<{ people?: RawPerson[] }>(token, base);
+    return (res.people || [])
+      .map((p) => mapRawPerson(p, 'directory'))
+      .filter((c): c is WorkspaceContact => c !== null);
+  } catch {
+    // Consumer Gmail accounts or restricted domains may return 403/400 on directory API
+    return [];
+  }
+}
+
+export async function createContact(
+  token: string,
+  payload: { givenName: string; familyName: string; email: string; phone?: string; organization?: string; jobTitle?: string }
+): Promise<WorkspaceContact> {
+  const body = {
+    names: [{ givenName: payload.givenName, familyName: payload.familyName }],
+    emailAddresses: payload.email ? [{ value: payload.email }] : [],
+    phoneNumbers: payload.phone ? [{ value: payload.phone }] : [],
+    organizations:
+      payload.organization || payload.jobTitle
+        ? [{ name: payload.organization || '', title: payload.jobTitle || '' }]
+        : [],
+  };
+  const created = await googleApiFetch<RawPerson>(
+    token,
+    'https://people.googleapis.com/v1/people:createContact?personFields=names,emailAddresses,phoneNumbers,organizations,photos',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+  return (
+    mapRawPerson(created, 'personal') || {
+      resourceName: created.resourceName,
+      name: `${payload.givenName} ${payload.familyName}`.trim(),
+      email: payload.email,
+      source: 'personal',
+    }
+  );
+}
+
+export async function deleteContact(token: string, resourceName: string): Promise<void> {
+  await googleApiFetch(
+    token,
+    `https://people.googleapis.com/v1/${resourceName}:deleteContact`,
+    { method: 'DELETE' }
+  );
+}
+
+// ==========================================
+// GOOGLE TASKS API
+// ==========================================
+
+export interface WorkspaceTaskList {
+  id: string;
+  title: string;
+  updated?: string;
+}
+
+export interface WorkspaceTask {
+  id: string;
+  title: string;
+  notes?: string;
+  status: 'needsAction' | 'completed';
+  due?: string;
+  completed?: string;
+  updated?: string;
+}
+
+export async function listTaskLists(token: string): Promise<WorkspaceTaskList[]> {
+  const res = await googleApiFetch<{ items?: WorkspaceTaskList[] }>(
+    token,
+    'https://tasks.googleapis.com/tasks/v1/users/@me/lists'
+  );
+  return res.items || [];
+}
+
+export async function listTasks(token: string, taskListId: string): Promise<WorkspaceTask[]> {
+  const res = await googleApiFetch<{ items?: WorkspaceTask[] }>(
+    token,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks?showCompleted=true&showHidden=true&maxResults=100`
+  );
+  return res.items || [];
+}
+
+export async function createTask(
+  token: string,
+  taskListId: string,
+  payload: { title: string; notes?: string; due?: string }
+): Promise<WorkspaceTask> {
+  const body: Record<string, string> = { title: payload.title };
+  if (payload.notes) body.notes = payload.notes;
+  if (payload.due) body.due = new Date(payload.due).toISOString();
+  return googleApiFetch<WorkspaceTask>(
+    token,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export async function updateTask(
+  token: string,
+  taskListId: string,
+  taskId: string,
+  patch: Partial<Pick<WorkspaceTask, 'title' | 'notes' | 'status' | 'due'>>
+): Promise<WorkspaceTask> {
+  return googleApiFetch<WorkspaceTask>(
+    token,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteTask(
+  token: string,
+  taskListId: string,
+  taskId: string
+): Promise<void> {
+  await googleApiFetch(
+    token,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+// ==========================================
+// GOOGLE DRIVE API
+// ==========================================
+
+export interface DriveFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  iconLink?: string;
+  owners?: { displayName?: string; emailAddress?: string }[];
+  shared?: boolean;
+}
+
+export async function listDriveFiles(
+  token: string,
+  query = '',
+  filterType: 'all' | 'docs' | 'sheets' | 'slides' | 'pdf' | 'folders' = 'all',
+  pageToken?: string
+): Promise<{ files: DriveFile[]; nextPageToken?: string }> {
+  const qParts: string[] = ['trashed = false'];
+  if (query.trim()) {
+    const escaped = query.trim().replace(/'/g, "\\'");
+    qParts.push(`name contains '${escaped}'`);
+  }
+  if (filterType === 'docs') {
+    qParts.push("mimeType = 'application/vnd.google-apps.document'");
+  } else if (filterType === 'sheets') {
+    qParts.push("mimeType = 'application/vnd.google-apps.spreadsheet'");
+  } else if (filterType === 'slides') {
+    qParts.push("mimeType = 'application/vnd.google-apps.presentation'");
+  } else if (filterType === 'pdf') {
+    qParts.push("mimeType = 'application/pdf'");
+  } else if (filterType === 'folders') {
+    qParts.push("mimeType = 'application/vnd.google-apps.folder'");
+  }
+
+  const params = new URLSearchParams({
+    q: qParts.join(' and '),
+    pageSize: '40',
+    orderBy: 'modifiedTime desc',
+    fields:
+      'nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,iconLink,owners,shared)',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+
+  const res = await googleApiFetch<{ files?: DriveFile[]; nextPageToken?: string }>(
+    token,
+    `https://www.googleapis.com/drive/v3/files?${params.toString()}`
+  );
+  return {
+    files: res.files || [],
+    nextPageToken: res.nextPageToken,
+  };
+}
+
+export async function downloadDriveFileAsBlob(
+  token: string,
+  file: DriveFile
+): Promise<{ blob: Blob; filename: string; mimeType: string }> {
+  const isGoogleWorkspaceDoc = file.mimeType.startsWith('application/vnd.google-apps.');
+  let url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`;
+  let outMime = file.mimeType || 'application/octet-stream';
+  let outName = file.name;
+
+  if (isGoogleWorkspaceDoc) {
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      file.id
+    )}/export?mimeType=application/pdf`;
+    outMime = 'application/pdf';
+    if (!outName.toLowerCase().endsWith('.pdf')) outName = `${outName}.pdf`;
+  }
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Impossibile scaricare "${file.name}" da Google Drive (${res.status}).`);
+  }
+  const blob = await res.blob();
+  return { blob, filename: outName, mimeType: outMime };
+}
+
+export class DriveEditScopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DriveEditScopeError';
+  }
+}
+
+export interface InAppDriveContent {
+  kind: 'html' | 'sheet' | 'text' | 'pdf' | 'image' | 'binary';
+  textContent?: string;
+  blob?: Blob;
+  editable: boolean;
+}
+
+export async function readDriveFileInApp(
+  token: string,
+  file: DriveFile
+): Promise<InAppDriveContent> {
+  const mime = file.mimeType || '';
+  if (mime === 'application/vnd.google-apps.document') {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}/export?mimeType=text/html`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (!res.ok) throw new Error(`Impossibile aprire "${file.name}" (${res.status}).`);
+    return { kind: 'html', textContent: await res.text(), editable: true };
+  }
+
+  if (mime === 'application/vnd.google-apps.spreadsheet') {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}/export?mimeType=text/csv`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (!res.ok) throw new Error(`Impossibile aprire "${file.name}" (${res.status}).`);
+    return { kind: 'sheet', textContent: await res.text(), editable: true };
+  }
+
+  if (mime === 'application/vnd.google-apps.presentation') {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}/export?mimeType=application/pdf`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (!res.ok) throw new Error(`Impossibile aprire "${file.name}" (${res.status}).`);
+    return { kind: 'pdf', blob: await res.blob(), editable: false };
+  }
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) throw new Error(`Impossibile aprire "${file.name}" (${res.status}).`);
+
+  if (mime === 'application/pdf') {
+    return { kind: 'pdf', blob: await res.blob(), editable: false };
+  }
+  if (mime.startsWith('image/')) {
+    return { kind: 'image', blob: await res.blob(), editable: false };
+  }
+  if (
+    mime === 'text/csv' ||
+    file.name.toLowerCase().endsWith('.csv')
+  ) {
+    return { kind: 'sheet', textContent: await res.text(), editable: true };
+  }
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    /\.(txt|md|json|log|xml|html|htm)$/i.test(file.name)
+  ) {
+    const text = await res.text();
+    const isHtml = mime === 'text/html' || /\.(html|htm)$/i.test(file.name);
+    return { kind: isHtml ? 'html' : 'text', textContent: text, editable: true };
+  }
+
+  return { kind: 'binary', blob: await res.blob(), editable: false };
+}
+
+export async function createDriveDocument(
+  token: string,
+  opts: {
+    name: string;
+    kind: 'doc' | 'sheet' | 'slide' | 'text';
+    content: string;
+  }
+): Promise<DriveFile> {
+  if (opts.kind === 'slide') {
+    return googleApiFetch<DriveFile>(
+      token,
+      'https://www.googleapis.com/drive/v3/files?fields=id,name,mimeType,modifiedTime,webViewLink',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: opts.name,
+          mimeType: 'application/vnd.google-apps.presentation',
+        }),
+      }
+    );
+  }
+
+  const targetMime =
+    opts.kind === 'doc'
+      ? 'application/vnd.google-apps.document'
+      : opts.kind === 'sheet'
+      ? 'application/vnd.google-apps.spreadsheet'
+      : 'text/plain';
+
+  const sourceMime =
+    opts.kind === 'doc'
+      ? 'text/html'
+      : opts.kind === 'sheet'
+      ? 'text/csv'
+      : 'text/plain';
+
+  const boundary = `zeno_doc_${Date.now()}`;
+  const metadata = { name: opts.name, mimeType: targetMime };
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${sourceMime}; charset=UTF-8\r\n\r\n` +
+    `${opts.content}\r\n` +
+    `--${boundary}--`;
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Creazione file su Google Drive non riuscita (${res.status}).`);
+  }
+  return res.json() as Promise<DriveFile>;
+}
+
+export async function updateDriveDocument(
+  token: string,
+  file: DriveFile,
+  content: string
+): Promise<DriveFile> {
+  const sourceMime =
+    file.mimeType === 'application/vnd.google-apps.document' || file.mimeType === 'text/html'
+      ? 'text/html'
+      : file.mimeType === 'application/vnd.google-apps.spreadsheet' ||
+        file.mimeType === 'text/csv' ||
+        file.name.toLowerCase().endsWith('.csv')
+      ? 'text/csv'
+      : 'text/plain';
+
+  const res = await fetch(
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+      file.id
+    )}?uploadType=media&fields=id,name,mimeType,modifiedTime,webViewLink`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `${sourceMime}; charset=UTF-8`,
+      },
+      body: content,
+    }
+  );
+
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (res.status === 403) {
+    throw new DriveEditScopeError(
+      'Questo file preesistente è in sola lettura per Zeno (scope drive.file). Puoi salvarne una nuova copia modificata direttamente su Drive.'
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`Aggiornamento file non riuscito (${res.status}).`);
+  }
+  return res.json() as Promise<DriveFile>;
+}
+
+export async function uploadFileToDrive(
+  token: string,
+  filename: string,
+  mimeType: string,
+  blob: Blob
+): Promise<DriveFile> {
+  const metadata = {
+    name: filename,
+    mimeType: mimeType || 'application/octet-stream',
+  };
+  const boundary = `zeno_drive_${Date.now()}`;
+  const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
+    metadata
+  )}\r\n--${boundary}\r\nContent-Type: ${mimeType || 'application/octet-stream'}\r\n\r\n`;
+  const endPart = `\r\n--${boundary}--`;
+
+  const body = new Blob([metaPart, blob, endPart], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Salvataggio su Google Drive non riuscito (${res.status}).`);
+  }
+  return res.json() as Promise<DriveFile>;
+}
+
+// ==========================================
+// QUICK NOTES (STORED IN GOOGLE DRIVE JSON)
+// ==========================================
+
+export type NoteColor = 'amber' | 'sky' | 'emerald' | 'slate';
+
+export interface ZenoNote {
+  id: string;
+  title: string;
+  content: string;
+  color: NoteColor;
+  pinned: boolean;
+  updatedAt: number;
+}
+
+const ZENO_NOTES_FILENAME = 'zeno-notes.json';
+
+export async function loadZenoNotesFromDrive(
+  token: string
+): Promise<{ fileId: string | null; notes: ZenoNote[] }> {
+  const params = new URLSearchParams({
+    q: `name = '${ZENO_NOTES_FILENAME}' and trashed = false`,
+    pageSize: '5',
+    orderBy: 'modifiedTime desc',
+    fields: 'files(id,name,modifiedTime)',
+  });
+  const listRes = await googleApiFetch<{ files?: DriveFile[] }>(
+    token,
+    `https://www.googleapis.com/drive/v3/files?${params.toString()}`
+  );
+  const target = listRes.files?.[0];
+  if (!target) {
+    return { fileId: null, notes: [] };
+  }
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(target.id)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Impossibile leggere le note da Google Drive (${res.status}).`);
+  }
+  try {
+    const parsed = (await res.json()) as { notes?: ZenoNote[] } | ZenoNote[];
+    const notes = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.notes)
+      ? parsed.notes
+      : [];
+    return { fileId: target.id, notes };
+  } catch {
+    return { fileId: target.id, notes: [] };
+  }
+}
+
+export async function saveZenoNotesToDrive(
+  token: string,
+  notes: ZenoNote[],
+  existingFileId?: string | null
+): Promise<string> {
+  const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), notes }, null, 2);
+
+  if (existingFileId) {
+    const patchRes = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+        existingFileId
+      )}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: payload,
+      }
+    );
+    if (patchRes.status === 401) throw new WorkspaceAuthError();
+    if (patchRes.ok) {
+      const data = (await patchRes.json()) as { id: string };
+      return data.id || existingFileId;
+    }
+    if (patchRes.status !== 403 && patchRes.status !== 404) {
+      throw new Error(`Salvataggio note su Drive non riuscito (${patchRes.status}).`);
+    }
+  }
+
+  const boundary = `zeno_notes_${Date.now()}`;
+  const metadata = {
+    name: ZENO_NOTES_FILENAME,
+    mimeType: 'application/json',
+  };
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${payload}\r\n` +
+    `--${boundary}--`;
+
+  const createRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+  if (createRes.status === 401) throw new WorkspaceAuthError();
+  if (!createRes.ok) {
+    throw new Error(`Creazione archivio note su Drive non riuscita (${createRes.status}).`);
+  }
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+// ==========================================
+// GOOGLE CHAT API
+// ==========================================
+
+export class ChatAppNotConfiguredError extends Error {
+  consoleUrl: string;
+  constructor(message: string, projectId = 'gen-lang-client-0648672829') {
+    super(message);
+    this.name = 'ChatAppNotConfiguredError';
+    this.consoleUrl = `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${projectId}`;
+  }
+}
+
+export interface ChatSpace {
+  name: string;
+  displayName?: string;
+  spaceType?: string;
+  singleUserBotDm?: boolean;
+  spaceThreadingState?: string;
+  lastActiveTime?: string;
+  resolvedDisplayName?: string;
+  partnerEmail?: string;
+}
+
+export interface ChatMembership {
+  name: string;
+  role?: string;
+  member?: {
+    name?: string;
+    displayName?: string;
+    type?: string;
+  };
+}
+
+export interface ChatMessage {
+  name: string;
+  text?: string;
+  formattedText?: string;
+  createTime?: string;
+  sender?: {
+    name?: string;
+    displayName?: string;
+    type?: string;
+  };
+}
+
+function handleChatHttpError(status: number, errBodyText: string): never {
+  let errMsg = `Errore Google Chat (${status})`;
+  try {
+    const errBody = JSON.parse(errBodyText);
+    if (errBody?.error?.message) errMsg = errBody.error.message;
+  } catch {
+    // ignore
+  }
+  if (status === 404 && errMsg.toLowerCase().includes('chat app not found')) {
+    throw new ChatAppNotConfiguredError(errMsg);
+  }
+  if (errMsg.toLowerCase().includes('chat app not found')) {
+    throw new ChatAppNotConfiguredError(errMsg);
+  }
+  throw new Error(errMsg);
+}
+
+export async function listChatSpaces(token: string): Promise<ChatSpace[]> {
+  const res = await fetch('https://chat.googleapis.com/v1/spaces?pageSize=50', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  const data = (await res.json()) as { spaces?: ChatSpace[] };
+  return data.spaces || [];
+}
+
+export async function listChatMembers(
+  token: string,
+  spaceName: string
+): Promise<ChatMembership[]> {
+  try {
+    const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/members?pageSize=20`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (!res.ok) return [];
+    const data = (await res.json()) as { memberships?: ChatMembership[] };
+    return data.memberships || [];
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    return [];
+  }
+}
+
+export async function findDirectMessageSpace(
+  token: string,
+  email: string
+): Promise<ChatSpace | null> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) return null;
+  const userResource = `users/${cleanEmail}`;
+  const res = await fetch(
+    `https://chat.googleapis.com/v1/spaces:findDirectMessage?name=${encodeURIComponent(
+      userResource
+    )}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (res.status === 404) {
+    const bodyText = await res.text();
+    if (bodyText.toLowerCase().includes('chat app not found')) {
+      handleChatHttpError(res.status, bodyText);
+    }
+    return null;
+  }
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  return (await res.json()) as ChatSpace;
+}
+
+export async function setupDirectMessageSpace(
+  token: string,
+  email: string
+): Promise<ChatSpace> {
+  const cleanEmail = email.trim();
+  const res = await fetch('https://chat.googleapis.com/v1/spaces:setup', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      space: {
+        spaceType: 'DIRECT_MESSAGE',
+        singleUserBotDm: false,
+      },
+      memberships: [
+        {
+          member: {
+            name: `users/${cleanEmail}`,
+            type: 'HUMAN',
+          },
+        },
+      ],
+    }),
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  return (await res.json()) as ChatSpace;
+}
+
+export async function setupGroupChatSpace(
+  token: string,
+  displayName: string,
+  memberEmails: string[]
+): Promise<ChatSpace> {
+  const cleanEmails = Array.from(
+    new Set(memberEmails.map((e) => e.trim()).filter(Boolean))
+  );
+  const res = await fetch('https://chat.googleapis.com/v1/spaces:setup', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      space: {
+        spaceType: 'SPACE',
+        displayName: displayName.trim(),
+      },
+      memberships: cleanEmails.map((email) => ({
+        member: {
+          name: `users/${email}`,
+          type: 'HUMAN',
+        },
+      })),
+    }),
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  return (await res.json()) as ChatSpace;
+}
+
+export async function listChatMessages(token: string, spaceName: string): Promise<ChatMessage[]> {
+  const res = await fetch(
+    `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=60&orderBy=createTime desc`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  const data = (await res.json()) as { messages?: ChatMessage[] };
+  return (data.messages || []).reverse();
+}
+
+export async function sendChatMessage(
+  token: string,
+  spaceName: string,
+  text: string
+): Promise<ChatMessage> {
+  const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ text }),
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  return (await res.json()) as ChatMessage;
+}
+
+// ==========================================
+// GOOGLE MEET API v2
+// ==========================================
+
+export interface MeetSpace {
+  name: string;
+  meetingUri: string;
+  meetingCode: string;
+  config?: {
+    accessType?: string;
+  };
+}
+
+export interface MeetConferenceRecord {
+  name: string;
+  startTime?: string;
+  endTime?: string;
+  space?: string;
+}
+
+export async function createMeetSpace(token: string): Promise<MeetSpace> {
+  return googleApiFetch<MeetSpace>(token, 'https://meet.googleapis.com/v2/spaces', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function listMeetConferenceRecords(token: string): Promise<MeetConferenceRecord[]> {
+  try {
+    const res = await googleApiFetch<{ conferenceRecords?: MeetConferenceRecord[] }>(
+      token,
+      'https://meet.googleapis.com/v2/conferenceRecords?pageSize=15'
+    );
+    return res.conferenceRecords || [];
+  } catch {
+    return [];
+  }
+}

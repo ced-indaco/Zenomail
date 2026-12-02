@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="zenoBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F6CBD"/>
+      <stop offset="100%" stop-color="#0A4B8A"/>
+    </linearGradient>
+    <linearGradient id="flapGrad" x1="96" y1="144" x2="416" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCEBFA"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#zenoBg)"/>
+  <rect x="88" y="136" width="336" height="240" rx="28" fill="#FFFFFF" fill-opacity="0.16"/>
+  <rect x="96" y="144" width="320" height="224" rx="24" fill="#FFFFFF"/>
+  <path d="M104 156L256 272L408 156" stroke="#0F6CBD" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M104 352L198 256M408 352L314 256" stroke="#93C5FD" stroke-width="18" stroke-linecap="round"/>
+  <rect x="196" y="102" width="120" height="24" rx="12" fill="#60A5FA"/>
+</svg>

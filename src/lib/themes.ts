@@ -1,0 +1,444 @@
+export type ThemeId =
+  | 'outlook-classic'
+  | 'sap-fiori'
+  | 'saas-minimal'
+  | 'warm-neutral'
+  | 'officina-dark'
+  | 'rosso-spm'
+  | 'excel-2024'
+  | 'apple-minimal'
+  | 'blueprint-tecnico'
+  | 'material-3'
+  | 'windows-11'
+  | 'ubuntu-26'
+  | 'lcars'
+  | 'fallout-pipboy'
+  | 'alien-nostromo'
+  | 'braun-atelier';
+
+export interface ZenoTheme {
+  id: ThemeId;
+  name: string;
+  description: string;
+  isDark: boolean;
+  accent: string;
+  accentHover: string;
+  canvas: string;
+  rail: string;
+  surface: string;
+  elevated: string;
+  border: string;
+  swatchBg: string;
+  swatchRail: string;
+  swatchAccent: string;
+  monoUI?: boolean;
+}
+
+export const ZENO_THEMES: ZenoTheme[] = [
+  {
+    id: 'outlook-classic',
+    name: 'Outlook Classico',
+    description: 'Blu Microsoft e grigio perla',
+    isDark: false,
+    accent: '#0F6CBD',
+    accentHover: '#0C5AA0',
+    canvas: '#F5F7FA',
+    rail: '#EEF2F6',
+    surface: '#FFFFFF',
+    elevated: '#F1F5F9',
+    border: '#E2E8F0',
+    swatchBg: '#F5F7FA',
+    swatchRail: '#EEF2F6',
+    swatchAccent: '#0F6CBD',
+  },
+  {
+    id: 'sap-fiori',
+    name: 'SAP Fiori',
+    description: 'Horizon Blue aziendale pulito',
+    isDark: false,
+    accent: '#0070F2',
+    accentHover: '#0057C2',
+    canvas: '#F5F6F7',
+    rail: '#EAECEE',
+    surface: '#FFFFFF',
+    elevated: '#EFF1F4',
+    border: '#D9DFE6',
+    swatchBg: '#F5F6F7',
+    swatchRail: '#EAECEE',
+    swatchAccent: '#0070F2',
+  },
+  {
+    id: 'saas-minimal',
+    name: 'SaaS Minimal',
+    description: 'Monocromatico grafite essenziale',
+    isDark: false,
+    accent: '#18181B',
+    accentHover: '#27272A',
+    canvas: '#FAFAFA',
+    rail: '#F4F4F5',
+    surface: '#FFFFFF',
+    elevated: '#F4F4F5',
+    border: '#E4E4E7',
+    swatchBg: '#FAFAFA',
+    swatchRail: '#F4F4F5',
+    swatchAccent: '#18181B',
+  },
+  {
+    id: 'warm-neutral',
+    name: 'Warm Neutral',
+    description: 'Carta avorio calda e tono caffè',
+    isDark: false,
+    accent: '#8C5327',
+    accentHover: '#70411E',
+    canvas: '#F7F4EF',
+    rail: '#ECE6DC',
+    surface: '#FCFBF8',
+    elevated: '#F1ECE3',
+    border: '#E3DDD2',
+    swatchBg: '#F7F4EF',
+    swatchRail: '#ECE6DC',
+    swatchAccent: '#8C5327',
+  },
+  {
+    id: 'officina-dark',
+    name: 'Officina Dark',
+    description: 'Antracite industriale e ambra',
+    isDark: true,
+    accent: '#F59E0B',
+    accentHover: '#D97706',
+    canvas: '#121417',
+    rail: '#0B0D0F',
+    surface: '#1B1F24',
+    elevated: '#242A31',
+    border: '#2D343D',
+    swatchBg: '#121417',
+    swatchRail: '#0B0D0F',
+    swatchAccent: '#F59E0B',
+  },
+  {
+    id: 'rosso-spm',
+    name: 'Rosso SPM',
+    description: 'Rosso tecnico su base chiara',
+    isDark: false,
+    accent: '#C81E1E',
+    accentHover: '#A61717',
+    canvas: '#F9F6F6',
+    rail: '#F1EAEA',
+    surface: '#FFFFFF',
+    elevated: '#F5EFEF',
+    border: '#E7DCDC',
+    swatchBg: '#F9F6F6',
+    swatchRail: '#F1EAEA',
+    swatchAccent: '#C81E1E',
+  },
+  {
+    id: 'excel-2024',
+    name: 'Excel 2024',
+    description: 'Verde Office e griglie nitide',
+    isDark: false,
+    accent: '#107C41',
+    accentHover: '#0B5E31',
+    canvas: '#F3F6F4',
+    rail: '#E7EFEA',
+    surface: '#FFFFFF',
+    elevated: '#ECF3EF',
+    border: '#D5E2DA',
+    swatchBg: '#F3F6F4',
+    swatchRail: '#E7EFEA',
+    swatchAccent: '#107C41',
+  },
+  {
+    id: 'apple-minimal',
+    name: 'Apple Minimal',
+    description: 'macOS Silver e System Blue',
+    isDark: false,
+    accent: '#007AFF',
+    accentHover: '#0062CC',
+    canvas: '#F5F5F7',
+    rail: '#ECECEE',
+    surface: '#FFFFFF',
+    elevated: '#F0F0F2',
+    border: '#DFDFE4',
+    swatchBg: '#F5F5F7',
+    swatchRail: '#ECECEE',
+    swatchAccent: '#007AFF',
+  },
+  {
+    id: 'blueprint-tecnico',
+    name: 'Blueprint Tecnico',
+    description: 'Tavola blu ciano da progettazione',
+    isDark: true,
+    accent: '#38BDF8',
+    accentHover: '#0EA5E9',
+    canvas: '#0A2246',
+    rail: '#071833',
+    surface: '#0E2C59',
+    elevated: '#14386E',
+    border: '#1E4A8A',
+    swatchBg: '#0A2246',
+    swatchRail: '#071833',
+    swatchAccent: '#38BDF8',
+    monoUI: true,
+  },
+  {
+    id: 'material-3',
+    name: 'Google Material Design 3',
+    description: 'Tonalità Google Workspace Material You',
+    isDark: false,
+    accent: '#0B57D0',
+    accentHover: '#0842A0',
+    canvas: '#F0F4F9',
+    rail: '#E3E9F2',
+    surface: '#FFFFFF',
+    elevated: '#E9EEF6',
+    border: '#D3DCE8',
+    swatchBg: '#F0F4F9',
+    swatchRail: '#E3E9F2',
+    swatchAccent: '#0B57D0',
+  },
+  {
+    id: 'windows-11',
+    name: 'Windows 11',
+    description: 'Fluent Mica chiaro e blu accento',
+    isDark: false,
+    accent: '#0067C0',
+    accentHover: '#005299',
+    canvas: '#F3F3F3',
+    rail: '#EAEAEA',
+    surface: '#FFFFFF',
+    elevated: '#F0F0F0',
+    border: '#E0E0E0',
+    swatchBg: '#F3F3F3',
+    swatchRail: '#EAEAEA',
+    swatchAccent: '#0067C0',
+  },
+  {
+    id: 'ubuntu-26',
+    name: 'Ubuntu 26',
+    description: 'Arancione Canonical e prugna chiaro',
+    isDark: false,
+    accent: '#E95420',
+    accentHover: '#C74315',
+    canvas: '#F7F4F6',
+    rail: '#EDE6EB',
+    surface: '#FFFFFF',
+    elevated: '#F2ECF0',
+    border: '#E2D8DF',
+    swatchBg: '#F7F4F6',
+    swatchRail: '#EDE6EB',
+    swatchAccent: '#E95420',
+  },
+  {
+    id: 'lcars',
+    name: 'LCARS',
+    description: 'Console scura nero assoluto e oro',
+    isDark: true,
+    accent: '#FF9900',
+    accentHover: '#E08600',
+    canvas: '#000000',
+    rail: '#12101A',
+    surface: '#14121D',
+    elevated: '#1E1B2B',
+    border: '#332D47',
+    swatchBg: '#000000',
+    swatchRail: '#12101A',
+    swatchAccent: '#FF9900',
+  },
+  {
+    id: 'fallout-pipboy',
+    name: 'Fallout Pip-Boy',
+    description: 'Terminale verde fosforo CRT',
+    isDark: true,
+    accent: '#22C55E',
+    accentHover: '#16A34A',
+    canvas: '#061209',
+    rail: '#030A05',
+    surface: '#0A1C0E',
+    elevated: '#102916',
+    border: '#194022',
+    swatchBg: '#061209',
+    swatchRail: '#030A05',
+    swatchAccent: '#22C55E',
+    monoUI: true,
+  },
+  {
+    id: 'alien-nostromo',
+    name: 'Alien Nostromo MU-TH-UR',
+    description: 'Terminale retro scuro verde-acqua',
+    isDark: true,
+    accent: '#2DD4BF',
+    accentHover: '#14B8A6',
+    canvas: '#070B0A',
+    rail: '#040605',
+    surface: '#0D1412',
+    elevated: '#141F1C',
+    border: '#1F302C',
+    swatchBg: '#070B0A',
+    swatchRail: '#040605',
+    swatchAccent: '#2DD4BF',
+    monoUI: true,
+  },
+  {
+    id: 'braun-atelier',
+    name: 'Swiss Industrial Braun Atelier',
+    description: 'Pietra opaca e arancio segnale Dieter Rams',
+    isDark: false,
+    accent: '#EA580C',
+    accentHover: '#C2410C',
+    canvas: '#F4F3EF',
+    rail: '#E7E5DF',
+    surface: '#FCFBF9',
+    elevated: '#ECEAE4',
+    border: '#DCD9D0',
+    swatchBg: '#F4F3EF',
+    swatchRail: '#E7E5DF',
+    swatchAccent: '#EA580C',
+  },
+];
+
+export type FontId =
+  | 'theme'
+  | 'atkinson-hyperlegible'
+  | 'geist-sans'
+  | 'plus-jakarta-sans'
+  | 'inter'
+  | 'manrope'
+  | 'instrument-sans'
+  | 'satoshi'
+  | 'outfit'
+  | 'sora'
+  | 'space-grotesk'
+  | 'bricolage-grotesque'
+  | 'ibm-plex-sans'
+  | 'roboto'
+  | 'jetbrains-mono'
+  | 'system-ui';
+
+export interface ZenoFont {
+  id: FontId;
+  name: string;
+  cssFamily: string;
+  badge?: 'theme' | 'a11y' | 'mono';
+}
+
+export const ZENO_FONTS: ZenoFont[] = [
+  { id: 'theme', name: 'Font Tema', cssFamily: '', badge: 'theme' },
+  {
+    id: 'atkinson-hyperlegible',
+    name: 'Atkinson Hyperlegible',
+    cssFamily: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    badge: 'a11y',
+  },
+  {
+    id: 'geist-sans',
+    name: 'Geist Sans',
+    cssFamily: "'Geist', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'plus-jakarta-sans',
+    name: 'Plus Jakarta Sans',
+    cssFamily: "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'inter',
+    name: 'Inter',
+    cssFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'manrope',
+    name: 'Manrope',
+    cssFamily: "'Manrope', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'instrument-sans',
+    name: 'Instrument Sans',
+    cssFamily: "'Instrument Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'satoshi',
+    name: 'Satoshi',
+    cssFamily: "'Satoshi', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'outfit',
+    name: 'Outfit',
+    cssFamily: "'Outfit', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'sora',
+    name: 'Sora',
+    cssFamily: "'Sora', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'space-grotesk',
+    name: 'Space Grotesk',
+    cssFamily: "'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'bricolage-grotesque',
+    name: 'Bricolage Grotesque',
+    cssFamily: "'Bricolage Grotesque', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'ibm-plex-sans',
+    name: 'IBM Plex Sans',
+    cssFamily: "'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'roboto',
+    name: 'Roboto',
+    cssFamily: "'Roboto', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'jetbrains-mono',
+    name: 'JetBrains Mono',
+    cssFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+    badge: 'mono',
+  },
+  {
+    id: 'system-ui',
+    name: 'System UI',
+    cssFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+  },
+];
+
+export function getThemeById(id: string | null | undefined): ZenoTheme {
+  return ZENO_THEMES.find((t) => t.id === id) || ZENO_THEMES[0];
+}
+
+export function getFontById(id: string | null | undefined): ZenoFont {
+  return ZENO_FONTS.find((f) => f.id === id) || ZENO_FONTS[0];
+}
+
+export function applyThemeToDocument(theme: ZenoTheme, fontId: FontId = 'theme'): void {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', theme.id);
+  root.classList.toggle('dark', theme.isDark);
+  root.style.setProperty('--zeno-accent', theme.accent);
+  root.style.setProperty('--zeno-accent-hover', theme.accentHover);
+  root.style.setProperty('--zeno-canvas', theme.canvas);
+  root.style.setProperty('--zeno-rail', theme.rail);
+  root.style.setProperty('--zeno-surface', theme.surface);
+  root.style.setProperty('--zeno-elevated', theme.elevated);
+  root.style.setProperty('--zeno-border', theme.border);
+
+  const selectedFont = getFontById(fontId);
+  if (selectedFont.id === 'theme' || !selectedFont.cssFamily) {
+    root.style.setProperty(
+      '--zeno-ui-font',
+      theme.monoUI ? 'var(--font-mono)' : 'var(--font-sans)'
+    );
+    root.style.setProperty(
+      '--zeno-display-font',
+      theme.monoUI ? 'var(--font-mono)' : 'var(--font-display)'
+    );
+  } else {
+    root.style.setProperty('--zeno-ui-font', selectedFont.cssFamily);
+    root.style.setProperty('--zeno-display-font', selectedFont.cssFamily);
+  }
+
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', theme.accent);
+  }
+}

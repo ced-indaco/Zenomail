@@ -1,0 +1,716 @@
+export class WorkspaceAuthError extends Error {
+  constructor(message = 'Sessione scaduta. Effettua nuovamente l’accesso con Google.') {
+    super(message);
+    this.name = 'WorkspaceAuthError';
+  }
+}
+
+export interface GmailLabel {
+  id: string;
+  name: string;
+  type: 'system' | 'user';
+  messagesTotal?: number;
+  messagesUnread?: number;
+  threadsTotal?: number;
+  threadsUnread?: number;
+  color?: {
+    textColor?: string;
+    backgroundColor?: string;
+  };
+}
+
+export interface EmailAttachment {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  partId?: string;
+  contentId?: string;
+}
+
+export interface ParsedMessage {
+  id: string;
+  threadId: string;
+  labelIds: string[];
+  snippet: string;
+  internalDate: number;
+  from: string;
+  fromName: string;
+  fromEmail: string;
+  to: string;
+  cc: string;
+  subject: string;
+  dateStr: string;
+  messageIdHeader: string;
+  referencesHeader: string;
+  htmlBody: string;
+  textBody: string;
+  attachments: EmailAttachment[];
+  isUnread: boolean;
+  isStarred: boolean;
+  isDraft: boolean;
+}
+
+export interface ThreadSummary {
+  id: string;
+  snippet: string;
+  historyId?: string;
+  messages: ParsedMessage[];
+  lastMessage: ParsedMessage;
+  isUnread: boolean;
+  isStarred: boolean;
+  hasAttachments: boolean;
+  messageCount: number;
+}
+
+export interface OutgoingAttachment {
+  filename: string;
+  mimeType: string;
+  base64Content: string; // standard base64 without data: prefix
+}
+
+const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Operazione annullata', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Operazione annullata', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isQuotaRateLimitError(status: number, reason: string, message: string): boolean {
+  if (status === 429) return true;
+  if (status === 403) {
+    const combined = `${reason} ${message}`.toLowerCase();
+    return (
+      combined.includes('quota') ||
+      combined.includes('ratelimitexceeded') ||
+      combined.includes('userratelimitexceeded') ||
+      combined.includes('total query cost') ||
+      combined.includes('too many concurrent requests')
+    );
+  }
+  return false;
+}
+
+interface GmailFetchOptions {
+  signal?: AbortSignal;
+  maxRetries?: number;
+  onRateLimitWait?: (waitMs: number, attempt: number) => void;
+}
+
+async function gmailFetch<T>(
+  token: string,
+  path: string,
+  init: RequestInit = {},
+  options: GmailFetchOptions = {}
+): Promise<T> {
+  const maxRetries = options.maxRetries ?? 4;
+  let attempt = 0;
+
+  while (true) {
+    const res = await fetch(`${GMAIL_BASE}${path}`, {
+      ...init,
+      signal: options.signal ?? init.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        ...(init.headers || {}),
+      },
+    });
+
+    if (res.status === 401) {
+      throw new WorkspaceAuthError();
+    }
+
+    if (!res.ok) {
+      let errMsg = `Errore Gmail (${res.status})`;
+      let errReason = '';
+      try {
+        const errBody = await res.json();
+        if (errBody?.error?.message) errMsg = errBody.error.message;
+        if (Array.isArray(errBody?.error?.errors) && errBody.error.errors[0]?.reason) {
+          errReason = String(errBody.error.errors[0].reason);
+        }
+      } catch {
+        // ignore json parse failure
+      }
+
+      if (attempt < maxRetries && isQuotaRateLimitError(res.status, errReason, errMsg)) {
+        attempt++;
+        const retryAfterRaw = res.headers.get('Retry-After');
+        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+        const baseDelay =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? retryAfterSec * 1000
+            : Math.min(32000, 2500 * Math.pow(2, attempt - 1));
+        const waitMs = baseDelay + Math.round(Math.random() * 600);
+        options.onRateLimitWait?.(waitMs, attempt);
+        await sleep(waitMs, options.signal ?? (init.signal ?? undefined));
+        continue;
+      }
+
+      throw new Error(errMsg);
+    }
+
+    if (res.status === 204) {
+      return {} as T;
+    }
+
+    return res.json() as Promise<T>;
+  }
+}
+
+function decodeBase64Url(data?: string): string {
+  if (!data) return '';
+  try {
+    const base64 = data.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = base64.length % 4;
+    const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function encodeBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function encodeUtf8Header(text: string): string {
+  // Check if ASCII-safe
+  if (/^[\x20-\x7E]*$/.test(text)) return text;
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `=?UTF-8?B?${btoa(binary)}?=`;
+}
+
+export function parseEmailAddress(raw: string): { name: string; email: string } {
+  if (!raw) return { name: 'Sconosciuto', email: '' };
+  const match = raw.match(/^(?:"?([^"]*)"?\s*)?<?([^\s<>]+@[^\s<>]+)>?$/);
+  if (match) {
+    const email = (match[2] || '').trim();
+    const name = (match[1] || '').trim().replace(/^["']|["']$/g, '') || email;
+    return { name, email };
+  }
+  return { name: raw.trim(), email: raw.trim() };
+}
+
+interface RawGmailPart {
+  partId?: string;
+  mimeType?: string;
+  filename?: string;
+  headers?: { name: string; value: string }[];
+  body?: { attachmentId?: string; size?: number; data?: string };
+  parts?: RawGmailPart[];
+}
+
+interface RawGmailMessage {
+  id: string;
+  threadId: string;
+  labelIds?: string[];
+  snippet?: string;
+  internalDate?: string;
+  payload?: RawGmailPart;
+}
+
+function extractHeaders(headers: { name: string; value: string }[] = []): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const h of headers) {
+    map[h.name.toLowerCase()] = h.value;
+  }
+  return map;
+}
+
+function walkParts(
+  part: RawGmailPart | undefined,
+  acc: { html: string; text: string; attachments: EmailAttachment[] }
+) {
+  if (!part) return;
+  const mime = (part.mimeType || '').toLowerCase();
+  const headers = extractHeaders(part.headers);
+  const contentId = headers['content-id']?.replace(/[<>]/g, '');
+  const disposition = (headers['content-disposition'] || '').toLowerCase();
+
+  if (part.filename && part.filename.length > 0 && part.body?.attachmentId) {
+    acc.attachments.push({
+      attachmentId: part.body.attachmentId,
+      filename: part.filename,
+      mimeType: part.mimeType || 'application/octet-stream',
+      size: part.body.size || 0,
+      partId: part.partId,
+      contentId,
+    });
+  } else if (mime === 'text/html' && part.body?.data && !disposition.includes('attachment')) {
+    acc.html += decodeBase64Url(part.body.data);
+  } else if (mime === 'text/plain' && part.body?.data && !disposition.includes('attachment')) {
+    acc.text += decodeBase64Url(part.body.data);
+  }
+
+  if (part.parts && part.parts.length > 0) {
+    for (const child of part.parts) {
+      walkParts(child, acc);
+    }
+  }
+}
+
+export function parseGmailMessage(raw: RawGmailMessage): ParsedMessage {
+  const headers = extractHeaders(raw.payload?.headers);
+  const fromRaw = headers['from'] || '';
+  const { name: fromName, email: fromEmail } = parseEmailAddress(fromRaw);
+  const labelIds = raw.labelIds || [];
+  const acc = { html: '', text: '', attachments: [] as EmailAttachment[] };
+  walkParts(raw.payload, acc);
+
+  return {
+    id: raw.id,
+    threadId: raw.threadId,
+    labelIds,
+    snippet: decodeHtmlEntities(raw.snippet || ''),
+    internalDate: Number(raw.internalDate || Date.now()),
+    from: fromRaw,
+    fromName,
+    fromEmail,
+    to: headers['to'] || '',
+    cc: headers['cc'] || '',
+    subject: headers['subject'] || '(Nessun oggetto)',
+    dateStr: headers['date'] || '',
+    messageIdHeader: headers['message-id'] || '',
+    referencesHeader: headers['references'] || '',
+    htmlBody: acc.html,
+    textBody: acc.text,
+    attachments: acc.attachments,
+    isUnread: labelIds.includes('UNREAD'),
+    isStarred: labelIds.includes('STARRED'),
+    isDraft: labelIds.includes('DRAFT'),
+  };
+}
+
+function decodeHtmlEntities(str: string): string {
+  if (!str) return '';
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+export async function listLabels(token: string, hydrateCounts = true): Promise<GmailLabel[]> {
+  const data = await gmailFetch<{ labels?: GmailLabel[] }>(token, '/labels');
+  const rawLabels = data.labels || [];
+  if (!hydrateCounts) {
+    return rawLabels;
+  }
+
+  // Hydrate unread counts in gentle batches for core system folders + up to 20 user labels
+  const priorityIds = new Set(['INBOX', 'DRAFT', 'SENT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT']);
+  const toHydrate = rawLabels
+    .filter((l) => priorityIds.has(l.id) || l.type === 'user')
+    .slice(0, 27);
+
+  const hydrated: GmailLabel[] = [];
+  const batchSize = 5;
+  for (let i = 0; i < toHydrate.length; i += batchSize) {
+    const slice = toHydrate.slice(i, i + batchSize);
+    const batch = await Promise.all(
+      slice.map(async (l) => {
+        try {
+          return await gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(l.id)}`);
+        } catch {
+          return l;
+        }
+      })
+    );
+    hydrated.push(...batch);
+  }
+
+  const map = new Map<string, GmailLabel>();
+  for (const l of rawLabels) map.set(l.id, l);
+  for (const l of hydrated) map.set(l.id, l);
+  return Array.from(map.values());
+}
+
+export async function createLabel(token: string, name: string): Promise<GmailLabel> {
+  return gmailFetch<GmailLabel>(token, '/labels', {
+    method: 'POST',
+    body: JSON.stringify({
+      name,
+      labelListVisibility: 'labelShow',
+      messageListVisibility: 'show',
+    }),
+  });
+}
+
+export interface ListThreadsOptions {
+  labelIds?: string[];
+  q?: string;
+  maxResults?: number;
+  pageToken?: string;
+}
+
+export async function listThreads(
+  token: string,
+  options: ListThreadsOptions = {}
+): Promise<{ threads: ThreadSummary[]; nextPageToken?: string; resultSizeEstimate?: number }> {
+  const params = new URLSearchParams();
+  params.set('maxResults', String(options.maxResults ?? 25));
+  if (options.pageToken) params.set('pageToken', options.pageToken);
+  if (options.q && options.q.trim()) params.set('q', options.q.trim());
+  if (options.labelIds && options.labelIds.length > 0) {
+    for (const lid of options.labelIds) {
+      params.append('labelIds', lid);
+    }
+  }
+
+  const listRes = await gmailFetch<{
+    threads?: { id: string; snippet: string; historyId?: string }[];
+    nextPageToken?: string;
+    resultSizeEstimate?: number;
+  }>(token, `/threads?${params.toString()}`);
+
+  const rawThreads = listRes.threads || [];
+  if (rawThreads.length === 0) {
+    return { threads: [], nextPageToken: undefined, resultSizeEstimate: 0 };
+  }
+
+  // Fetch thread metadata concurrently in batches of 5 to stay well within Gmail per-minute quota
+  const detailed: ThreadSummary[] = [];
+  const batchSize = 5;
+  for (let i = 0; i < rawThreads.length; i += batchSize) {
+    const slice = rawThreads.slice(i, i + batchSize);
+    const results = await Promise.all(
+      slice.map(async (t) => {
+        try {
+          const full = await gmailFetch<{
+            id: string;
+            historyId?: string;
+            messages?: RawGmailMessage[];
+          }>(
+            token,
+            `/threads/${encodeURIComponent(t.id)}?format=full`
+          );
+          const parsedMsgs = (full.messages || []).map(parseGmailMessage);
+          if (parsedMsgs.length === 0) return null;
+          const lastMessage = parsedMsgs[parsedMsgs.length - 1];
+          return {
+            id: full.id,
+            snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
+            historyId: full.historyId,
+            messages: parsedMsgs,
+            lastMessage,
+            isUnread: parsedMsgs.some((m) => m.isUnread),
+            isStarred: parsedMsgs.some((m) => m.isStarred),
+            hasAttachments: parsedMsgs.some((m) => m.attachments.length > 0),
+            messageCount: parsedMsgs.length,
+          } as ThreadSummary;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of results) {
+      if (item) detailed.push(item);
+    }
+  }
+
+  return {
+    threads: detailed,
+    nextPageToken: listRes.nextPageToken,
+    resultSizeEstimate: listRes.resultSizeEstimate,
+  };
+}
+
+export async function getThread(token: string, threadId: string): Promise<ThreadSummary> {
+  const full = await gmailFetch<{
+    id: string;
+    historyId?: string;
+    messages?: RawGmailMessage[];
+  }>(token, `/threads/${encodeURIComponent(threadId)}?format=full`);
+
+  const parsedMsgs = (full.messages || []).map(parseGmailMessage);
+  const lastMessage = parsedMsgs[parsedMsgs.length - 1];
+  return {
+    id: full.id,
+    snippet: lastMessage?.snippet || '',
+    historyId: full.historyId,
+    messages: parsedMsgs,
+    lastMessage,
+    isUnread: parsedMsgs.some((m) => m.isUnread),
+    isStarred: parsedMsgs.some((m) => m.isStarred),
+    hasAttachments: parsedMsgs.some((m) => m.attachments.length > 0),
+    messageCount: parsedMsgs.length,
+  };
+}
+
+export async function modifyThreadLabels(
+  token: string,
+  threadId: string,
+  addLabelIds: string[] = [],
+  removeLabelIds: string[] = []
+): Promise<void> {
+  await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/modify`, {
+    method: 'POST',
+    body: JSON.stringify({ addLabelIds, removeLabelIds }),
+  });
+}
+
+export async function trashThread(token: string, threadId: string): Promise<void> {
+  await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/trash`, {
+    method: 'POST',
+  });
+}
+
+export async function untrashThread(token: string, threadId: string): Promise<void> {
+  await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/untrash`, {
+    method: 'POST',
+  });
+}
+
+export async function downloadAttachment(
+  token: string,
+  messageId: string,
+  attachment: EmailAttachment
+): Promise<Blob> {
+  const res = await gmailFetch<{ data: string }>(
+    token,
+    `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachment.attachmentId)}`
+  );
+  const base64 = (res.data || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = base64.length % 4;
+  const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: attachment.mimeType || 'application/octet-stream' });
+}
+
+export interface ComposePayload {
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject: string;
+  htmlBody: string;
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments?: OutgoingAttachment[];
+}
+
+function buildMimeMessage(payload: ComposePayload): string {
+  const boundaryMixed = `----=_ZenoMixed_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const lines: string[] = [
+    `MIME-Version: 1.0`,
+    `To: ${payload.to}`,
+  ];
+  if (payload.cc && payload.cc.trim()) lines.push(`Cc: ${payload.cc.trim()}`);
+  if (payload.bcc && payload.bcc.trim()) lines.push(`Bcc: ${payload.bcc.trim()}`);
+  lines.push(`Subject: ${encodeUtf8Header(payload.subject || '(Nessun oggetto)')}`);
+  if (payload.inReplyTo) lines.push(`In-Reply-To: ${payload.inReplyTo}`);
+  if (payload.references) lines.push(`References: ${payload.references}`);
+
+  const hasAttachments = payload.attachments && payload.attachments.length > 0;
+  if (!hasAttachments) {
+    lines.push(`Content-Type: text/html; charset="UTF-8"`);
+    lines.push(`Content-Transfer-Encoding: base64`);
+    lines.push('');
+    lines.push(toStandardBase64(payload.htmlBody));
+  } else {
+    lines.push(`Content-Type: multipart/mixed; boundary="${boundaryMixed}"`);
+    lines.push('');
+    lines.push(`--${boundaryMixed}`);
+    lines.push(`Content-Type: text/html; charset="UTF-8"`);
+    lines.push(`Content-Transfer-Encoding: base64`);
+    lines.push('');
+    lines.push(toStandardBase64(payload.htmlBody));
+
+    for (const att of payload.attachments!) {
+      lines.push(`--${boundaryMixed}`);
+      lines.push(`Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${encodeUtf8Header(att.filename)}"`);
+      lines.push(`Content-Disposition: attachment; filename="${encodeUtf8Header(att.filename)}"`);
+      lines.push(`Content-Transfer-Encoding: base64`);
+      lines.push('');
+      lines.push(att.base64Content);
+    }
+    lines.push(`--${boundaryMixed}--`);
+  }
+
+  return lines.join('\r\n');
+}
+
+function toStandardBase64(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function sendEmail(token: string, payload: ComposePayload): Promise<void> {
+  const mime = buildMimeMessage(payload);
+  const raw = encodeBase64Url(mime);
+  await gmailFetch(token, '/messages/send', {
+    method: 'POST',
+    body: JSON.stringify({
+      raw,
+      ...(payload.threadId ? { threadId: payload.threadId } : {}),
+    }),
+  });
+}
+
+export async function saveDraft(token: string, payload: ComposePayload): Promise<{ id: string }> {
+  const mime = buildMimeMessage(payload);
+  const raw = encodeBase64Url(mime);
+  return gmailFetch<{ id: string }>(token, '/drafts', {
+    method: 'POST',
+    body: JSON.stringify({
+      message: {
+        raw,
+        ...(payload.threadId ? { threadId: payload.threadId } : {}),
+      },
+    }),
+  });
+}
+
+export async function getInboxStatus(token: string): Promise<{ unreadCount: number }> {
+  const label = await gmailFetch<GmailLabel>(token, '/labels/INBOX');
+  return {
+    unreadCount: label.messagesUnread ?? label.threadsUnread ?? 0,
+  };
+}
+
+function formatMimeAddress(name: string, email: string): string {
+  const cleanEmail = email.trim();
+  const cleanName = name.trim().replace(/"/g, '');
+  if (cleanEmail && cleanEmail.includes('@')) {
+    if (!cleanName || cleanName.toLowerCase() === cleanEmail.toLowerCase()) {
+      return cleanEmail;
+    }
+    return `${encodeUtf8Header(cleanName)} <${cleanEmail}>`;
+  }
+  return cleanName ? `${encodeUtf8Header(cleanName)} <archivio@pst.local>` : 'archivio@pst.local';
+}
+
+export interface ImportPstEmailPayload {
+  fromName: string;
+  fromEmail: string;
+  to: string;
+  cc?: string;
+  subject: string;
+  deliveryTime: number;
+  htmlBody?: string;
+  textBody?: string;
+  attachments?: OutgoingAttachment[];
+  labelIds: string[];
+  markAsUnread?: boolean;
+}
+
+export async function importEmailToGmail(
+  token: string,
+  payload: ImportPstEmailPayload,
+  options?: {
+    signal?: AbortSignal;
+    onRateLimitWait?: (waitMs: number, attempt: number) => void;
+  }
+): Promise<{ id: string }> {
+  const boundaryMixed = `----=_ZenoImport_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const dateHeader = new Date(payload.deliveryTime || Date.now()).toUTCString();
+  const lines: string[] = [
+    'MIME-Version: 1.0',
+    `Date: ${dateHeader}`,
+    `From: ${formatMimeAddress(payload.fromName, payload.fromEmail)}`,
+    `To: ${payload.to?.trim() ? payload.to.trim() : 'undisclosed-recipients:;'}`,
+  ];
+  if (payload.cc && payload.cc.trim()) {
+    lines.push(`Cc: ${payload.cc.trim()}`);
+  }
+  lines.push(`Subject: ${encodeUtf8Header(payload.subject || '(Nessun oggetto)')}`);
+
+  const hasHtml = Boolean(payload.htmlBody && payload.htmlBody.trim());
+  const contentType = hasHtml ? 'text/html; charset="UTF-8"' : 'text/plain; charset="UTF-8"';
+  const bodyContent = hasHtml ? payload.htmlBody! : payload.textBody || '';
+  const hasAttachments = payload.attachments && payload.attachments.length > 0;
+
+  if (!hasAttachments) {
+    lines.push(`Content-Type: ${contentType}`);
+    lines.push('Content-Transfer-Encoding: base64');
+    lines.push('');
+    lines.push(toStandardBase64(bodyContent));
+  } else {
+    lines.push(`Content-Type: multipart/mixed; boundary="${boundaryMixed}"`);
+    lines.push('');
+    lines.push(`--${boundaryMixed}`);
+    lines.push(`Content-Type: ${contentType}`);
+    lines.push('Content-Transfer-Encoding: base64');
+    lines.push('');
+    lines.push(toStandardBase64(bodyContent));
+
+    for (const att of payload.attachments!) {
+      lines.push(`--${boundaryMixed}`);
+      lines.push(
+        `Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${encodeUtf8Header(att.filename)}"`
+      );
+      lines.push(`Content-Disposition: attachment; filename="${encodeUtf8Header(att.filename)}"`);
+      lines.push('Content-Transfer-Encoding: base64');
+      lines.push('');
+      lines.push(att.base64Content);
+    }
+    lines.push(`--${boundaryMixed}--`);
+  }
+
+  const raw = encodeBase64Url(lines.join('\r\n'));
+  const finalLabels = Array.from(
+    new Set([
+      ...payload.labelIds,
+      ...(payload.markAsUnread ? ['UNREAD'] : []),
+    ])
+  );
+
+  return gmailFetch<{ id: string }>(
+    token,
+    '/messages/import?internalDateSource=dateHeader',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        raw,
+        labelIds: finalLabels,
+      }),
+    },
+    {
+      maxRetries: 5,
+      signal: options?.signal,
+      onRateLimitWait: options?.onRateLimitWait,
+    }
+  );
+}
+

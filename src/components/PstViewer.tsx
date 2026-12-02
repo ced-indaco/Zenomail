@@ -1,0 +1,1354 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import DOMPurify from 'dompurify';
+import {
+  Archive,
+  CheckSquare,
+  Database,
+  Download,
+  Filter,
+  Folder,
+  FolderOpen,
+  Forward,
+  HardDriveUpload,
+  Loader2,
+  Mail,
+  MailCheck,
+  Paperclip,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  parsePstArchive,
+  parsePstBuffer,
+  PstAttachmentItem,
+  PstEmailItem,
+  PstFolderNode,
+} from '../lib/pstReader';
+import {
+  deleteSavedPstArchive,
+  listSavedPstArchives,
+  loadSavedPstArchive,
+  SavedPstMeta,
+  savePstArchive,
+} from '../lib/pstStorage';
+import { uploadFileToDrive } from '../lib/workspaceApis';
+import {
+  createLabel,
+  GmailLabel,
+  importEmailToGmail,
+  listLabels,
+  OutgoingAttachment,
+  WorkspaceAuthError,
+} from '../lib/gmailApi';
+import { ComposeInitialState } from './ComposeModal';
+import { ConfirmDialog } from './ConfirmDialog';
+
+interface PstViewerProps {
+  token: string;
+  onForwardViaGmail: (initial: ComposeInitialState) => void;
+  onAuthExpired: () => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+interface FlatFolderEntry {
+  node: PstFolderNode;
+  depth: number;
+}
+
+interface SearchableEmailEntry {
+  email: PstEmailItem;
+  folderName: string;
+  folderId: string;
+}
+
+function flattenFoldersWithMessages(
+  node: PstFolderNode,
+  depth = 0
+): FlatFolderEntry[] {
+  const result: FlatFolderEntry[] = [];
+  if (node.emailCount > 0 || node.subfolders.length > 0) {
+    result.push({ node, depth });
+  }
+  for (const sub of node.subfolders) {
+    result.push(...flattenFoldersWithMessages(sub, depth + 1));
+  }
+  return result;
+}
+
+function formatArchiveSize(bytes: number): string {
+  if (!bytes) return '0 MB';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result || '');
+      const idx = str.indexOf(',');
+      resolve(idx >= 0 ? str.slice(idx + 1) : str);
+    };
+    reader.onerror = () => reject(new Error('Lettura allegato non riuscita.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export const PstViewer: React.FC<PstViewerProps> = ({
+  token,
+  onForwardViaGmail,
+  onAuthExpired,
+  onNotify,
+}) => {
+  const [savedArchives, setSavedArchives] = useState<SavedPstMeta[]>([]);
+  const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [archiveInfo, setArchiveInfo] = useState<{
+    filename: string;
+    sizeBytes: number;
+    rootFolder: PstFolderNode;
+    totalMessages: number;
+  } | null>(null);
+  const [parsing, setParsing] = useState(false);
+  const [restoringSaved, setRestoringSaved] = useState(true);
+  const [selectedFolder, setSelectedFolder] = useState<PstFolderNode | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<PstEmailItem | null>(null);
+
+  // Basic + Advanced Search state
+  const [search, setSearch] = useState('');
+  const [showAdvancedSearch, setShowAdvancedSearch] = useState(false);
+  const [searchScope, setSearchScope] = useState<'folder' | 'archive'>('folder');
+  const [filterSender, setFilterSender] = useState('');
+  const [filterDateFrom, setFilterDateFrom] = useState('');
+  const [filterDateTo, setFilterDateTo] = useState('');
+  const [filterOnlyAttachments, setFilterOnlyAttachments] = useState(false);
+
+  // Bulk Gmail Import modal state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [gmailLabels, setGmailLabels] = useState<GmailLabel[]>([]);
+  const [loadingLabels, setLoadingLabels] = useState(false);
+  const [selectedImportFolderIds, setSelectedImportFolderIds] = useState<string[]>([]);
+  const [labelMode, setLabelMode] = useState<'existing' | 'new'>('new');
+  const [targetExistingLabelId, setTargetExistingLabelId] = useState('');
+  const [newGmailLabelName, setNewGmailLabelName] = useState('Archivio PST');
+  const [preserveUnreadStatus, setPreserveUnreadStatus] = useState(false);
+  const [includeImportAttachments, setIncludeImportAttachments] = useState(true);
+  const [confirmBulkImport, setConfirmBulkImport] = useState(false);
+  const [importingBulk, setImportingBulk] = useState(false);
+  const [importProgress, setImportProgress] = useState<{
+    done: number;
+    total: number;
+    succeeded: number;
+    failed: number;
+    currentSubject: string;
+  } | null>(null);
+  const cancelImportRef = useRef(false);
+
+  const [pendingDriveUpload, setPendingDriveUpload] = useState<{
+    email: PstEmailItem;
+    att: PstAttachmentItem;
+  } | null>(null);
+  const [pendingDeleteArchive, setPendingDeleteArchive] = useState<SavedPstMeta | null>(null);
+  const [uploadingDrive, setUploadingDrive] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const applyParsedArchive = useCallback(
+    (parsed: {
+      filename: string;
+      sizeBytes: number;
+      rootFolder: PstFolderNode;
+      totalMessages: number;
+    }) => {
+      setArchiveInfo(parsed);
+      const flat = flattenFoldersWithMessages(parsed.rootFolder);
+      const firstNonEmpty = flat.find((f) => f.node.emailCount > 0)?.node || parsed.rootFolder;
+      setSelectedFolder(firstNonEmpty);
+      setSelectedEmail(firstNonEmpty.emails[0] || null);
+    },
+    []
+  );
+
+  const openSavedById = useCallback(
+    async (id: string) => {
+      setParsing(true);
+      try {
+        const record = await loadSavedPstArchive(id);
+        if (!record) return;
+        const parsed = await parsePstBuffer(record.buffer, record.filename, record.sizeBytes);
+        applyParsedArchive(parsed);
+        setActiveSavedId(record.id);
+      } catch (err) {
+        onNotify(
+          err instanceof Error
+            ? `Errore apertura archivio salvato: ${err.message}`
+            : 'Impossibile aprire archivio salvato.',
+          'error'
+        );
+      } finally {
+        setParsing(false);
+      }
+    },
+    [applyParsedArchive, onNotify]
+  );
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const list = await listSavedPstArchives();
+        if (!active) return;
+        setSavedArchives(list);
+        if (list.length > 0) {
+          const latest = await loadSavedPstArchive(list[0].id);
+          if (latest && active) {
+            const parsed = await parsePstBuffer(latest.buffer, latest.filename, latest.sizeBytes);
+            if (active) {
+              applyParsedArchive(parsed);
+              setActiveSavedId(latest.id);
+            }
+          }
+        }
+      } catch {
+        // ignore startup restore error
+      } finally {
+        if (active) setRestoringSaved(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [applyParsedArchive]);
+
+  const handleFile = async (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.pst')) {
+      onNotify('Seleziona un file Outlook valido con estensione .pst', 'error');
+      return;
+    }
+    setParsing(true);
+    try {
+      const parsed = await parsePstArchive(file);
+      applyParsedArchive(parsed);
+
+      try {
+        const savedMeta = await savePstArchive(file.name, file.size, parsed.arrayBuffer);
+        const list = await listSavedPstArchives();
+        setSavedArchives(list);
+        setActiveSavedId(savedMeta.id);
+        onNotify(
+          `Archivio "${file.name}" salvato sul PC (${parsed.totalMessages} email).`,
+          'success'
+        );
+      } catch {
+        onNotify(
+          `Archivio "${file.name}" letto (${parsed.totalMessages} email), ma spazio browser insufficiente per il salvataggio locale.`,
+          'success'
+        );
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? `Errore lettura PST: ${err.message}`
+          : 'Impossibile leggere questo file .PST.',
+        'error'
+      );
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const handleConfirmDeleteSaved = async () => {
+    if (!pendingDeleteArchive) return;
+    try {
+      await deleteSavedPstArchive(pendingDeleteArchive.id);
+      const updated = await listSavedPstArchives();
+      setSavedArchives(updated);
+      if (activeSavedId === pendingDeleteArchive.id) {
+        if (updated.length > 0) {
+          await openSavedById(updated[0].id);
+        } else {
+          setActiveSavedId(null);
+          setArchiveInfo(null);
+          setSelectedFolder(null);
+          setSelectedEmail(null);
+        }
+      }
+      onNotify(`Archivio "${pendingDeleteArchive.filename}" rimosso dalla cache locale.`, 'success');
+    } catch {
+      onNotify('Impossibile rimuovere l’archivio salvato.', 'error');
+    } finally {
+      setPendingDeleteArchive(null);
+    }
+  };
+
+  const folderEntries = useMemo(() => {
+    if (!archiveInfo) return [];
+    return flattenFoldersWithMessages(archiveInfo.rootFolder);
+  }, [archiveInfo]);
+
+  const nonEmptyFolders = useMemo(
+    () => folderEntries.filter((f) => f.node.emailCount > 0),
+    [folderEntries]
+  );
+
+  const hasAdvancedFilters =
+    searchScope === 'archive' ||
+    filterSender.trim().length > 0 ||
+    filterDateFrom.length > 0 ||
+    filterDateTo.length > 0 ||
+    filterOnlyAttachments;
+
+  const filteredEntries = useMemo<SearchableEmailEntry[]>(() => {
+    if (!archiveInfo) return [];
+    const pool: SearchableEmailEntry[] =
+      searchScope === 'archive'
+        ? nonEmptyFolders.flatMap(({ node }) =>
+            node.emails.map((email) => ({
+              email,
+              folderName: node.name,
+              folderId: node.id,
+            }))
+          )
+        : (selectedFolder?.emails || []).map((email) => ({
+            email,
+            folderName: selectedFolder?.name || '',
+            folderId: selectedFolder?.id || '',
+          }));
+
+    const q = search.trim().toLowerCase();
+    const senderQ = filterSender.trim().toLowerCase();
+    const fromMs = filterDateFrom ? new Date(`${filterDateFrom}T00:00:00`).getTime() : null;
+    const toMs = filterDateTo ? new Date(`${filterDateTo}T23:59:59`).getTime() : null;
+
+    return pool
+      .filter(({ email }) => {
+        if (filterOnlyAttachments && !email.hasAttachments) return false;
+        if (fromMs !== null && email.deliveryTime < fromMs) return false;
+        if (toMs !== null && email.deliveryTime > toMs) return false;
+        if (senderQ) {
+          const senderMatch =
+            email.senderName.toLowerCase().includes(senderQ) ||
+            email.senderEmail.toLowerCase().includes(senderQ) ||
+            email.displayTo.toLowerCase().includes(senderQ);
+          if (!senderMatch) return false;
+        }
+        if (q) {
+          const textMatch =
+            email.subject.toLowerCase().includes(q) ||
+            email.senderName.toLowerCase().includes(q) ||
+            email.senderEmail.toLowerCase().includes(q) ||
+            email.bodyText.toLowerCase().includes(q) ||
+            (email.bodyHtml &&
+              email.bodyHtml.replace(/<[^>]+>/g, ' ').toLowerCase().includes(q));
+          if (!textMatch) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.email.deliveryTime - a.email.deliveryTime);
+  }, [
+    archiveInfo,
+    nonEmptyFolders,
+    selectedFolder,
+    searchScope,
+    search,
+    filterSender,
+    filterDateFrom,
+    filterDateTo,
+    filterOnlyAttachments,
+  ]);
+
+  const resetSearchFilters = () => {
+    setSearch('');
+    setSearchScope('folder');
+    setFilterSender('');
+    setFilterDateFrom('');
+    setFilterDateTo('');
+    setFilterOnlyAttachments(false);
+  };
+
+  const openBulkImportModal = async () => {
+    if (!archiveInfo) return;
+    setImportModalOpen(true);
+    setImportProgress(null);
+    cancelImportRef.current = false;
+    setSelectedImportFolderIds(
+      selectedFolder && selectedFolder.emailCount > 0
+        ? [selectedFolder.id]
+        : nonEmptyFolders.slice(0, 1).map((f) => f.node.id)
+    );
+    setLoadingLabels(true);
+    try {
+      const list = await listLabels(token, false);
+      const userOnly = list
+        .filter((l) => l.type === 'user')
+        .sort((a, b) => a.name.localeCompare(b.name));
+      setGmailLabels(userOnly);
+      if (userOnly.length > 0 && !targetExistingLabelId) {
+        setTargetExistingLabelId(userOnly[0].id);
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        setImportModalOpen(false);
+        onAuthExpired();
+      } else {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile caricare le etichette Gmail.',
+          'error'
+        );
+      }
+    } finally {
+      setLoadingLabels(false);
+    }
+  };
+
+  const selectedImportEmails = useMemo(() => {
+    const idSet = new Set(selectedImportFolderIds);
+    return nonEmptyFolders
+      .filter(({ node }) => idSet.has(node.id))
+      .flatMap(({ node }) => node.emails);
+  }, [nonEmptyFolders, selectedImportFolderIds]);
+
+  const runBulkImportToGmail = async () => {
+    setConfirmBulkImport(false);
+    if (selectedImportEmails.length === 0) return;
+
+    setImportingBulk(true);
+    cancelImportRef.current = false;
+    let succeeded = 0;
+    let failed = 0;
+
+    try {
+      let targetLabelId = targetExistingLabelId;
+      let targetLabelDisplay =
+        gmailLabels.find((l) => l.id === targetExistingLabelId)?.name || 'Etichetta';
+
+      if (labelMode === 'new') {
+        const cleanName = newGmailLabelName.trim();
+        if (!cleanName) throw new Error('Inserisci il nome della nuova etichetta Gmail.');
+        const existingMatch = gmailLabels.find(
+          (l) => l.name.toLowerCase() === cleanName.toLowerCase()
+        );
+        if (existingMatch) {
+          targetLabelId = existingMatch.id;
+          targetLabelDisplay = existingMatch.name;
+        } else {
+          const created = await createLabel(token, cleanName);
+          targetLabelId = created.id;
+          targetLabelDisplay = created.name;
+        }
+      }
+
+      if (!targetLabelId) throw new Error('Seleziona un’etichetta Gmail valida.');
+
+      const total = selectedImportEmails.length;
+      setImportProgress({
+        done: 0,
+        total,
+        succeeded: 0,
+        failed: 0,
+        currentSubject: '',
+      });
+
+      const importController = new AbortController();
+      const stopWatchTimer = window.setInterval(() => {
+        if (cancelImportRef.current && !importController.signal.aborted) {
+          importController.abort();
+        }
+      }, 150);
+
+      try {
+        for (let i = 0; i < total; i++) {
+          if (cancelImportRef.current) break;
+          const msg = selectedImportEmails[i];
+          setImportProgress({
+            done: i,
+            total,
+            succeeded,
+            failed,
+            currentSubject: msg.subject,
+          });
+
+          try {
+            const outgoingAtts: OutgoingAttachment[] = [];
+            if (includeImportAttachments && msg.attachments.length > 0) {
+              let totalAttBytes = 0;
+              for (const att of msg.attachments) {
+                if (att.size > 8 * 1024 * 1024 || totalAttBytes + att.size > 12 * 1024 * 1024) {
+                  continue;
+                }
+                const blob = att.readBlob();
+                if (!blob || blob.size > 8 * 1024 * 1024) continue;
+                const b64 = await blobToBase64(blob);
+                totalAttBytes += blob.size;
+                outgoingAtts.push({
+                  filename: att.filename,
+                  mimeType: blob.type || 'application/octet-stream',
+                  base64Content: b64,
+                });
+              }
+            }
+
+            await importEmailToGmail(
+              token,
+              {
+                fromName: msg.senderName,
+                fromEmail: msg.senderEmail,
+                to: msg.displayTo,
+                cc: msg.displayCc,
+                subject: msg.subject,
+                deliveryTime: msg.deliveryTime,
+                htmlBody: msg.bodyHtml,
+                textBody: msg.bodyText,
+                attachments: outgoingAtts,
+                labelIds: [targetLabelId],
+                markAsUnread: preserveUnreadStatus ? !msg.isRead : false,
+              },
+              {
+                signal: importController.signal,
+                onRateLimitWait: (waitMs) => {
+                  const sec = Math.max(1, Math.ceil(waitMs / 1000));
+                  setImportProgress({
+                    done: i,
+                    total,
+                    succeeded,
+                    failed,
+                    currentSubject: `Limite temporaneo Gmail raggiunto: pausa automatica ${sec}s per "${msg.subject}"…`,
+                  });
+                },
+              }
+            );
+            succeeded++;
+          } catch (err) {
+            if (err instanceof WorkspaceAuthError) {
+              throw err;
+            }
+            if ((err as { name?: string })?.name === 'AbortError' || cancelImportRef.current) {
+              break;
+            }
+            failed++;
+          }
+
+          setImportProgress({
+            done: i + 1,
+            total,
+            succeeded,
+            failed,
+            currentSubject: msg.subject,
+          });
+
+          // Pace at ~450ms between imports (~130 emails/min = 13,000 quota units/min, safely under Gmail's 15,000/min cap)
+          if (i < total - 1 && !cancelImportRef.current) {
+            await new Promise<void>((resolve) => {
+              const t = window.setTimeout(resolve, 450);
+              importController.signal.addEventListener(
+                'abort',
+                () => {
+                  window.clearTimeout(t);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+          }
+        }
+      } finally {
+        window.clearInterval(stopWatchTimer);
+      }
+
+      if (cancelImportRef.current) {
+        onNotify(
+          `Importazione interrotta: ${succeeded} email importate in "${targetLabelDisplay}".`,
+          'success'
+        );
+      } else {
+        onNotify(
+          `Importate ${succeeded} email in Gmail (etichetta "${targetLabelDisplay}")${
+            failed > 0 ? ` · ${failed} non riuscite` : ''
+          }.`,
+          succeeded > 0 ? 'success' : 'error'
+        );
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        setImportModalOpen(false);
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Importazione PST fallita.', 'error');
+      }
+    } finally {
+      setImportingBulk(false);
+    }
+  };
+
+  const handleDownloadPstAttachment = (att: PstAttachmentItem) => {
+    const blob = att.readBlob();
+    if (!blob) {
+      onNotify('Impossibile estrarre questo allegato dal file PST.', 'error');
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = att.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleConfirmUploadToDrive = async () => {
+    if (!pendingDriveUpload) return;
+    setUploadingDrive(true);
+    try {
+      const blob = pendingDriveUpload.att.readBlob();
+      if (!blob) throw new Error('Impossibile leggere i dati dell’allegato PST.');
+      await uploadFileToDrive(
+        token,
+        pendingDriveUpload.att.filename,
+        blob.type || 'application/octet-stream',
+        blob
+      );
+      onNotify(`"${pendingDriveUpload.att.filename}" salvato su Google Drive.`, 'success');
+      setPendingDriveUpload(null);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        setPendingDriveUpload(null);
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Upload su Drive fallito.', 'error');
+        setPendingDriveUpload(null);
+      }
+    } finally {
+      setUploadingDrive(false);
+    }
+  };
+
+  const handleForwardEmail = (email: PstEmailItem) => {
+    const body = email.bodyHtml
+      ? email.bodyHtml
+      : `<pre>${email.bodyText.replace(/</g, '&lt;')}</pre>`;
+    onForwardViaGmail({
+      mode: 'forward',
+      to: '',
+      subject: `I: ${email.subject}`,
+      quotedHtml: `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">
+        <p><strong>Da archivio Outlook (.PST)</strong><br>
+        <strong>Mittente:</strong> ${email.senderName} &lt;${email.senderEmail}&gt;<br>
+        <strong>Data:</strong> ${new Date(email.deliveryTime).toLocaleString('it-IT')}<br>
+        <strong>Oggetto:</strong> ${email.subject}</p>
+        ${body}
+      </div>`,
+    });
+  };
+
+  const activeArchiveMeta = savedArchives.find((a) => a.id === activeSavedId) || null;
+
+  return (
+    <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Archive className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+          <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+            Archivi Outlook (.PST)
+          </span>
+          {archiveInfo && (
+            <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+              · {archiveInfo.filename} ({archiveInfo.totalMessages} email ·{' '}
+              {formatArchiveSize(archiveInfo.sizeBytes)})
+            </span>
+          )}
+          {activeSavedId && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <Database className="h-3 w-3" />
+              Memorizzato in locale
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {archiveInfo && nonEmptyFolders.length > 0 && (
+            <button
+              type="button"
+              onClick={openBulkImportModal}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+            >
+              <MailCheck className="h-3.5 w-3.5" />
+              Importa in Gmail
+            </button>
+          )}
+
+          {savedArchives.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <select
+                value={activeSavedId || ''}
+                onChange={(e) => {
+                  if (e.target.value) openSavedById(e.target.value);
+                }}
+                aria-label="Seleziona archivio PST salvato"
+                className="max-w-[210px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {savedArchives.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.filename} ({formatArchiveSize(item.sizeBytes)})
+                  </option>
+                ))}
+              </select>
+              {activeArchiveMeta && (
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteArchive(activeArchiveMeta)}
+                  className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-300 hover:text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  title="Rimuovi questo archivio dalla memoria locale"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={parsing}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {parsing ? 'Lettura in corso...' : archiveInfo ? 'Aggiungi .PST' : 'Carica file .PST'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pst"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleFile(f);
+              if (fileInputRef.current) fileInputRef.current.value = '';
+            }}
+          />
+        </div>
+      </div>
+
+      {restoringSaved ? (
+        <div className="flex flex-1 items-center justify-center p-6 text-xs text-slate-500">
+          Ripristino archivi .PST salvati localmente...
+        </div>
+      ) : !archiveInfo ? (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const f = e.dataTransfer.files?.[0];
+              if (f) handleFile(f);
+            }}
+            className="w-full max-w-xl rounded-2xl border-2 border-dashed border-slate-300 bg-white p-10 text-center dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+              <Archive className="h-7 w-7" />
+            </div>
+            <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
+              Apri i tuoi archivi Outlook (.PST) e conservali in locale
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Trascina qui un file <strong>.pst</strong> dal tuo computer oppure selezionalo.
+              L’archivio viene salvato nella memoria locale del browser (IndexedDB) su questo PC,
+              così rimane già disponibile anche quando chiudi e riapri Zeno.
+            </p>
+            <button
+              type="button"
+              disabled={parsing}
+              onClick={() => fileInputRef.current?.click()}
+              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#0F6CBD] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+            >
+              <Upload className="h-4 w-4" />
+              {parsing ? 'Analisi file PST in corso...' : 'Seleziona file .PST dal computer'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* PST Folder Tree */}
+          <aside className="zeno-scroll w-56 shrink-0 overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80">
+            <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Cartelle PST
+            </p>
+            <div className="mt-1 space-y-0.5">
+              {folderEntries.map(({ node, depth }) => {
+                const active = searchScope === 'folder' && selectedFolder?.id === node.id;
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onClick={() => {
+                      setSearchScope('folder');
+                      setSelectedFolder(node);
+                      setSelectedEmail(node.emails[0] || null);
+                    }}
+                    style={{ paddingLeft: `${Math.min(depth, 4) * 10 + 10}px` }}
+                    className={`flex w-full items-center justify-between rounded-lg py-1.5 pr-2.5 text-left text-xs transition-colors ${
+                      active
+                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      {active ? (
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      )}
+                      <span className="truncate">{node.name}</span>
+                    </span>
+                    {node.emailCount > 0 && (
+                      <span className="ml-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                        {node.emailCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+
+          {/* PST Message List + Advanced Search */}
+          <section className="flex w-80 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 sm:w-96">
+            <div className="border-b border-slate-200 p-2.5 dark:border-slate-800">
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={
+                      searchScope === 'archive'
+                        ? "Cerca in tutto il .PST..."
+                        : 'Cerca oggetto o testo...'
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedSearch((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    showAdvancedSearch || hasAdvancedFilters
+                      ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                  title="Filtri di ricerca avanzata nel .PST"
+                >
+                  <Filter className="h-3.5 w-3.5" />
+                  Filtri
+                </button>
+              </div>
+
+              {showAdvancedSearch && (
+                <div className="mt-2.5 space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Ambito:</span>
+                    <div className="flex rounded-md bg-slate-200/70 p-0.5 dark:bg-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setSearchScope('folder')}
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                          searchScope === 'folder'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Cartella
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSearchScope('archive')}
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                          searchScope === 'archive'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Tutto il .PST
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={filterSender}
+                    onChange={(e) => setFilterSender(e.target.value)}
+                    placeholder="Mittente o destinatario (nome / email)..."
+                    className="w-full rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-500">Da data</label>
+                      <input
+                        type="date"
+                        value={filterDateFrom}
+                        onChange={(e) => setFilterDateFrom(e.target.value)}
+                        className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-500">A data</label>
+                      <input
+                        type="date"
+                        value={filterDateTo}
+                        onChange={(e) => setFilterDateTo(e.target.value)}
+                        className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={filterOnlyAttachments}
+                        onChange={(e) => setFilterOnlyAttachments(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                      />
+                      Solo con allegati
+                    </label>
+                    <button
+                      type="button"
+                      onClick={resetSearchFilters}
+                      className="text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                    >
+                      Azzera filtri
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  {searchScope === 'archive' ? 'Ricerca globale archivio' : selectedFolder?.name}
+                </span>
+                <span className="font-mono tabular-nums">{filteredEntries.length} risultati</span>
+              </div>
+            </div>
+
+            <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+              {filteredEntries.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  Nessuna email trovata con i filtri attuali.
+                </div>
+              ) : (
+                filteredEntries.map(({ email: m, folderName }) => {
+                  const active = selectedEmail?.id === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedEmail(m)}
+                      className={`w-full px-3.5 py-3 text-left transition-colors ${
+                        active
+                          ? 'bg-sky-50/90 dark:bg-sky-950/50'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                          {m.senderName}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
+                          {new Date(m.deliveryTime).toLocaleDateString('it-IT', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-xs text-slate-700 dark:text-slate-300">
+                        {m.subject}
+                      </p>
+                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-slate-400">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {m.hasAttachments && <Paperclip className="h-3 w-3 shrink-0" />}
+                          <span className="truncate">{m.bodyText.slice(0, 60)}</span>
+                        </div>
+                        {searchScope === 'archive' && folderName && (
+                          <span className="shrink-0 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                            {folderName}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* PST Reading Pane */}
+          <section className="zeno-scroll flex-1 overflow-y-auto p-6">
+            {!selectedEmail ? (
+              <div className="flex h-full flex-col items-center justify-center text-center text-slate-400">
+                <Mail className="h-10 w-10 text-slate-300 dark:text-slate-700" />
+                <p className="mt-3 text-sm font-medium text-slate-600 dark:text-slate-300">
+                  Seleziona un messaggio dall’archivio PST
+                </p>
+              </div>
+            ) : (
+              <div className="mx-auto max-w-3xl rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4 dark:border-slate-800">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                      {selectedEmail.subject}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                      <strong>{selectedEmail.senderName}</strong>{' '}
+                      {selectedEmail.senderEmail ? `<${selectedEmail.senderEmail}>` : ''}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      A: {selectedEmail.displayTo || '—'} ·{' '}
+                      {new Date(selectedEmail.deliveryTime).toLocaleString('it-IT')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleForwardEmail(selectedEmail)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                  >
+                    <Forward className="h-3.5 w-3.5" />
+                    Inoltra via Gmail
+                  </button>
+                </div>
+
+                {selectedEmail.attachments.length > 0 && (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {selectedEmail.attachments.map((att) => (
+                      <div
+                        key={att.index}
+                        className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                        <span className="max-w-[180px] truncate font-medium text-slate-700 dark:text-slate-200">
+                          {att.filename}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadPstAttachment(att)}
+                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                          title="Scarica allegato"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingDriveUpload({ email: selectedEmail, att })}
+                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                          title="Salva su Google Drive"
+                        >
+                          <HardDriveUpload className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="mt-5 rounded-lg bg-white p-3 text-slate-900">
+                  {selectedEmail.bodyHtml ? (
+                    <div
+                      className="email-html-body"
+                      dangerouslySetInnerHTML={{
+                        __html: DOMPurify.sanitize(selectedEmail.bodyHtml, {
+                          USE_PROFILES: { html: true },
+                          FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
+                        }),
+                      }}
+                    />
+                  ) : (
+                    <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
+                      {selectedEmail.bodyText || '(Messaggio senza contenuto testuale)'}
+                    </pre>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Bulk Import PST to Gmail Label Modal */}
+      {importModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <MailCheck className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Importa cartelle .PST in un’etichetta Gmail
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={importingBulk}
+                onClick={() => setImportModalOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-40 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="zeno-scroll flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    1. Seleziona le cartelle .PST da importare
+                  </span>
+                  <button
+                    type="button"
+                    disabled={importingBulk}
+                    onClick={() => {
+                      if (selectedImportFolderIds.length === nonEmptyFolders.length) {
+                        setSelectedImportFolderIds([]);
+                      } else {
+                        setSelectedImportFolderIds(nonEmptyFolders.map((f) => f.node.id));
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    {selectedImportFolderIds.length === nonEmptyFolders.length
+                      ? 'Deseleziona tutte'
+                      : 'Seleziona tutte'}
+                  </button>
+                </div>
+
+                <div className="zeno-scroll mt-2 max-h-44 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+                  {nonEmptyFolders.map(({ node }) => {
+                    const checked = selectedImportFolderIds.includes(node.id);
+                    return (
+                      <label
+                        key={node.id}
+                        className="flex cursor-pointer items-center justify-between px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                      >
+                        <span className="flex items-center gap-2.5 truncate">
+                          <input
+                            type="checkbox"
+                            disabled={importingBulk}
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedImportFolderIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, node.id]
+                                  : prev.filter((id) => id !== node.id)
+                              );
+                            }}
+                            className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                          />
+                          <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                            {node.name}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          {node.emailCount} email
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p className="font-semibold text-slate-800 dark:text-slate-100">
+                  2. Etichetta Gmail di destinazione
+                </p>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={importingBulk}
+                    onClick={() => setLabelMode('new')}
+                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      labelMode === 'new'
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    Crea nuova etichetta
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingBulk || gmailLabels.length === 0}
+                    onClick={() => setLabelMode('existing')}
+                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-45 ${
+                      labelMode === 'existing'
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    Usa etichetta esistente ({gmailLabels.length})
+                  </button>
+                </div>
+
+                {labelMode === 'new' ? (
+                  <input
+                    type="text"
+                    disabled={importingBulk}
+                    value={newGmailLabelName}
+                    onChange={(e) => setNewGmailLabelName(e.target.value)}
+                    placeholder="Es. Archivio Outlook 2024"
+                    className="mt-2.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                ) : (
+                  <select
+                    disabled={importingBulk || loadingLabels}
+                    value={targetExistingLabelId}
+                    onChange={(e) => setTargetExistingLabelId(e.target.value)}
+                    className="mt-2.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {gmailLabels.map((lbl) => (
+                      <option key={lbl.id} value={lbl.id}>
+                        {lbl.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    disabled={importingBulk}
+                    checked={includeImportAttachments}
+                    onChange={(e) => setIncludeImportAttachments(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                  />
+                  Includi gli allegati originali (fino a 8 MB per singolo file)
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    disabled={importingBulk}
+                    checked={preserveUnreadStatus}
+                    onChange={(e) => setPreserveUnreadStatus(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                  />
+                  Mantieni lo stato originale “Da leggere” (altrimenti importa come già lette)
+                </label>
+              </div>
+
+              {importProgress && (
+                <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-900/60 dark:bg-sky-950/30">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <span className="flex items-center gap-1.5">
+                      {importingBulk && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />}
+                      Avanzamento importazione: {importProgress.done} / {importProgress.total}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums">
+                      {importProgress.succeeded} ok · {importProgress.failed} errori
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div
+                      className="h-full bg-[#0F6CBD] transition-all"
+                      style={{
+                        width: `${Math.round(
+                          (importProgress.done / Math.max(1, importProgress.total)) * 100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {importProgress.currentSubject && (
+                    <p className="mt-1.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      {importProgress.currentSubject}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <span className="text-xs font-medium text-slate-500 tabular-nums">
+                {selectedImportEmails.length} email selezionate
+              </span>
+              <div className="flex items-center gap-2">
+                {importingBulk ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelImportRef.current = true;
+                    }}
+                    className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    Interrompi
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setImportModalOpen(false)}
+                      className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+                    >
+                      Chiudi
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        selectedImportEmails.length === 0 ||
+                        (labelMode === 'new' && !newGmailLabelName.trim()) ||
+                        (labelMode === 'existing' && !targetExistingLabelId)
+                      }
+                      onClick={() => setConfirmBulkImport(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-45"
+                    >
+                      <MailCheck className="h-3.5 w-3.5" />
+                      Avvia importazione
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmBulkImport}
+        title="Importare le email selezionate in Gmail?"
+        description="I messaggi delle cartelle .PST scelte verranno importati nel tuo account Gmail conservando mittente, data originale e contenuti sotto l’etichetta indicata."
+        details={[
+          `Totale messaggi: ${selectedImportEmails.length}`,
+          `Etichetta destinazione: ${
+            labelMode === 'new'
+              ? newGmailLabelName.trim()
+              : gmailLabels.find((l) => l.id === targetExistingLabelId)?.name || ''
+          }`,
+        ]}
+        confirmLabel="Importa in Gmail"
+        onConfirm={runBulkImportToGmail}
+        onCancel={() => setConfirmBulkImport(false)}
+      />
+
+      <ConfirmDialog
+        open={pendingDriveUpload !== null}
+        title="Salvare allegato PST su Google Drive?"
+        description="Il file estratto dall’archivio Outlook verrà caricato nel tuo Google Drive."
+        details={pendingDriveUpload ? [pendingDriveUpload.att.filename] : []}
+        confirmLabel="Salva su Drive"
+        loading={uploadingDrive}
+        onConfirm={handleConfirmUploadToDrive}
+        onCancel={() => setPendingDriveUpload(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteArchive !== null}
+        title="Rimuovere l’archivio PST dalla memoria locale?"
+        description="Il file originale sul tuo PC non viene toccato, verrà eliminata solo la copia salvata dentro Zeno su questo browser."
+        details={pendingDeleteArchive ? [pendingDeleteArchive.filename] : []}
+        confirmLabel="Rimuovi dalla cache"
+        variant="danger"
+        onConfirm={handleConfirmDeleteSaved}
+        onCancel={() => setPendingDeleteArchive(null)}
+      />
+    </div>
+  );
+};
