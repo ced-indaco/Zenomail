@@ -52,7 +52,7 @@ import {
   ThreadSummary,
   trashThread,
   WorkspaceAuthError,
-} from '../lib/gmailApis';
+} from '../lib/gmailApi';
 import { askGeminiAssist, extractCalendarEventFromEmail } from '../lib/geminiClient';
 import { createTask, listTaskLists, uploadFileToDrive } from '../lib/workspaceApis';
 import { ComposeInitialState } from './ComposeModal';
