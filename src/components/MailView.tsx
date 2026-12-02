@@ -27,6 +27,7 @@ import {
   Star,
   Trash2,
   CalendarPlus,
+  PanelLeft,
   PanelRight,
   PanelBottom,
   EyeOff,
@@ -51,7 +52,7 @@ import {
   ThreadSummary,
   trashThread,
   WorkspaceAuthError,
-} from '../lib/gmailApi';
+} from '../lib/gmailApis';
 import { askGeminiAssist, extractCalendarEventFromEmail } from '../lib/geminiClient';
 import { createTask, listTaskLists, uploadFileToDrive } from '../lib/workspaceApis';
 import { ComposeInitialState } from './ComposeModal';
@@ -305,6 +306,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const labelsFetchedAtRef = useRef(0);
   const inlineImageUrlsRef = useRef<Record<string, string>>({});
 
+  const [showFolderPane, setShowFolderPane] = useState<boolean>(true);
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments'>('all');
@@ -357,11 +359,11 @@ export const MailView: React.FC<MailViewProps> = ({
   const loadLabelsAndFolders = useCallback(
     async (force = false) => {
       const now = Date.now();
-      if (!force && labelsFetchedAtRef.current > 0 && now - labelsFetchedAtRef.current < 30_000) {
+      if (!force && labelsFetchedAtRef.current > 0 && now - labelsFetchedAtRef.current < 45_000) {
         return;
       }
       try {
-        const list = await listLabels(token);
+        const list = await listLabels(token, false);
         labelsFetchedAtRef.current = Date.now();
         setLabels(list);
       } catch (err) {
@@ -416,7 +418,7 @@ export const MailView: React.FC<MailViewProps> = ({
         const res = await listThreads(token, {
           labelIds,
           q: queryParts.join(' '),
-          maxResults: 25,
+          maxResults: 15,
           pageToken,
         });
 
@@ -1114,6 +1116,20 @@ export const MailView: React.FC<MailViewProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            onClick={() => setShowFolderPane((v) => !v)}
+            title={showFolderPane ? 'Nascondi colonna cartelle' : 'Mostra colonna cartelle'}
+            className={`mr-1 inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              showFolderPane
+                ? 'border-sky-200 bg-sky-50 text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+            }`}
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Cartelle</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() =>
               onOpenCompose({
                 mode: 'new',
@@ -1286,145 +1302,110 @@ export const MailView: React.FC<MailViewProps> = ({
 
       {/* Main 3-Pane Outlook Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Pane 1: Folders Tree */}
-        <aside className="zeno-scroll hidden w-56 shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80 md:flex">
-          <div className="mb-3">
-            <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Preferiti
-            </p>
-            <div className="mt-0.5 space-y-0.5">
-              {(['INBOX', 'SENT', 'DRAFT'] as SystemFolderKey[]).map((fId) => {
-                const f = SYSTEM_FOLDERS.find((item) => item.id === fId)!;
-                const Icon = f.icon;
-                const unread =
-                  labelById.get(f.id)?.threadsUnread || labelById.get(f.id)?.messagesUnread || 0;
-                const active = activeFolder === f.id;
-                return (
-                  <button
-                    key={`fav-${f.id}`}
-                    type="button"
-                    onClick={() => setActiveFolder(f.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mb-3">
-            <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Cartelle
-            </p>
-            <div className="mt-0.5 space-y-0.5">
-              {SYSTEM_FOLDERS.map((f) => {
-                const Icon = f.icon;
-                const unread = labelById.get(f.id)?.threadsUnread || 0;
-                const active = activeFolder === f.id;
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setActiveFolder(f.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between px-2.5 py-1">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Etichette
+        {/* Pane 1: Folders Tree (senza Preferiti, con toggle visibilità) */}
+        {showFolderPane && (
+          <aside className="zeno-scroll hidden w-56 shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80 md:flex">
+            <div className="mb-3">
+              <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Cartelle
               </p>
-              <button
-                type="button"
-                onClick={() => setShowNewFolderInput((v) => !v)}
-                className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                title="Nuova cartella"
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-              </button>
+              <div className="mt-0.5 space-y-0.5">
+                {SYSTEM_FOLDERS.map((f) => {
+                  const Icon = f.icon;
+                  const unread = labelById.get(f.id)?.threadsUnread || 0;
+                  const active = activeFolder === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setActiveFolder(f.id)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                          : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span className="truncate">{f.label}</span>
+                      </span>
+                      {unread > 0 && (
+                        <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
+                          {unread}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            {showNewFolderInput && (
-              <div className="mb-2 mt-1 flex items-center gap-1 px-1">
-                <input
-                  type="text"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  placeholder="Nome cartella..."
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
+            <div>
+              <div className="flex items-center justify-between px-2.5 py-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Etichette
+                </p>
                 <button
                   type="button"
-                  onClick={requestCreateFolder}
-                  disabled={!newFolderName.trim()}
-                  className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                  onClick={() => setShowNewFolderInput((v) => !v)}
+                  className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  title="Nuova cartella"
                 >
-                  Ok
+                  <FolderPlus className="h-3.5 w-3.5" />
                 </button>
               </div>
-            )}
 
-            <div className="mt-0.5 space-y-0.5">
-              {userLabels.map((lbl) => {
-                const active = activeFolder === lbl.id;
-                const unread = lbl.threadsUnread || 0;
-                return (
+              {showNewFolderInput && (
+                <div className="mb-2 mt-1 flex items-center gap-1 px-1">
+                  <input
+                    type="text"
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="Nome cartella..."
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
                   <button
-                    key={lbl.id}
                     type="button"
-                    onClick={() => setActiveFolder(lbl.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
+                    onClick={requestCreateFolder}
+                    disabled={!newFolderName.trim()}
+                    className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
                   >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate">{lbl.name}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
-                      </span>
-                    )}
+                    Ok
                   </button>
-                );
-              })}
+                </div>
+              )}
+
+              <div className="mt-0.5 space-y-0.5">
+                {userLabels.map((lbl) => {
+                  const active = activeFolder === lbl.id;
+                  const unread = lbl.threadsUnread || 0;
+                  return (
+                    <button
+                      key={lbl.id}
+                      type="button"
+                      onClick={() => setActiveFolder(lbl.id)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                          : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <span className="truncate">{lbl.name}</span>
+                      </span>
+                      {unread > 0 && (
+                        <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
+                          {unread}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        </aside>
+          </aside>
+        )}
 
         {/* Pane 2 + Pane 3 Container */}
         <div
