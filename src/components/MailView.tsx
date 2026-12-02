@@ -56,7 +56,11 @@ import { askGeminiAssist, extractCalendarEventFromEmail } from '../lib/geminiCli
 import { createTask, listTaskLists, uploadFileToDrive } from '../lib/workspaceApis';
 import { ComposeInitialState } from './ComposeModal';
 import { ConfirmDialog } from './ConfirmDialog';
-import { ConversationOrder, ReadingPaneLayout } from './SettingsModal';
+import {
+  ConversationOrder,
+  PreviewLinesCount,
+  ReadingPaneLayout,
+} from './SettingsModal';
 
 interface MailViewProps {
   token: string;
@@ -66,6 +70,7 @@ interface MailViewProps {
   onChangeReadingPaneLayout: (layout: ReadingPaneLayout) => void;
   conversationOrder: ConversationOrder;
   onChangeConversationOrder: (order: ConversationOrder) => void;
+  previewLines?: PreviewLinesCount;
   onOpenCompose: (initial: ComposeInitialState) => void;
   onScheduleFromEmail: (
     summary: string,
@@ -121,6 +126,13 @@ const SYSTEM_FOLDERS: {
   { id: 'SPAM', label: 'Posta indesiderata', icon: ShieldAlert },
   { id: 'TRASH', label: 'Posta eliminata', icon: Trash2 },
 ];
+
+const PREVIEW_CLAMP_CLASS: Record<PreviewLinesCount, string> = {
+  1: 'line-clamp-1',
+  2: 'line-clamp-2',
+  3: 'line-clamp-3',
+  4: 'line-clamp-4',
+};
 
 function formatOutlookDate(ts: number): string {
   const date = new Date(ts);
@@ -257,6 +269,11 @@ function sanitizeEmailHtml(
   return doc.body.innerHTML;
 }
 
+function getExtendedPreviewText(t: ThreadSummary): string {
+  const raw = t.lastMessage.textBody?.trim() || t.snippet || '';
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
 export const MailView: React.FC<MailViewProps> = ({
   token,
   userEmail,
@@ -265,6 +282,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onChangeReadingPaneLayout,
   conversationOrder,
   onChangeConversationOrder,
+  previewLines = 2,
   onOpenCompose,
   onScheduleFromEmail,
   onSendToWhatsApp,
@@ -379,7 +397,7 @@ export const MailView: React.FC<MailViewProps> = ({
     loadFolderThreads();
   }, [loadFolderThreads, refreshTrigger]);
 
-  // [1] Segna automaticamente come letto dopo 20 secondi dall'apertura di una conversazione non letta
+  // Segna automaticamente come letto dopo 20 secondi dall'apertura di una conversazione non letta
   useEffect(() => {
     if (!activeThread || !activeThread.isUnread) return;
     const threadId = activeThread.id;
@@ -402,7 +420,7 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, activeThread?.isUnread, token, loadLabelsAndFolders, onAuthExpired]);
 
-  // [3] Risolve e scarica tutte le immagini incorporate con Content-ID (cid:) nei messaggi
+  // Risolve e scarica tutte le immagini incorporate con Content-ID (cid:) nei messaggi
   useEffect(() => {
     if (!activeThread || activeThread.messages.length === 0) return;
     let cancelled = false;
@@ -502,7 +520,6 @@ export const MailView: React.FC<MailViewProps> = ({
     await Promise.all([loadLabelsAndFolders(), loadFolderThreads()]);
   };
 
-  // [2] Elimina immediatamente senza banner di conferma
   const handleTrashImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
     try {
@@ -524,7 +541,6 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  // [2] Archivia immediatamente senza banner di conferma
   const handleArchiveImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
     try {
@@ -570,7 +586,6 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   };
 
-  // [2] Segna come letto / da leggere immediatamente senza banner di conferma
   const handleToggleReadImmediate = async (ids: string[], markAsRead: boolean) => {
     if (ids.length === 0) return;
     try {
@@ -726,7 +741,6 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  // [4] Anteprima rapida per PDF, DOCX e Immagini
   const handlePreviewAttachment = async (messageId: string, att: EmailAttachment) => {
     const kind = getPreviewKind(att);
     if (!kind) return;
@@ -999,6 +1013,8 @@ export const MailView: React.FC<MailViewProps> = ({
     checkedIds.length > 0
       ? threads.some((t) => checkedIds.includes(t.id) && t.isUnread)
       : activeThread?.isUnread ?? false;
+
+  const previewClampClass = PREVIEW_CLAMP_CLASS[previewLines] || 'line-clamp-2';
 
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
@@ -1430,6 +1446,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       .map((p) => p[0])
                       .join('')
                       .toUpperCase();
+                    const previewText = getExtendedPreviewText(t);
 
                     return (
                       <div
@@ -1510,8 +1527,10 @@ export const MailView: React.FC<MailViewProps> = ({
                           >
                             {last.subject}
                           </p>
-                          <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                            {t.snippet}
+                          <p
+                            className={`mt-0.5 break-words text-[11px] leading-snug text-slate-500 dark:text-slate-400 ${previewClampClass}`}
+                          >
+                            {previewText}
                           </p>
                         </div>
 
@@ -1573,7 +1592,6 @@ export const MailView: React.FC<MailViewProps> = ({
                 </div>
               ) : (
                 <div className="mx-auto max-w-4xl p-4 sm:p-6">
-                  {/* Mobile back button */}
                   <button
                     type="button"
                     onClick={() => {
@@ -1949,7 +1967,7 @@ export const MailView: React.FC<MailViewProps> = ({
         </div>
       </div>
 
-      {/* [4] Quick Preview Modal per PDF, DOCX e Immagini */}
+      {/* Quick Preview Modal per PDF, DOCX e Immagini */}
       {attachmentPreview && (
         <div
           onClick={closeAttachmentPreview}
