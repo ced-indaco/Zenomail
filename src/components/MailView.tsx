@@ -113,6 +113,12 @@ interface AttachmentPreviewState {
   attachment: EmailAttachment;
 }
 
+interface FolderCacheEntry {
+  threads: ThreadSummary[];
+  nextPageToken?: string;
+  fetchedAt: number;
+}
+
 const SYSTEM_FOLDERS: {
   id: SystemFolderKey;
   label: string;
@@ -133,6 +139,8 @@ const PREVIEW_CLAMP_CLASS: Record<PreviewLinesCount, string> = {
   3: 'line-clamp-3',
   4: 'line-clamp-4',
 };
+
+const CACHE_STALE_MS = 20_000;
 
 function formatOutlookDate(ts: number): string {
   const date = new Date(ts);
@@ -321,8 +329,18 @@ export const MailView: React.FC<MailViewProps> = ({
   const [pendingMutation, setPendingMutation] = useState<PendingMailMutation | null>(null);
   const [mutating, setMutating] = useState(false);
 
+  const folderCacheRef = useRef>(new Map());
+  const threadDetailCacheRef = useRef>(new Map());
+  const listRequestSeqRef = useRef(0);
+  const labelsFetchedAtRef = useRef(0);
   const inlineImageUrlsRef = useRef<Record<string, string>>({});
   inlineImageUrlsRef.current = inlineImageUrls;
+
+  useEffect(() => {
+    folderCacheRef.current.clear();
+    threadDetailCacheRef.current.clear();
+    labelsFetchedAtRef.current = 0;
+  }, [token]);
 
   useEffect(() => {
     return () => {
@@ -330,22 +348,54 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, []);
 
-  const loadLabelsAndFolders = useCallback(async () => {
-    try {
-      const list = await listLabels(token);
-      setLabels(list);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) onAuthExpired();
-    }
-  }, [token, onAuthExpired]);
+  const getFolderCacheKey = useCallback(
+    (folder: string, q: string) => `${folder}::${q.trim()}`,
+    []
+  );
+
+  const loadLabelsAndFolders = useCallback(
+    async (force = false) => {
+      const now = Date.now();
+      if (!force && labelsFetchedAtRef.current > 0 && now - labelsFetchedAtRef.current < 30_000) {
+        return;
+      }
+      try {
+        const list = await listLabels(token);
+        labelsFetchedAtRef.current = Date.now();
+        setLabels(list);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+      }
+    },
+    [token, onAuthExpired]
+  );
 
   const loadFolderThreads = useCallback(
-    async (pageToken?: string) => {
+    async (options?: { pageToken?: string; forceRefresh?: boolean }) => {
+      const pageToken = options?.pageToken;
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const cacheKey = getFolderCacheKey(activeFolder, searchQuery);
+      const cached = !pageToken ? folderCacheRef.current.get(cacheKey) : undefined;
+      const hasFreshCache =
+        Boolean(cached) &&
+        !forceRefresh &&
+        Date.now() - (cached?.fetchedAt || 0) < CACHE_STALE_MS;
+
+      const reqSeq = ++listRequestSeqRef.current;
+
       if (pageToken) {
         setLoadingMore(true);
-      } else {
-        setLoadingList(true);
+      } else if (cached) {
+        setThreads(cached.threads);
+        setNextPageToken(cached.nextPageToken);
         setCheckedIds([]);
+        setLoadingList(false);
+        if (hasFreshCache) {
+          return;
+        }
+      } else {
+        setCheckedIds([]);
+        setLoadingList(true);
       }
 
       try {
@@ -369,35 +419,54 @@ export const MailView: React.FC<MailViewProps> = ({
           pageToken,
         });
 
+        if (reqSeq !== listRequestSeqRef.current) return;
+
         if (pageToken) {
-          setThreads((prev) => [...prev, ...res.threads]);
+          setThreads((prev) => {
+            const seen = new Set(prev.map((item) => item.id));
+            const merged = [...prev, ...res.threads.filter((item) => !seen.has(item.id))];
+            folderCacheRef.current.set(cacheKey, {
+              threads: merged,
+              nextPageToken: res.nextPageToken,
+              fetchedAt: Date.now(),
+            });
+            return merged;
+          });
+          setNextPageToken(res.nextPageToken);
         } else {
           setThreads(res.threads);
+          setNextPageToken(res.nextPageToken);
+          folderCacheRef.current.set(cacheKey, {
+            threads: res.threads,
+            nextPageToken: res.nextPageToken,
+            fetchedAt: Date.now(),
+          });
         }
-        setNextPageToken(res.nextPageToken);
       } catch (err) {
+        if (reqSeq !== listRequestSeqRef.current) return;
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
-        } else {
+        } else if (!cached) {
           onNotify(err instanceof Error ? err.message : 'Errore caricamento messaggi.', 'error');
         }
       } finally {
-        setLoadingList(false);
-        setLoadingMore(false);
+        if (reqSeq === listRequestSeqRef.current) {
+          setLoadingList(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [token, activeFolder, searchQuery, onAuthExpired, onNotify]
+    [token, activeFolder, searchQuery, getFolderCacheKey, onAuthExpired, onNotify]
   );
 
   useEffect(() => {
-    loadLabelsAndFolders();
+    void loadLabelsAndFolders(refreshTrigger > 0);
   }, [loadLabelsAndFolders, refreshTrigger]);
 
   useEffect(() => {
-    loadFolderThreads();
+    void loadFolderThreads({ forceRefresh: refreshTrigger > 0 });
   }, [loadFolderThreads, refreshTrigger]);
 
-  // Segna automaticamente come letto dopo 20 secondi dall'apertura di una conversazione non letta
   useEffect(() => {
     if (!activeThread || !activeThread.isUnread) return;
     const threadId = activeThread.id;
@@ -408,10 +477,21 @@ export const MailView: React.FC<MailViewProps> = ({
         setThreads((prev) =>
           prev.map((t) => (t.id === threadId ? { ...t, isUnread: false } : t))
         );
-        setActiveThread((prev) =>
-          prev && prev.id === threadId ? { ...prev, isUnread: false } : prev
-        );
-        loadLabelsAndFolders();
+        folderCacheRef.current.forEach((entry, key) => {
+          folderCacheRef.current.set(key, {
+            ...entry,
+            threads: entry.threads.map((t) =>
+              t.id === threadId ? { ...t, isUnread: false } : t
+            ),
+          });
+        });
+        setActiveThread((prev) => {
+          if (!prev || prev.id !== threadId) return prev;
+          const updated = { ...prev, isUnread: false };
+          threadDetailCacheRef.current.set(threadId, updated);
+          return updated;
+        });
+        void loadLabelsAndFolders(true);
       } catch (err) {
         if (err instanceof WorkspaceAuthError) onAuthExpired();
       }
@@ -420,7 +500,6 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, activeThread?.isUnread, token, loadLabelsAndFolders, onAuthExpired]);
 
-  // Risolve e scarica tutte le immagini incorporate con Content-ID (cid:) nei messaggi
   useEffect(() => {
     if (!activeThread || activeThread.messages.length === 0) return;
     let cancelled = false;
@@ -463,21 +542,22 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const handleSelectThread = async (summary: ThreadSummary) => {
     setSelectedThreadId(summary.id);
-    setActiveThread(summary);
     setThreadSummary(null);
-    const lastId = summary.lastMessage.id;
-    setExpandedMessages({ [lastId]: true });
+    const cachedDetail = threadDetailCacheRef.current.get(summary.id);
+    const initialThread = cachedDetail || summary;
+    setActiveThread(initialThread);
+    setExpandedMessages({ [initialThread.lastMessage.id]: true });
 
-    if (summary.messages.length > 0) {
+    if (initialThread.messages.length > 0) {
       return;
     }
 
     setLoadingThread(true);
     try {
       const full = await getThread(token, summary.id);
-      setActiveThread(full);
-      const latestId = full.lastMessage.id;
-      setExpandedMessages({ [latestId]: true });
+      threadDetailCacheRef.current.set(summary.id, full);
+      setActiveThread((curr) => (curr?.id === summary.id ? full : curr));
+      setExpandedMessages({ [full.lastMessage.id]: true });
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
     } finally {
@@ -517,19 +597,22 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [activeFolder, labelById]);
 
   const refreshAll = async () => {
-    await Promise.all([loadLabelsAndFolders(), loadFolderThreads()]);
+    folderCacheRef.current.clear();
+    await Promise.all([
+      loadLabelsAndFolders(true),
+      loadFolderThreads({ forceRefresh: true }),
+    ]);
   };
 
   const handleTrashImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
     try {
-      for (const id of ids) {
-        await trashThread(token, id);
-      }
+      await Promise.all(ids.map((id) => trashThread(token, id)));
       if (selectedThreadId && ids.includes(selectedThreadId)) {
         setSelectedThreadId(null);
         setActiveThread(null);
       }
+      ids.forEach((id) => threadDetailCacheRef.current.delete(id));
       onNotify(`${ids.length} conversazione/i spostata/e nel Cestino.`, 'success');
       await refreshAll();
     } catch (err) {
@@ -544,9 +627,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const handleArchiveImmediate = async (ids: string[]) => {
     if (ids.length === 0) return;
     try {
-      for (const id of ids) {
-        await modifyThreadLabels(token, id, [], ['INBOX']);
-      }
+      await Promise.all(ids.map((id) => modifyThreadLabels(token, id, [], ['INBOX'])));
       if (selectedThreadId && ids.includes(selectedThreadId)) {
         setSelectedThreadId(null);
         setActiveThread(null);
@@ -573,9 +654,7 @@ export const MailView: React.FC<MailViewProps> = ({
       confirmLabel: 'Segna come Spam',
       variant: 'danger',
       execute: async () => {
-        for (const id of ids) {
-          await modifyThreadLabels(token, id, ['SPAM'], ['INBOX']);
-        }
+        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['SPAM'], ['INBOX'])));
         if (selectedThreadId && ids.includes(selectedThreadId)) {
           setSelectedThreadId(null);
           setActiveThread(null);
@@ -589,22 +668,32 @@ export const MailView: React.FC<MailViewProps> = ({
   const handleToggleReadImmediate = async (ids: string[], markAsRead: boolean) => {
     if (ids.length === 0) return;
     try {
-      for (const id of ids) {
-        await modifyThreadLabels(
-          token,
-          id,
-          markAsRead ? [] : ['UNREAD'],
-          markAsRead ? ['UNREAD'] : []
-        );
-      }
+      await Promise.all(
+        ids.map((id) =>
+          modifyThreadLabels(
+            token,
+            id,
+            markAsRead ? [] : ['UNREAD'],
+            markAsRead ? ['UNREAD'] : []
+          )
+        )
+      );
       setThreads((prev) =>
         prev.map((t) => (ids.includes(t.id) ? { ...t, isUnread: !markAsRead } : t))
       );
+      folderCacheRef.current.forEach((entry, key) => {
+        folderCacheRef.current.set(key, {
+          ...entry,
+          threads: entry.threads.map((t) =>
+            ids.includes(t.id) ? { ...t, isUnread: !markAsRead } : t
+          ),
+        });
+      });
       if (selectedThreadId && ids.includes(selectedThreadId)) {
         setActiveThread((prev) => (prev ? { ...prev, isUnread: !markAsRead } : prev));
       }
       onNotify(markAsRead ? 'Segnato come già letto.' : 'Segnato come da leggere.', 'success');
-      await loadLabelsAndFolders();
+      await loadLabelsAndFolders(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
@@ -634,6 +723,7 @@ export const MailView: React.FC<MailViewProps> = ({
         await refreshAll();
         if (selectedThreadId === thread.id) {
           const updated = await getThread(token, thread.id);
+          threadDetailCacheRef.current.set(thread.id, updated);
           setActiveThread(updated);
         }
       },
@@ -652,9 +742,9 @@ export const MailView: React.FC<MailViewProps> = ({
       confirmLabel: 'Sposta',
       variant: 'primary',
       execute: async () => {
-        for (const id of targetThreadIds) {
-          await modifyThreadLabels(token, id, [targetLabel.id], ['INBOX']);
-        }
+        await Promise.all(
+          targetThreadIds.map((id) => modifyThreadLabels(token, id, [targetLabel.id], ['INBOX']))
+        );
         onNotify(`Spostato in "${targetLabel.name}".`, 'success');
         await refreshAll();
       },
@@ -675,7 +765,7 @@ export const MailView: React.FC<MailViewProps> = ({
         setNewFolderName('');
         setShowNewFolderInput(false);
         onNotify(`Cartella "${clean}" creata.`, 'success');
-        await loadLabelsAndFolders();
+        await loadLabelsAndFolders(true);
       },
     });
   };
@@ -1557,7 +1647,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <div className="p-3 text-center">
                       <button
                         type="button"
-                        onClick={() => loadFolderThreads(nextPageToken)}
+                        onClick={() => loadFolderThreads({ pageToken: nextPageToken })}
                         disabled={loadingMore}
                         className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                       >
