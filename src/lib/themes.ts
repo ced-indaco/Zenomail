@@ -428,14 +428,24 @@ export function getFontById(id: string | null | undefined): ZenoFont {
   return ZENO_FONTS.find((f) => f.id === id) || ZENO_FONTS[0];
 }
 
+export function clampUiFontSizePct(val: number | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 100;
+  return Math.min(150, Math.max(85, Math.round(val)));
+}
+
 export function applyThemeToDocument(
   theme: ZenoTheme,
   fontId: FontId = 'theme',
-  customColors?: CustomThemeColors
+  customColors?: CustomThemeColors,
+  uiFontSizePct = 100
 ): void {
   const root = document.documentElement;
   root.setAttribute('data-theme', theme.id);
   root.classList.toggle('dark', theme.isDark);
+
+  const safePct = clampUiFontSizePct(uiFontSizePct);
+  root.style.fontSize = `${safePct}%`;
+  root.style.setProperty('--zeno-font-scale', String(safePct / 100));
 
   const accent = customColors?.accent?.trim() || theme.accent;
   const accentHover = customColors?.accent?.trim()

@@ -183,8 +183,18 @@ export default function App() {
 
   useEffect(() => {
     const theme = getThemeById(preferences.themeId);
-    applyThemeToDocument(theme, preferences.fontId, preferences.customColors);
-  }, [preferences.themeId, preferences.fontId, preferences.customColors]);
+    applyThemeToDocument(
+      theme,
+      preferences.fontId,
+      preferences.customColors,
+      preferences.uiFontSizePct
+    );
+  }, [
+    preferences.themeId,
+    preferences.fontId,
+    preferences.customColors,
+    preferences.uiFontSizePct,
+  ]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -1023,6 +1033,45 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="zeno-scroll max-h-[60vh] space-y-0.5 overflow-y-auto p-2">
+                    <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950">
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Dimensione
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePreferences({
+                              uiFontSizePct: Math.max(85, preferences.uiFontSizePct - 5),
+                            })
+                          }
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Riduci testo"
+                        >
+                          A-
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updatePreferences({ uiFontSizePct: 100 })}
+                          className="min-w-[44px] rounded px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                          title="Ripristina 100%"
+                        >
+                          {preferences.uiFontSizePct}%
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePreferences({
+                              uiFontSizePct: Math.min(150, preferences.uiFontSizePct + 5),
+                            })
+                          }
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Ingrandisci testo"
+                        >
+                          A+
+                        </button>
+                      </div>
+                    </div>
                     {ZENO_FONTS.map((f) => {
                       const active = preferences.fontId === f.id;
                       return (

@@ -16,6 +16,7 @@ export interface PaneWidths {
 export interface UserPreferences {
   themeId: ThemeId;
   fontId: FontId;
+  uiFontSizePct: number; // 85..150 (default 100)
   customColors: CustomThemeColors;
   paneWidths: PaneWidths;
   readingPaneLayout: ReadingPaneLayout;
@@ -68,6 +69,7 @@ export function getDefaultPreferences(): UserPreferences {
   return {
     themeId: legacyTheme,
     fontId: legacyFont,
+    uiFontSizePct: 100,
     customColors: {},
     paneWidths: { ...DEFAULT_PANE_WIDTHS },
     readingPaneLayout: legacyPane,
@@ -118,6 +120,7 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
   return {
     themeId,
     fontId,
+    uiFontSizePct: clamp(raw.uiFontSizePct, 85, 150, 100),
     customColors: {
       canvas: typeof raw.customColors?.canvas === 'string' ? raw.customColors.canvas : undefined,
       rail: typeof raw.customColors?.rail === 'string' ? raw.customColors.rail : undefined,
