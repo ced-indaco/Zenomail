@@ -5,6 +5,7 @@ import {
   CheckSquare,
   Database,
   Download,
+  Eye,
   Filter,
   Folder,
   FolderOpen,
@@ -43,6 +44,12 @@ import {
   WorkspaceAuthError,
 } from '../lib/gmailApi';
 import { buildMsgBlob, parseMsgFile, sanitizeMsgFilename } from '../lib/msgFormat';
+import { buildEmlBlob, parseEmlFile, sanitizeEmlFilename } from '../lib/emlFormat';
+import {
+  AttachmentPreviewModal,
+  isPreviewableAttachment,
+  PreviewAttachmentItem,
+} from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UserAvatar } from './UserAvatar';
@@ -155,6 +162,10 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   } | null>(null);
   const [pendingDeleteArchive, setPendingDeleteArchive] = useState<SavedPstMeta | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    items: PreviewAttachmentItem[];
+    initialIndex: number;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -227,15 +238,19 @@ export const PstViewer: React.FC<PstViewerProps> = ({
 
   const handleFiles = async (fileList: File[]) => {
     if (fileList.length === 0) return;
-    const msgFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.msg'));
+    const localEmailFiles = fileList.filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith('.msg') || lower.endsWith('.eml');
+    });
     const pstFile = fileList.find((f) => f.name.toLowerCase().endsWith('.pst'));
 
-    if (msgFiles.length > 0) {
+    if (localEmailFiles.length > 0) {
       setParsing(true);
       try {
         const msgEmails: PstEmailItem[] = [];
-        for (const mf of msgFiles) {
-          const parsed = await parseMsgFile(mf);
+        for (const mf of localEmailFiles) {
+          const isEml = mf.name.toLowerCase().endsWith('.eml');
+          const parsed = isEml ? await parseEmlFile(mf) : await parseMsgFile(mf);
           msgEmails.push({
             id: parsed.id,
             subject: parsed.subject,
@@ -257,29 +272,38 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           });
         }
 
+        const hasEml = localEmailFiles.some((f) => f.name.toLowerCase().endsWith('.eml'));
+        const hasMsg = localEmailFiles.some((f) => f.name.toLowerCase().endsWith('.msg'));
+        const formatTag = hasEml && hasMsg ? '.MSG / .EML' : hasEml ? '.EML' : '.MSG';
+
         const msgFolder: PstFolderNode = {
           id: `msg-virtual-${Date.now()}`,
-          name: msgFiles.length === 1 ? msgFiles[0].name : `Messaggi .MSG (${msgEmails.length})`,
+          name:
+            localEmailFiles.length === 1
+              ? localEmailFiles[0].name
+              : `Messaggi ${formatTag} (${msgEmails.length})`,
           emailCount: msgEmails.length,
           unreadCount: msgEmails.filter((e) => !e.isRead).length,
           emails: msgEmails,
           subfolders: [],
         };
-        const totalSize = msgFiles.reduce((sum, f) => sum + f.size, 0);
+        const totalSize = localEmailFiles.reduce((sum, f) => sum + f.size, 0);
         setActiveSavedId(null);
         applyParsedArchive({
-          filename: msgFiles.length === 1 ? msgFiles[0].name : `${msgFiles.length} file .MSG`,
+          filename:
+            localEmailFiles.length === 1
+              ? localEmailFiles[0].name
+              : `${localEmailFiles.length} file ${formatTag}`,
           sizeBytes: totalSize,
           rootFolder: msgFolder,
           totalMessages: msgEmails.length,
         });
-        onNotify(
-          `${msgEmails.length} messaggio/i Outlook .MSG aperto/i.`,
-          'success'
-        );
+        onNotify(`${msgEmails.length} messaggio/i ${formatTag} aperto/i.`, 'success');
       } catch (err) {
         onNotify(
-          err instanceof Error ? `Errore lettura .MSG: ${err.message}` : 'Impossibile aprire il file .MSG.',
+          err instanceof Error
+            ? `Errore lettura file email: ${err.message}`
+            : 'Impossibile aprire il file .MSG o .EML.',
           'error'
         );
       } finally {
@@ -289,7 +313,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     }
 
     if (!pstFile) {
-      onNotify('Seleziona un file Outlook valido (.pst oppure .msg).', 'error');
+      onNotify('Seleziona un file email valido (.pst, .msg oppure .eml).', 'error');
       return;
     }
 
@@ -360,6 +384,44 @@ export const PstViewer: React.FC<PstViewerProps> = ({
       onNotify('Messaggio salvato in formato .MSG.', 'success');
     } catch {
       onNotify('Impossibile salvare il messaggio in formato .MSG.', 'error');
+    }
+  };
+
+  const handleSaveAsEml = async (email: PstEmailItem) => {
+    try {
+      const attPayload: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+      for (const att of email.attachments) {
+        const blob = att.readBlob();
+        if (!blob) continue;
+        const ab = await blob.arrayBuffer();
+        attPayload.push({
+          filename: att.filename,
+          mimeType: blob.type || 'application/octet-stream',
+          bytes: new Uint8Array(ab),
+        });
+      }
+      const emlBlob = buildEmlBlob({
+        subject: email.subject,
+        senderName: email.senderName,
+        senderEmail: email.senderEmail,
+        to: email.displayTo,
+        cc: email.displayCc,
+        deliveryTime: email.deliveryTime,
+        htmlBody: email.bodyHtml,
+        textBody: email.bodyText,
+        attachments: attPayload,
+      });
+      const url = URL.createObjectURL(emlBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = sanitizeEmlFilename(email.subject);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify('Messaggio salvato in formato .EML.', 'success');
+    } catch {
+      onNotify('Impossibile salvare il messaggio in formato .EML.', 'error');
     }
   };
 
@@ -702,6 +764,29 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleOpenPstAttachmentPreview = (email: PstEmailItem, clickedAttIndex: number) => {
+    const previewable = email.attachments.filter((att) => isPreviewableAttachment(att.filename));
+    if (previewable.length === 0) return;
+    const items: PreviewAttachmentItem[] = previewable.map((att) => ({
+      id: `${email.id}-${att.index}-${att.filename}`,
+      filename: att.filename,
+      mimeType: '',
+      size: att.size,
+      loadBlob: async () => {
+        const blob = att.readBlob();
+        if (!blob) {
+          throw new Error('Impossibile estrarre questo allegato per l’anteprima.');
+        }
+        return blob;
+      },
+    }));
+    const idx = Math.max(
+      0,
+      previewable.findIndex((att) => att.index === clickedAttIndex)
+    );
+    setPreviewState({ items, initialIndex: idx });
+  };
+
   const handleConfirmUploadToDrive = async () => {
     if (!pendingDriveUpload) return;
     setUploadingDrive(true);
@@ -756,7 +841,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <Archive className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
           <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-            Archivi & Messaggi Outlook (.PST / .MSG)
+            Archivi & Messaggi Email (.PST / .MSG / .EML)
           </span>
           {archiveInfo && (
             <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
@@ -820,12 +905,12 @@ export const PstViewer: React.FC<PstViewerProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
-            {parsing ? 'Lettura in corso...' : archiveInfo ? 'Apri .PST / .MSG' : 'Carica .PST / .MSG'}
+            {parsing ? 'Lettura in corso...' : archiveInfo ? 'Apri .PST/.MSG/.EML' : 'Carica .PST/.MSG/.EML'}
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pst,.msg"
+            accept=".pst,.msg,.eml"
             multiple
             className="hidden"
             onChange={(e) => {
@@ -856,12 +941,12 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               <Archive className="h-7 w-7" />
             </div>
             <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
-              Apri archivi .PST e messaggi .MSG di Outlook
+              Apri archivi .PST e messaggi .MSG / .EML
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Trascina qui un file <strong>.pst</strong> o uno o più file <strong>.msg</strong> dal tuo
-              computer. Gli archivi .PST vengono conservati nella memoria locale del browser (IndexedDB)
-              su questo PC e puoi anche esportare o importare in Gmail.
+              Trascina qui un file <strong>.pst</strong> oppure uno o più file <strong>.msg</strong> e{' '}
+              <strong>.eml</strong> dal tuo computer o dai vecchi archivi server. Puoi leggerli, cercare nei messaggi,
+              esportarli o importarli direttamente in Gmail.
             </p>
             <button
               type="button"
@@ -870,7 +955,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#0F6CBD] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
             >
               <Upload className="h-4 w-4" />
-              {parsing ? 'Analisi file in corso...' : 'Seleziona .PST o .MSG dal computer'}
+              {parsing ? 'Analisi file in corso...' : 'Seleziona .PST, .MSG o .EML dal computer'}
             </button>
           </div>
         </div>
@@ -1136,6 +1221,14 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => handleSaveAsEml(selectedEmail)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <Download className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Salva .EML
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleForwardEmail(selectedEmail)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                     >
@@ -1147,33 +1240,57 @@ export const PstViewer: React.FC<PstViewerProps> = ({
 
                 {selectedEmail.attachments.length > 0 && (
                   <div className="mt-4 flex flex-wrap gap-2">
-                    {selectedEmail.attachments.map((att) => (
-                      <div
-                        key={att.index}
-                        className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                      >
-                        <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                        <span className="max-w-[180px] truncate font-medium text-slate-700 dark:text-slate-200">
-                          {att.filename}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadPstAttachment(att)}
-                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
-                          title="Scarica allegato"
+                    {selectedEmail.attachments.map((att) => {
+                      const canPreview = isPreviewableAttachment(att.filename);
+                      return (
+                        <div
+                          key={att.index}
+                          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                         >
-                          <Download className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingDriveUpload({ email: selectedEmail, att })}
-                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                          title="Salva su Google Drive"
-                        >
-                          <HardDriveUpload className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                          <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                          {canPreview ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenPstAttachmentPreview(selectedEmail, att.index)}
+                              className="max-w-[180px] truncate text-left font-medium text-slate-700 hover:text-[#0F6CBD] hover:underline dark:text-slate-200 dark:hover:text-[#479EF5]"
+                              title="Anteprima diretta allegato"
+                            >
+                              {att.filename}
+                            </button>
+                          ) : (
+                            <span className="max-w-[180px] truncate font-medium text-slate-700 dark:text-slate-200">
+                              {att.filename}
+                            </span>
+                          )}
+                          {canPreview && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenPstAttachmentPreview(selectedEmail, att.index)}
+                              className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-800"
+                              title="Anteprima diretta"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadPstAttachment(att)}
+                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                            title="Scarica allegato"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingDriveUpload({ email: selectedEmail, att })}
+                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                            title="Salva su Google Drive"
+                          >
+                            <HardDriveUpload className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1473,6 +1590,15 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         onConfirm={handleConfirmDeleteSaved}
         onCancel={() => setPendingDeleteArchive(null)}
       />
+
+      {previewState && (
+        <AttachmentPreviewModal
+          items={previewState.items}
+          initialIndex={previewState.initialIndex}
+          onClose={() => setPreviewState(null)}
+          onError={(msg) => onNotify(msg, 'error')}
+        />
+      )}
     </div>
   );
 };

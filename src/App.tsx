@@ -34,7 +34,14 @@ import {
   listDirectoryPeople,
   WorkspaceContact,
 } from './lib/workspaceApis';
-import { getInboxStatus, listThreads, WorkspaceAuthError } from './lib/gmailApi';
+import {
+  getInboxStatus,
+  listThreads,
+  sendDraft,
+  sendEmail,
+  WorkspaceAuthError,
+} from './lib/gmailApi';
+import { getDueScheduledSends, removeScheduledSend } from './lib/scheduledSend';
 import {
   getLastSignedInEmail,
   loadDriveUserPreferences,
@@ -104,6 +111,7 @@ export default function App() {
   const [searchDraft, setSearchDraft] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
 
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
     loadLocalUserPreferences(getLastSignedInEmail())
@@ -155,6 +163,7 @@ export default function App() {
   const chatLastSeenMsgRef = useRef<Record<string, string>>({});
   const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
   const chatUnavailableRef = useRef(false);
+  const sendingScheduledIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     tokenRef.current = token;
@@ -499,6 +508,80 @@ export default function App() {
       window.clearInterval(chatTimer);
     };
   }, [token, needsAuth, refreshTrigger, pollInboxUnread, pollChatNotifications]);
+
+  useEffect(() => {
+    const cleanEmail = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !cleanEmail) return;
+
+    let cancelled = false;
+
+    const processDueScheduledSends = async () => {
+      const dueJobs = getDueScheduledSends(cleanEmail);
+      if (dueJobs.length === 0) return;
+
+      for (const job of dueJobs) {
+        if (cancelled) break;
+        if (sendingScheduledIdsRef.current.has(job.id)) continue;
+        sendingScheduledIdsRef.current.add(job.id);
+
+        try {
+          try {
+            await sendDraft(token, job.draftId);
+          } catch (draftErr) {
+            if (draftErr instanceof WorkspaceAuthError) {
+              throw draftErr;
+            }
+            // Fallback to direct MIME send if the Gmail draft was removed or modified externally
+            await sendEmail(token, job.payload);
+          }
+
+          removeScheduledSend(cleanEmail, job.id);
+          if (!cancelled) {
+            setRefreshTrigger((n) => n + 1);
+            setScheduledRefreshTick((n) => n + 1);
+            const summaryTitle = `Email programmata inviata a ${job.to}`;
+            notify(summaryTitle, 'success');
+            if (getInAppAlertsEnabled()) {
+              playNotificationChime();
+            }
+            if (
+              getNotificationPermission() === 'granted' &&
+              getDesktopNotificationsEnabled()
+            ) {
+              sendDesktopNotification(summaryTitle, job.subject || '(senza oggetto)', () =>
+                setActiveModule('mail')
+              );
+            }
+          }
+        } catch (err) {
+          if (err instanceof WorkspaceAuthError) {
+            handleAuthExpired();
+            break;
+          }
+          if (!cancelled) {
+            notify(
+              err instanceof Error
+                ? `Invio programmato non riuscito (${job.to}): ${err.message}`
+                : `Invio programmato non riuscito per ${job.to}.`,
+              'error'
+            );
+          }
+        } finally {
+          sendingScheduledIdsRef.current.delete(job.id);
+        }
+      }
+    };
+
+    void processDueScheduledSends();
+    const timer = window.setInterval(() => {
+      void processDueScheduledSends();
+    }, 10_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [token, needsAuth, user?.email, handleAuthExpired, notify]);
 
   const chatUnreadCount = Object.values(chatUnreadBySpace).reduce((sum, n) => sum + n, 0);
 
@@ -1017,6 +1100,12 @@ export default function App() {
               }
               mailViewMode={preferences.mailViewMode}
               onChangeMailViewMode={(mode) => updatePreferences({ mailViewMode: mode })}
+              foldersCollapsed={preferences.mailFoldersCollapsed}
+              onToggleFoldersCollapsed={() =>
+                updatePreferences({
+                  mailFoldersCollapsed: !preferences.mailFoldersCollapsed,
+                })
+              }
               autoMarkReadDelaySec={preferences.autoMarkReadDelaySec}
               paneWidths={preferences.paneWidths}
               onChangePaneWidths={updatePaneWidths}
@@ -1043,6 +1132,8 @@ export default function App() {
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
               refreshTrigger={refreshTrigger}
+              scheduledRefreshTick={scheduledRefreshTick}
+              onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
             />
           )}
 
@@ -1216,10 +1307,12 @@ export default function App() {
         open={composeOpen}
         initial={composeInitial}
         token={token}
+        userEmail={userEmail}
         signature={preferences.signature}
         contacts={contacts}
         onClose={() => setComposeOpen(false)}
         onSent={() => setRefreshTrigger((n) => n + 1)}
+        onScheduled={() => setScheduledRefreshTick((n) => n + 1)}
         onAuthExpired={handleAuthExpired}
         onNotify={notify}
       />

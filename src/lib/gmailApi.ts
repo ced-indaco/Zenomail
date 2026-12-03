@@ -536,6 +536,7 @@ export interface ListThreadsOptions {
   q?: string;
   maxResults?: number;
   pageToken?: string;
+  signal?: AbortSignal;
 }
 
 export async function listThreads(
@@ -543,7 +544,7 @@ export async function listThreads(
   options: ListThreadsOptions = {}
 ): Promise<{ threads: ThreadSummary[]; nextPageToken?: string; resultSizeEstimate?: number }> {
   const params = new URLSearchParams();
-  params.set('maxResults', String(options.maxResults ?? 15));
+  params.set('maxResults', String(options.maxResults ?? 20));
   if (options.pageToken) params.set('pageToken', options.pageToken);
   if (options.q && options.q.trim()) params.set('q', options.q.trim());
   if (options.labelIds && options.labelIds.length > 0) {
@@ -556,7 +557,7 @@ export async function listThreads(
     threads?: { id: string; snippet: string; historyId?: string }[];
     nextPageToken?: string;
     resultSizeEstimate?: number;
-  }>(token, `/threads?${params.toString()}`);
+  }>(token, `/threads?${params.toString()}`, {}, { signal: options.signal });
 
   const rawThreads = listRes.threads || [];
   if (rawThreads.length === 0) {
@@ -566,7 +567,7 @@ export async function listThreads(
   const metadataHeadersQuery =
     '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
 
-  const mapped = await runWithConcurrency(rawThreads, 2, async (t) => {
+  const mapped = await runWithConcurrency(rawThreads, 6, async (t) => {
     try {
       const meta = await gmailFetch<{
         id: string;
@@ -574,7 +575,9 @@ export async function listThreads(
         messages?: RawGmailMessage[];
       }>(
         token,
-        `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`
+        `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`,
+        {},
+        { signal: options.signal }
       );
       const rawMsgs = meta.messages || [];
       const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
@@ -591,7 +594,8 @@ export async function listThreads(
         hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
         messageCount: parsedMsgs.length,
       } as ThreadSummary;
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
       return null;
     }
   });
@@ -859,6 +863,21 @@ export async function saveDraft(token: string, payload: ComposePayload): Promise
         ...(payload.threadId ? { threadId: payload.threadId } : {}),
       },
     }),
+  });
+}
+
+export async function sendDraft(token: string, draftId: string): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, '/drafts/send', {
+    method: 'POST',
+    body: JSON.stringify({ id: draftId }),
+  });
+}
+
+export async function deleteDraft(token: string, draftId: string): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, `/drafts/${encodeURIComponent(draftId)}`, {
+    method: 'DELETE',
   });
 }
 

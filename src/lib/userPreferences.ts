@@ -21,6 +21,7 @@ export interface UserPreferences {
   readingPaneLayout: ReadingPaneLayout;
   conversationOrder: ConversationOrder;
   mailViewMode: MailViewMode;
+  mailFoldersCollapsed: boolean;
   autoMarkReadDelaySec: number; // default 5; -1 disables auto mark read
   signature: string; // rich HTML or legacy plain text
   pinnedGroupEmails: string[];
@@ -72,6 +73,7 @@ export function getDefaultPreferences(): UserPreferences {
     readingPaneLayout: legacyPane,
     conversationOrder: legacyOrder,
     mailViewMode: 'classic',
+    mailFoldersCollapsed: false,
     autoMarkReadDelaySec: 5,
     signature: legacySig,
     pinnedGroupEmails: [],
@@ -161,6 +163,7 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
         ? raw.conversationOrder
         : base.conversationOrder,
     mailViewMode: raw.mailViewMode === 'gmail' ? 'gmail' : 'classic',
+    mailFoldersCollapsed: Boolean(raw.mailFoldersCollapsed),
     autoMarkReadDelaySec:
       typeof raw.autoMarkReadDelaySec === 'number' && Number.isFinite(raw.autoMarkReadDelaySec)
         ? raw.autoMarkReadDelaySec

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import {
   Bold,
+  Clock,
   HardDrive,
   Italic,
   Link2,
@@ -17,7 +18,8 @@ import {
   Underline,
   X,
 } from 'lucide-react';
-import { OutgoingAttachment, saveDraft, sendEmail, WorkspaceAuthError } from '../lib/gmailApi';
+import { ComposePayload, OutgoingAttachment, saveDraft, sendEmail, WorkspaceAuthError } from '../lib/gmailApi';
+import { addScheduledSend } from '../lib/scheduledSend';
 import { askGeminiAssist } from '../lib/geminiClient';
 import {
   downloadDriveFileAsBlob,
@@ -45,10 +47,12 @@ interface ComposeModalProps {
   open: boolean;
   initial: ComposeInitialState | null;
   token: string;
+  userEmail?: string;
   signature: string;
   contacts: WorkspaceContact[];
   onClose: () => void;
   onSent: () => void;
+  onScheduled?: () => void;
   onAuthExpired: () => void;
   onNotify: (message: string, type?: 'success' | 'error') => void;
 }
@@ -57,10 +61,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   open,
   initial,
   token,
+  userEmail,
   signature,
   contacts,
   onClose,
   onSent,
+  onScheduled,
   onAuthExpired,
   onNotify,
 }) => {
@@ -85,6 +91,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [geminiTone, setGeminiTone] = useState<'Formale' | 'Cordiale' | 'Sintetico'>('Formale');
   const [geminiGenerating, setGeminiGenerating] = useState(false);
   const [geminiPreview, setGeminiPreview] = useState('');
+
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleDate, setScheduleDate] = useState('');
+  const [scheduleTime, setScheduleTime] = useState('08:30');
+  const [scheduling, setScheduling] = useState(false);
 
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -114,6 +125,14 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setAttachments(initial.initialAttachments || []);
     setDrivePickerOpen(false);
     setGeminiOpen(false);
+    setScheduleOpen(false);
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    setScheduleDate(
+      `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(
+        tomorrow.getDate()
+      ).padStart(2, '0')}`
+    );
+    setScheduleTime('08:30');
     setGeminiPrompt('');
     setGeminiPreview('');
 
@@ -336,6 +355,87 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
+  const applySchedulePreset = (daysAhead: number, hour: number, minute: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() + daysAhead);
+    d.setHours(hour, minute, 0, 0);
+    setScheduleDate(
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`
+    );
+    setScheduleTime(`${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`);
+  };
+
+  const getNextMondayDays = () => {
+    const day = new Date().getDay();
+    return day === 1 ? 7 : (8 - day) % 7 || 7;
+  };
+
+  const handleScheduleSend = async () => {
+    if (!to.trim()) {
+      onNotify('Inserisci almeno un destinatario.', 'error');
+      return;
+    }
+    if (!scheduleDate || !scheduleTime) {
+      onNotify('Seleziona data e ora di invio.', 'error');
+      return;
+    }
+    const targetDate = new Date(`${scheduleDate}T${scheduleTime}:00`);
+    const targetMs = targetDate.getTime();
+    if (!Number.isFinite(targetMs) || targetMs <= Date.now() + 30_000) {
+      onNotify('Scegli data e ora future (almeno tra 1 minuto).', 'error');
+      return;
+    }
+
+    const htmlBody = editorRef.current?.innerHTML || '';
+    const payload: ComposePayload = {
+      to: to.trim().replace(/,\s*$/, ''),
+      cc: cc.trim().replace(/,\s*$/, ''),
+      bcc: bcc.trim().replace(/,\s*$/, ''),
+      subject: subject.trim() || '(Nessun oggetto)',
+      htmlBody,
+      threadId: initial.threadId,
+      inReplyTo: initial.inReplyTo,
+      references: initial.references,
+      attachments,
+    };
+
+    setScheduling(true);
+    try {
+      const saved = await saveDraft(token, payload);
+      addScheduledSend(userEmail || 'default', {
+        id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        userEmail: (userEmail || 'default').toLowerCase(),
+        draftId: saved.id,
+        to: payload.to,
+        subject: payload.subject,
+        scheduledAt: targetMs,
+        createdAt: Date.now(),
+        payload,
+      });
+      const formatted = targetDate.toLocaleString('it-IT', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      onNotify(`Email programmata per il ${formatted}.`, 'success');
+      setScheduleOpen(false);
+      onScheduled?.();
+      onSent();
+      onClose();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Programmazione non riuscita.', 'error');
+      }
+    } finally {
+      setScheduling(false);
+    }
+  };
+
   const modalTitle =
     initial.mode === 'reply'
       ? 'Rispondi'
@@ -389,6 +489,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               >
                 <Send className="h-3.5 w-3.5" />
                 Invia
+              </button>
+              <button
+                type="button"
+                disabled={!to.trim()}
+                onClick={() => setScheduleOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  scheduleOpen
+                    ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                }`}
+                title="Programma invio a data e ora"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                Programma
               </button>
               <button
                 type="button"
@@ -494,6 +608,75 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               </button>
             </div>
           </div>
+
+          {scheduleOpen && (
+            <div className="border-b border-slate-200 bg-sky-50/70 px-4 py-3 dark:border-slate-800 dark:bg-sky-950/30">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+                  <Clock className="h-3.5 w-3.5" />
+                  Programma invio email
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScheduleOpen(false)}
+                  className="text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  Chiudi
+                </button>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {new Date().getHours() < 14 && (
+                  <button
+                    type="button"
+                    onClick={() => applySchedulePreset(0, 14, 30)}
+                    className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    Oggi 14:30
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => applySchedulePreset(1, 8, 30)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Domani 08:30
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applySchedulePreset(getNextMondayDays(), 8, 30)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Lunedì 08:30
+                </button>
+                <div className="ml-auto flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    value={scheduleDate}
+                    onChange={(e) => setScheduleDate(e.target.value)}
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    type="time"
+                    value={scheduleTime}
+                    onChange={(e) => setScheduleTime(e.target.value)}
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    disabled={scheduling}
+                    onClick={handleScheduleSend}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                  >
+                    {scheduling && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Conferma programma
+                  </button>
+                </div>
+              </div>
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Il messaggio viene salvato in Bozze Gmail e inviato automaticamente all’ora scelta tenendo Zeno aperto (o al primo riavvio successivo).
+              </p>
+            </div>
+          )}
 
           {drivePickerOpen && (
             <div className="border-b border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">

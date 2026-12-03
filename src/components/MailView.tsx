@@ -8,8 +8,10 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
+  Eye,
   EyeOff,
   FileDown,
   FileEdit,
@@ -20,6 +22,7 @@ import {
   Forward,
   HardDriveUpload,
   Inbox,
+  Keyboard,
   LayoutGrid,
   List,
   Loader2,
@@ -27,6 +30,8 @@ import {
   MailOpen,
   MessageCircle,
   PanelBottom,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRight,
   Paperclip,
   PenSquare,
@@ -44,6 +49,7 @@ import {
 } from 'lucide-react';
 import {
   createLabel,
+  deleteDraft,
   DiscoveredGroup,
   downloadAttachment,
   downloadAttachmentBytes,
@@ -56,6 +62,8 @@ import {
   listThreads,
   modifyThreadLabels,
   ParsedMessage,
+  sendDraft,
+  sendEmail,
   ThreadSummary,
   trashThread,
   WorkspaceAuthError,
@@ -68,12 +76,27 @@ import {
   sanitizeMsgFilename,
 } from '../lib/msgFormat';
 import {
+  buildEmlBlob,
+  parseEmlFile,
+  sanitizeEmlFilename,
+} from '../lib/emlFormat';
+import {
+  loadScheduledSends,
+  removeScheduledSend,
+  ScheduledEmailJob,
+} from '../lib/scheduledSend';
+import {
   ConversationOrder,
   MailViewMode,
   PaneWidths,
   ReadingPaneLayout,
 } from '../lib/userPreferences';
 import { createTask, listTaskLists, uploadFileToDrive, WorkspaceContact } from '../lib/workspaceApis';
+import {
+  AttachmentPreviewModal,
+  isPreviewableAttachment,
+  PreviewAttachmentItem,
+} from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UserAvatar } from './UserAvatar';
@@ -91,6 +114,8 @@ interface MailViewProps {
   onChangeConversationOrder: (order: ConversationOrder) => void;
   mailViewMode: MailViewMode;
   onChangeMailViewMode: (mode: MailViewMode) => void;
+  foldersCollapsed?: boolean;
+  onToggleFoldersCollapsed?: () => void;
   autoMarkReadDelaySec: number;
   paneWidths: PaneWidths;
   onChangePaneWidths: (patch: Partial<PaneWidths>) => void;
@@ -109,6 +134,8 @@ interface MailViewProps {
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
+  scheduledRefreshTick?: number;
+  onScheduledChanged?: () => void;
 }
 
 type SystemFolderKey =
@@ -153,6 +180,7 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
 
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
+const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
 
 function formatOutlookDate(ts: number): string {
   const date = new Date(ts);
@@ -191,6 +219,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onChangeConversationOrder,
   mailViewMode,
   onChangeMailViewMode,
+  foldersCollapsed,
+  onToggleFoldersCollapsed,
   autoMarkReadDelaySec,
   paneWidths,
   onChangePaneWidths,
@@ -204,6 +234,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onAuthExpired,
   onNotify,
   refreshTrigger,
+  scheduledRefreshTick,
+  onScheduledChanged,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -229,6 +261,15 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    items: PreviewAttachmentItem[];
+    initialIndex: number;
+  } | null>(null);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledEmailJob[]>(() =>
+    loadScheduledSends(userEmail || 'default')
+  );
+  const [sendingScheduledId, setSendingScheduledId] = useState<string | null>(null);
 
   const [autoReadCountdown, setAutoReadCountdown] = useState<number | null>(null);
 
@@ -245,6 +286,16 @@ export const MailView: React.FC<MailViewProps> = ({
   const [foldersW, setFoldersW] = useState(paneWidths.mailFoldersWidthPx);
   const [listW, setListW] = useState(paneWidths.mailListWidthPx);
   const [bottomHPct, setBottomHPct] = useState(paneWidths.mailBottomHeightPct);
+  const [localFoldersCollapsed, setLocalFoldersCollapsed] = useState(false);
+
+  const isFoldersCollapsed = foldersCollapsed ?? localFoldersCollapsed;
+  const handleToggleFolders = () => {
+    if (onToggleFoldersCollapsed) {
+      onToggleFoldersCollapsed();
+    } else {
+      setLocalFoldersCollapsed((prev) => !prev);
+    }
+  };
 
   useEffect(() => {
     setFoldersW(paneWidths.mailFoldersWidthPx);
@@ -252,11 +303,21 @@ export const MailView: React.FC<MailViewProps> = ({
     setBottomHPct(paneWidths.mailBottomHeightPct);
   }, [paneWidths.mailFoldersWidthPx, paneWidths.mailListWidthPx, paneWidths.mailBottomHeightPct]);
 
+  useEffect(() => {
+    setScheduledJobs(loadScheduledSends(userEmail || 'default'));
+  }, [userEmail, refreshTrigger, scheduledRefreshTick]);
+
   const containerRef = useRef<HTMLDivElement>(null);
   const panesContainerRef = useRef<HTMLDivElement>(null);
   const msgOpenInputRef = useRef<HTMLInputElement>(null);
   const draggingKindRef = useRef<'folders' | 'list' | 'bottom' | null>(null);
   const autoReadCancelledRef = useRef<string | null>(null);
+  const folderCacheRef = useRef<
+    Map<string, { threads: ThreadSummary[]; nextPageToken?: string; ts: number }>
+  >(new Map());
+  const threadCacheRef = useRef<Map<string, ThreadSummary>>(new Map());
+  const folderAbortRef = useRef<AbortController | null>(null);
+  const allGroupsRef = useRef<DiscoveredGroup[]>([]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -347,13 +408,68 @@ export const MailView: React.FC<MailViewProps> = ({
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [discoveredGroupsMap, pinnedGroupEmails]);
 
+  useEffect(() => {
+    allGroupsRef.current = allGroups;
+  }, [allGroups]);
+
+  const folderCacheKey = useMemo(
+    () => `${activeFolder}|${mailViewMode}|${activeGmailCategory}|${searchQuery.trim()}`,
+    [activeFolder, mailViewMode, activeGmailCategory, searchQuery]
+  );
+
+  const markThreadReadInCaches = useCallback((targetId: string) => {
+    const patchThread = (t: ThreadSummary): ThreadSummary =>
+      t.id === targetId
+        ? {
+            ...t,
+            isUnread: false,
+            messages: t.messages.map((m) => ({ ...m, isUnread: false })),
+            lastMessage: { ...t.lastMessage, isUnread: false },
+          }
+        : t;
+    for (const [key, entry] of folderCacheRef.current.entries()) {
+      folderCacheRef.current.set(key, {
+        ...entry,
+        threads: entry.threads.map(patchThread),
+      });
+    }
+    const cachedFull = threadCacheRef.current.get(targetId);
+    if (cachedFull) {
+      threadCacheRef.current.set(targetId, patchThread(cachedFull));
+    }
+  }, []);
+
   const loadFolderThreads = useCallback(
-    async (pageToken?: string) => {
+    async (pageToken?: string, forceNetwork = false) => {
+      if (activeFolder === SCHEDULED_FOLDER_ID) {
+        folderAbortRef.current?.abort();
+        setLoadingList(false);
+        setLoadingMore(false);
+        return;
+      }
+
       if (pageToken) {
         setLoadingMore(true);
       } else {
-        setLoadingList(true);
+        folderAbortRef.current?.abort();
         setCheckedIds([]);
+
+        const cached = !forceNetwork ? folderCacheRef.current.get(folderCacheKey) : undefined;
+        if (cached) {
+          setThreads(cached.threads);
+          setNextPageToken(cached.nextPageToken);
+          setLoadingList(false);
+          if (Date.now() - cached.ts < 15_000) {
+            return;
+          }
+        } else {
+          setLoadingList(true);
+        }
+      }
+
+      const controller = new AbortController();
+      if (!pageToken) {
+        folderAbortRef.current = controller;
       }
 
       try {
@@ -367,7 +483,7 @@ export const MailView: React.FC<MailViewProps> = ({
           queryParts.push(pinnedPart ? `(list:* OR ${pinnedPart})` : 'list:*');
         } else if (activeFolder.startsWith(GROUP_PREFIX)) {
           const groupKey = activeFolder.slice(GROUP_PREFIX.length);
-          const group = allGroups.find((g) => g.key === groupKey);
+          const group = allGroupsRef.current.find((g) => g.key === groupKey);
           queryParts.push(group ? group.query : `to:${groupKey} OR cc:${groupKey} OR list:${groupKey}`);
         } else if (activeFolder === 'ARCHIVE') {
           queryParts.push('-in:inbox -in:spam -in:trash');
@@ -385,25 +501,44 @@ export const MailView: React.FC<MailViewProps> = ({
         const res = await listThreads(token, {
           labelIds,
           q: queryParts.join(' '),
-          maxResults: 25,
+          maxResults: 20,
           pageToken,
+          signal: controller.signal,
         });
 
+        if (controller.signal.aborted) return;
+
         if (pageToken) {
-          setThreads((prev) => [...prev, ...res.threads]);
+          setThreads((prev) => {
+            const combined = [...prev, ...res.threads];
+            folderCacheRef.current.set(folderCacheKey, {
+              threads: combined,
+              nextPageToken: res.nextPageToken,
+              ts: Date.now(),
+            });
+            return combined;
+          });
         } else {
           setThreads(res.threads);
+          folderCacheRef.current.set(folderCacheKey, {
+            threads: res.threads,
+            nextPageToken: res.nextPageToken,
+            ts: Date.now(),
+          });
         }
         setNextPageToken(res.nextPageToken);
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
         } else {
           onNotify(err instanceof Error ? err.message : 'Errore caricamento messaggi.', 'error');
         }
       } finally {
-        setLoadingList(false);
-        setLoadingMore(false);
+        if (!controller.signal.aborted) {
+          setLoadingList(false);
+          setLoadingMore(false);
+        }
       }
     },
     [
@@ -413,7 +548,7 @@ export const MailView: React.FC<MailViewProps> = ({
       mailViewMode,
       searchQuery,
       pinnedGroupEmails,
-      allGroups,
+      folderCacheKey,
       onAuthExpired,
       onNotify,
     ]
@@ -424,7 +559,14 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [loadLabelsAndFolders, refreshTrigger]);
 
   useEffect(() => {
-    loadFolderThreads();
+    const force = refreshTrigger > 0;
+    if (force) {
+      folderCacheRef.current.clear();
+    }
+    loadFolderThreads(undefined, force);
+    return () => {
+      folderAbortRef.current?.abort();
+    };
   }, [loadFolderThreads, refreshTrigger]);
 
   // 5-second (configurable) Auto Mark-As-Read Dwell Timer
@@ -467,6 +609,7 @@ export const MailView: React.FC<MailViewProps> = ({
               : prev
           );
           onThreadMarkedRead?.();
+          markThreadReadInCaches(targetId);
         })
         .catch(() => {
           // ignore transient failure
@@ -509,6 +652,7 @@ export const MailView: React.FC<MailViewProps> = ({
               }
             : prev
         );
+        markThreadReadInCaches(targetId);
         onThreadMarkedRead?.();
       } catch (err) {
         if (err instanceof WorkspaceAuthError) onAuthExpired();
@@ -519,24 +663,35 @@ export const MailView: React.FC<MailViewProps> = ({
       window.clearInterval(intervalId);
       window.clearTimeout(timerId);
     };
-  }, [activeThread?.id, activeThread?.isUnread, autoMarkReadDelaySec, token, onThreadMarkedRead, onAuthExpired]);
+  }, [activeThread?.id, activeThread?.isUnread, autoMarkReadDelaySec, token, onThreadMarkedRead, markThreadReadInCaches, onAuthExpired]);
 
   const handleSelectThread = async (summary: ThreadSummary) => {
     autoReadCancelledRef.current = null;
     setOpenedMsgEmail(null);
     setSelectedThreadId(summary.id);
-    setActiveThread(summary);
     setThreadSummary(null);
+
+    const cachedFull = threadCacheRef.current.get(summary.id);
+    if (cachedFull && cachedFull.messages.length > 0) {
+      setActiveThread(cachedFull);
+      setExpandedMessages({ [cachedFull.lastMessage.id]: true });
+      setLoadingThread(false);
+      return;
+    }
+
+    setActiveThread(summary);
     const lastId = summary.lastMessage.id;
     setExpandedMessages({ [lastId]: true });
 
     if (summary.messages.length > 0) {
+      threadCacheRef.current.set(summary.id, summary);
       return;
     }
 
     setLoadingThread(true);
     try {
       const full = await getThread(token, summary.id);
+      threadCacheRef.current.set(full.id, full);
       setActiveThread(full);
       const latestId = full.lastMessage.id;
       setExpandedMessages({ [latestId]: true });
@@ -548,27 +703,43 @@ export const MailView: React.FC<MailViewProps> = ({
   };
 
   const handleOpenMsgFile = async (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.msg')) {
-      onNotify('Seleziona un file Outlook .msg valido.', 'error');
+    const lower = file.name.toLowerCase();
+    const isMsg = lower.endsWith('.msg');
+    const isEml = lower.endsWith('.eml');
+    if (!isMsg && !isEml) {
+      onNotify('Seleziona un file email valido (.msg oppure .eml).', 'error');
       return;
     }
     try {
-      const parsed = await parseMsgFile(file);
+      const parsed = isEml ? await parseEmlFile(file) : await parseMsgFile(file);
       setSelectedThreadId(null);
       setActiveThread(null);
       setOpenedMsgEmail(parsed);
       onNotify(`File "${file.name}" aperto.`, 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? `Impossibile aprire .msg: ${err.message}` : 'Errore apertura file .msg.',
+        err instanceof Error
+          ? `Impossibile aprire ${isEml ? '.eml' : '.msg'}: ${err.message}`
+          : `Errore apertura file ${isEml ? '.eml' : '.msg'}.`,
         'error'
       );
     }
   };
 
-  const handleSaveGmailMessageAsMsg = async (msg: ParsedMessage) => {
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSaveGmailMessageAs = async (msg: ParsedMessage, format: 'msg' | 'eml') => {
     if (savingMsgId) return;
-    setSavingMsgId(msg.id);
+    setSavingMsgId(`${msg.id}:${format}`);
     try {
       const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
       for (const att of msg.attachments) {
@@ -579,31 +750,84 @@ export const MailView: React.FC<MailViewProps> = ({
           // skip unreadable attachment rather than aborting export
         }
       }
-      const blob = buildMsgBlob({
-        subject: msg.subject,
-        senderName: msg.fromName,
-        senderEmail: msg.fromEmail,
-        to: msg.to,
-        cc: msg.cc,
-        deliveryTime: msg.internalDate,
-        htmlBody: msg.htmlBody,
-        textBody: msg.textBody,
-        attachments: atts,
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = sanitizeMsgFilename(msg.subject);
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      onNotify(`Messaggio salvato in formato Outlook (.msg).`, 'success');
+      if (format === 'eml') {
+        const blob = buildEmlBlob({
+          subject: msg.subject,
+          senderName: msg.fromName,
+          senderEmail: msg.fromEmail,
+          to: msg.to,
+          cc: msg.cc,
+          deliveryTime: msg.internalDate,
+          htmlBody: msg.htmlBody,
+          textBody: msg.textBody,
+          messageId: msg.messageIdHeader,
+          references: msg.referencesHeader,
+          attachments: atts,
+        });
+        triggerBlobDownload(blob, sanitizeEmlFilename(msg.subject));
+        onNotify('Messaggio salvato in formato standard (.eml).', 'success');
+      } else {
+        const blob = buildMsgBlob({
+          subject: msg.subject,
+          senderName: msg.fromName,
+          senderEmail: msg.fromEmail,
+          to: msg.to,
+          cc: msg.cc,
+          deliveryTime: msg.internalDate,
+          htmlBody: msg.htmlBody,
+          textBody: msg.textBody,
+          attachments: atts,
+        });
+        triggerBlobDownload(blob, sanitizeMsgFilename(msg.subject));
+        onNotify('Messaggio salvato in formato Outlook (.msg).', 'success');
+      }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
-      else onNotify('Impossibile esportare il messaggio in .msg.', 'error');
+      else onNotify(`Impossibile esportare il messaggio in .${format}.`, 'error');
     } finally {
       setSavingMsgId(null);
+    }
+  };
+
+  const handleSaveLocalEmailAs = async (
+    localEmail: ParsedMsgEmail,
+    format: 'msg' | 'eml'
+  ) => {
+    try {
+      const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+      for (const att of localEmail.attachments) {
+        try {
+          const blob = att.readBlob();
+          const ab = await blob.arrayBuffer();
+          atts.push({
+            filename: att.filename,
+            mimeType: att.mimeType || blob.type || 'application/octet-stream',
+            bytes: new Uint8Array(ab),
+          });
+        } catch {
+          // ignore unreadable attachment
+        }
+      }
+      const payload = {
+        subject: localEmail.subject,
+        senderName: localEmail.senderName,
+        senderEmail: localEmail.senderEmail,
+        to: localEmail.displayTo,
+        cc: localEmail.displayCc,
+        deliveryTime: localEmail.deliveryTime,
+        htmlBody: localEmail.bodyHtml,
+        textBody: localEmail.bodyText,
+        attachments: atts,
+      };
+      if (format === 'eml') {
+        triggerBlobDownload(buildEmlBlob(payload), sanitizeEmlFilename(localEmail.subject));
+        onNotify('Messaggio esportato in formato .EML.', 'success');
+      } else {
+        triggerBlobDownload(buildMsgBlob(payload), sanitizeMsgFilename(localEmail.subject));
+        onNotify('Messaggio esportato in formato .MSG.', 'success');
+      }
+    } catch {
+      onNotify(`Impossibile salvare il messaggio in formato .${format.toUpperCase()}.`, 'error');
     }
   };
 
@@ -633,6 +857,7 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [checkedIds, selectedThreadId]);
 
   const activeFolderTitle = useMemo(() => {
+    if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
     if (activeFolder === GROUP_ALL_ID) return 'Tutti i Gruppi';
     if (activeFolder.startsWith(GROUP_PREFIX)) {
       const key = activeFolder.slice(GROUP_PREFIX.length);
@@ -644,7 +869,11 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [activeFolder, labelById, allGroups]);
 
   const refreshAll = async () => {
-    await Promise.all([loadLabelsAndFolders(), loadFolderThreads()]);
+    folderCacheRef.current.clear();
+    if (selectedThreadId) {
+      threadCacheRef.current.delete(selectedThreadId);
+    }
+    await Promise.all([loadLabelsAndFolders(), loadFolderThreads(undefined, true)]);
   };
 
   const requestTrash = (ids: string[]) => {
@@ -899,6 +1128,84 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   };
 
+  const openGmailAttachmentPreview = (msg: ParsedMessage, clickedAtt: EmailAttachment) => {
+    const previewables = msg.attachments.filter((a) =>
+      isPreviewableAttachment(a.filename, a.mimeType)
+    );
+    const items: PreviewAttachmentItem[] = previewables.map((a) => ({
+      id: `${msg.id}-${a.attachmentId}`,
+      filename: a.filename,
+      mimeType: a.mimeType,
+      size: a.size,
+      loadBlob: () => downloadAttachment(token, msg.id, a),
+    }));
+    const idx = previewables.findIndex((a) => a.attachmentId === clickedAtt.attachmentId);
+    setPreviewState({
+      items,
+      initialIndex: Math.max(0, idx),
+    });
+  };
+
+  const openMsgAttachmentPreview = (msgEmail: ParsedMsgEmail, clickedAttIndex: number) => {
+    const previewables = msgEmail.attachments.filter((a) =>
+      isPreviewableAttachment(a.filename)
+    );
+    const items: PreviewAttachmentItem[] = previewables.map((a) => ({
+      id: `msg-${msgEmail.filename}-${a.index}`,
+      filename: a.filename,
+      mimeType: '',
+      size: a.size,
+      loadBlob: async () => a.readBlob(),
+    }));
+    const idx = previewables.findIndex((a) => a.index === clickedAttIndex);
+    setPreviewState({
+      items,
+      initialIndex: Math.max(0, idx),
+    });
+  };
+
+  const handleSendScheduledNow = async (job: ScheduledEmailJob) => {
+    if (sendingScheduledId) return;
+    setSendingScheduledId(job.id);
+    try {
+      try {
+        await sendDraft(token, job.draftId);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) throw err;
+        await sendEmail(token, job.payload);
+      }
+      const next = removeScheduledSend(userEmail || 'default', job.id);
+      setScheduledJobs(next);
+      onScheduledChanged?.();
+      onNotify(`Email programmata inviata a ${job.to}.`, 'success');
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Invio immediato non riuscito.', 'error');
+    } finally {
+      setSendingScheduledId(null);
+    }
+  };
+
+  const handleCancelScheduledJob = async (job: ScheduledEmailJob, removeDraftToo: boolean) => {
+    const next = removeScheduledSend(userEmail || 'default', job.id);
+    setScheduledJobs(next);
+    onScheduledChanged?.();
+    if (removeDraftToo && job.draftId) {
+      try {
+        await deleteDraft(token, job.draftId);
+      } catch {
+        // ignore if already removed
+      }
+    }
+    onNotify(
+      removeDraftToo
+        ? 'Invio programmato ed email in bozza eliminati.'
+        : 'Programmazione annullata (il messaggio resta salvato in Bozze).',
+      'success'
+    );
+  };
+
   const escapeHtmlText = (s: string) =>
     s
       .replace(/&/g, '&amp;')
@@ -1116,6 +1423,106 @@ export const MailView: React.FC<MailViewProps> = ({
       ? threads.some((t) => checkedIds.includes(t.id) && t.isUnread)
       : activeThread?.isUnread ?? false;
 
+  const shortcutsActionRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  shortcutsActionRef.current = (e: KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName || '';
+    const isTyping =
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      Boolean(target?.isContentEditable);
+
+    if (e.key === 'Escape') {
+      if (shortcutsHelpOpen) {
+        e.preventDefault();
+        setShortcutsHelpOpen(false);
+      }
+      return;
+    }
+
+    if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (pendingMutation !== null || previewState !== null) return;
+
+    const key = e.key.toLowerCase();
+
+    if (e.key === '?') {
+      e.preventDefault();
+      setShortcutsHelpOpen((v) => !v);
+      return;
+    }
+    if (e.key === '/') {
+      e.preventDefault();
+      const input = document.querySelector<HTMLInputElement>('header input[type="text"]');
+      input?.focus();
+      input?.select();
+      return;
+    }
+    if (key === 'n' || key === 'c') {
+      e.preventDefault();
+      onOpenCompose({ mode: 'new', to: '', subject: '' });
+      return;
+    }
+    if (activeFolder === SCHEDULED_FOLDER_ID) return;
+
+    if (key === 'j' || e.key === 'ArrowDown') {
+      if (visibleThreads.length === 0) return;
+      e.preventDefault();
+      const idx = visibleThreads.findIndex((t) => t.id === selectedThreadId);
+      const nextIdx = idx < 0 ? 0 : Math.min(visibleThreads.length - 1, idx + 1);
+      void handleSelectThread(visibleThreads[nextIdx]);
+      return;
+    }
+    if (key === 'k' || e.key === 'ArrowUp') {
+      if (visibleThreads.length === 0) return;
+      e.preventDefault();
+      const idx = visibleThreads.findIndex((t) => t.id === selectedThreadId);
+      const prevIdx = idx <= 0 ? 0 : idx - 1;
+      void handleSelectThread(visibleThreads[prevIdx]);
+      return;
+    }
+    if (key === 'r' && activeMessage) {
+      e.preventDefault();
+      buildReplyCompose('reply', activeMessage);
+      return;
+    }
+    if (key === 'a' && activeMessage) {
+      e.preventDefault();
+      buildReplyCompose('replyAll', activeMessage);
+      return;
+    }
+    if (key === 'f' && activeMessage) {
+      e.preventDefault();
+      buildReplyCompose('forward', activeMessage);
+      return;
+    }
+    if (key === 'e' && targetThreadIds.length > 0) {
+      e.preventDefault();
+      requestArchive(targetThreadIds);
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && targetThreadIds.length > 0) {
+      e.preventDefault();
+      requestTrash(targetThreadIds);
+      return;
+    }
+    if (key === 'u' && targetThreadIds.length > 0) {
+      e.preventDefault();
+      requestToggleRead(targetThreadIds, activeAnyUnread);
+      return;
+    }
+    if (key === 's' && activeThread) {
+      e.preventDefault();
+      requestToggleStar(activeThread);
+    }
+  };
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => shortcutsActionRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
+
   const layoutVars = {
     '--zeno-mail-folders-w': `${foldersW}px`,
     '--zeno-mail-list-w': `${listW}px`,
@@ -1131,6 +1538,21 @@ export const MailView: React.FC<MailViewProps> = ({
       {/* Outlook Contextual Ribbon */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleToggleFolders}
+            aria-label={isFoldersCollapsed ? 'Mostra colonna cartelle' : 'Nascondi colonna cartelle'}
+            aria-pressed={!isFoldersCollapsed}
+            title={isFoldersCollapsed ? 'Mostra colonna cartelle' : 'Nascondi colonna cartelle'}
+            className="mr-0.5 hidden shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-white md:inline-flex"
+          >
+            {isFoldersCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() =>
@@ -1268,15 +1690,15 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             onClick={() => msgOpenInputRef.current?.click()}
             className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 sm:inline-flex"
-            title="Apri e leggi un file Outlook .msg dal PC"
+            title="Apri e leggi un file email .msg o .eml dal PC"
           >
             <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span>Apri .MSG</span>
+            <span>Apri .MSG/.EML</span>
           </button>
           <input
             ref={msgOpenInputRef}
             type="file"
-            accept=".msg"
+            accept=".msg,.eml"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -1348,6 +1770,20 @@ export const MailView: React.FC<MailViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setShortcutsHelpOpen((v) => !v)}
+            className={`hidden shrink-0 items-center justify-center rounded-lg border p-1.5 transition-colors md:inline-flex ${
+              shortcutsHelpOpen
+                ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+            title="Scorciatoie da tastiera (?)"
+            aria-label="Scorciatoie da tastiera"
+          >
+            <Keyboard className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={refreshAll}
             disabled={loadingList}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -1362,6 +1798,7 @@ export const MailView: React.FC<MailViewProps> = ({
       {/* Main 3-Pane Outlook Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Pane 1: Folders Tree + Gruppi */}
+        {!isFoldersCollapsed && (
         <aside className="zeno-scroll hidden shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80 md:flex md:w-[var(--zeno-mail-folders-w)]">
           <div className="mb-3">
             <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -1432,6 +1869,26 @@ export const MailView: React.FC<MailViewProps> = ({
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                onClick={() => setActiveFolder(SCHEDULED_FOLDER_ID)}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                  activeFolder === SCHEDULED_FOLDER_ID
+                    ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                    : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <Clock className="h-4 w-4 shrink-0" />
+                  <span className="truncate">Programmate</span>
+                </span>
+                {scheduledJobs.length > 0 && (
+                  <span className="ml-2 font-mono text-[11px] font-semibold text-[#0F6CBD] tabular-nums dark:text-[#479EF5]">
+                    {scheduledJobs.length}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -1601,8 +2058,10 @@ export const MailView: React.FC<MailViewProps> = ({
             </div>
           </div>
         </aside>
+        )}
 
         {/* Resizer between Folders & Message List */}
+        {!isFoldersCollapsed && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -1613,6 +2072,7 @@ export const MailView: React.FC<MailViewProps> = ({
           }}
           className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/40 md:block"
         />
+        )}
 
         {/* Pane 2 + Pane 3 Container */}
         <div
@@ -1647,20 +2107,27 @@ export const MailView: React.FC<MailViewProps> = ({
                   className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
                   title="Seleziona tutti"
                 />
-                <h2 className="hidden truncate font-display text-sm font-bold text-slate-900 dark:text-white md:block">
-                  {activeFolderTitle}
-                </h2>
+                {!isFoldersCollapsed && (
+                  <h2 className="hidden truncate font-display text-sm font-bold text-slate-900 dark:text-white md:block">
+                    {activeFolderTitle}
+                  </h2>
+                )}
                 <select
                   value={activeFolder}
                   onChange={(e) => setActiveFolder(e.target.value)}
                   aria-label="Seleziona cartella"
-                  className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white md:hidden"
+                  className={`rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white ${
+                    isFoldersCollapsed ? '' : 'md:hidden'
+                  }`}
                 >
                   {SYSTEM_FOLDERS.map((f) => (
                     <option key={f.id} value={f.id}>
                       {f.label}
                     </option>
                   ))}
+                  <option value={SCHEDULED_FOLDER_ID}>
+                    Programmate ({scheduledJobs.length})
+                  </option>
                   <option value={GROUP_ALL_ID}>Gruppi — Tutti</option>
                   {allGroups.map((g) => (
                     <option key={g.key} value={`${GROUP_PREFIX}${g.key}`}>
@@ -1720,9 +2187,77 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             )}
 
-            {/* Thread List */}
+            {/* Thread List or Scheduled Queue */}
             <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
-              {loadingList && visibleThreads.length === 0 ? (
+              {activeFolder === SCHEDULED_FOLDER_ID ? (
+                scheduledJobs.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+                    <Clock className="h-10 w-10 text-slate-300 dark:text-slate-700" />
+                    <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      Nessun invio programmato
+                    </p>
+                    <p className="mt-1 max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                      Quando clicchi su <strong>Programma</strong> in Nuova email, i messaggi in attesa compaiono qui.
+                    </p>
+                  </div>
+                ) : (
+                  scheduledJobs.map((job) => (
+                    <div
+                      key={job.id}
+                      className="space-y-2 bg-white px-4 py-3.5 dark:bg-slate-900"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                            A: {job.to}
+                          </p>
+                          <p className="mt-0.5 truncate text-xs font-medium text-slate-700 dark:text-slate-200">
+                            {job.subject}
+                          </p>
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                          <Clock className="h-3 w-3" />
+                          {new Date(job.scheduledAt).toLocaleString('it-IT', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={sendingScheduledId === job.id}
+                          onClick={() => handleSendScheduledNow(job)}
+                          className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                        >
+                          {sendingScheduledId === job.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Send className="h-3 w-3" />
+                          )}
+                          Invia ora
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelScheduledJob(job, false)}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          Sposta in Bozze
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelScheduledJob(job, true)}
+                          className="rounded-md px-2 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+                        >
+                          Elimina
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )
+              ) : loadingList && visibleThreads.length === 0 ? (
                 <div className="space-y-2 p-3">
                   {Array.from({ length: 8 }).map((_, idx) => (
                     <div
@@ -1913,7 +2448,10 @@ export const MailView: React.FC<MailViewProps> = ({
                 <div className="mx-auto max-w-4xl p-4 sm:p-6">
                   <div className="mb-3 flex items-center justify-between">
                     <span className="text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
-                      File Outlook locale (.MSG): {openedMsgEmail.filename}
+                      {openedMsgEmail.filename.toLowerCase().endsWith('.eml')
+                        ? 'File email locale (.EML)'
+                        : 'File Outlook locale (.MSG)'}
+                      : {openedMsgEmail.filename}
                     </span>
                     <button
                       type="button"
@@ -1921,7 +2459,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
                       <X className="h-3.5 w-3.5" />
-                      Chiudi .MSG
+                      Chiudi file
                     </button>
                   </div>
                   <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -1947,49 +2485,108 @@ export const MailView: React.FC<MailViewProps> = ({
                           </p>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenCompose({
-                            mode: 'forward',
-                            to: '',
-                            subject: `I: ${openedMsgEmail.subject}`,
-                            quotedHtml:
-                              openedMsgEmail.bodyHtml ||
-                              `<pre>${escapeHtmlText(openedMsgEmail.bodyText)}</pre>`,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
-                      >
-                        <Forward className="h-3.5 w-3.5" />
-                        Inoltra via Gmail
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'msg')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Salva o converti in formato Outlook (.msg)"
+                        >
+                          <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Salva .MSG
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'eml')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Salva o converti in formato standard (.eml)"
+                        >
+                          <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Salva .EML
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenCompose({
+                              mode: 'forward',
+                              to: '',
+                              subject: `I: ${openedMsgEmail.subject}`,
+                              quotedHtml:
+                                openedMsgEmail.bodyHtml ||
+                                `<pre>${escapeHtmlText(openedMsgEmail.bodyText)}</pre>`,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                        >
+                          <Forward className="h-3.5 w-3.5" />
+                          Inoltra via Gmail
+                        </button>
+                      </div>
                     </div>
 
                     {openedMsgEmail.attachments.length > 0 && (
                       <div className="mt-4 flex flex-wrap gap-2">
-                        {openedMsgEmail.attachments.map((att) => (
-                          <button
-                            key={att.index}
-                            type="button"
-                            onClick={() => {
-                              const blob = att.readBlob();
-                              const url = URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = att.filename;
-                              document.body.appendChild(a);
-                              a.click();
-                              a.remove();
-                              URL.revokeObjectURL(url);
-                            }}
-                            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                          >
-                            <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                            <span className="max-w-[180px] truncate">{att.filename}</span>
-                            <Download className="h-3.5 w-3.5 text-[#0F6CBD]" />
-                          </button>
-                        ))}
+                        {openedMsgEmail.attachments.map((att) => {
+                          const canPreview = isPreviewableAttachment(att.filename);
+                          return (
+                            <div
+                              key={att.index}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (canPreview) {
+                                    openMsgAttachmentPreview(openedMsgEmail, att.index);
+                                  } else {
+                                    const blob = att.readBlob();
+                                    const url = URL.createObjectURL(blob);
+                                    const a = document.createElement('a');
+                                    a.href = url;
+                                    a.download = att.filename;
+                                    document.body.appendChild(a);
+                                    a.click();
+                                    a.remove();
+                                    URL.revokeObjectURL(url);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                title={canPreview ? 'Anteprima in Zeno' : 'Scarica allegato'}
+                              >
+                                <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                <span className="max-w-[180px] truncate">{att.filename}</span>
+                              </button>
+                              {canPreview && (
+                                <button
+                                  type="button"
+                                  onClick={() => openMsgAttachmentPreview(openedMsgEmail, att.index)}
+                                  className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                  title="Anteprima in Zeno"
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const blob = att.readBlob();
+                                  const url = URL.createObjectURL(blob);
+                                  const a = document.createElement('a');
+                                  a.href = url;
+                                  a.download = att.filename;
+                                  document.body.appendChild(a);
+                                  a.click();
+                                  a.remove();
+                                  URL.revokeObjectURL(url);
+                                }}
+                                className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                title="Scarica allegato"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -2025,7 +2622,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   </p>
                   <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-slate-400">
                     Fai clic su un messaggio nell’elenco per visualizzare l’intera conversazione,
-                    scaricare gli allegati, esportare in .MSG o rispondere.
+                    scaricare gli allegati, esportare in .MSG o .EML oppure rispondere.
                   </p>
                 </div>
               ) : (
@@ -2098,17 +2695,31 @@ export const MailView: React.FC<MailViewProps> = ({
                         )}
                         <button
                           type="button"
-                          disabled={savingMsgId === activeThread.lastMessage.id}
-                          onClick={() => handleSaveGmailMessageAsMsg(activeThread.lastMessage)}
+                          disabled={savingMsgId !== null}
+                          onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'msg')}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                           title="Scarica questa email in formato Outlook (.msg)"
                         >
-                          {savingMsgId === activeThread.lastMessage.id ? (
+                          {savingMsgId === `${activeThread.lastMessage.id}:msg` ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
                           ) : (
                             <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           )}
                           Salva .MSG
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingMsgId !== null}
+                          onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'eml')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Scarica questa email in formato standard (.eml)"
+                        >
+                          {savingMsgId === `${activeThread.lastMessage.id}:eml` ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                          ) : (
+                            <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          )}
+                          Salva .EML
                         </button>
                         <button
                           type="button"
@@ -2316,37 +2927,68 @@ export const MailView: React.FC<MailViewProps> = ({
                               <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
                                 {msg.attachments.length > 0 && (
                                   <div className="mb-4 flex flex-wrap gap-2">
-                                    {msg.attachments.map((att) => (
-                                      <div
-                                        key={att.attachmentId}
-                                        className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                                      >
-                                        <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                                        <span className="max-w-[180px] truncate">
-                                          {att.filename}
-                                        </span>
-                                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                          {formatBytes(att.size)}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={downloadingAttId === att.attachmentId}
-                                          onClick={() => handleDownloadAttachment(msg.id, att)}
-                                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
-                                          title="Scarica allegato"
+                                    {msg.attachments.map((att) => {
+                                      const canPreview = isPreviewableAttachment(
+                                        att.filename,
+                                        att.mimeType
+                                      );
+                                      return (
+                                        <div
+                                          key={att.attachmentId}
+                                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                                         >
-                                          <Download className="h-3.5 w-3.5" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
-                                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                                          title="Salva allegato su Google Drive"
-                                        >
-                                          <HardDriveUpload className="h-3.5 w-3.5" />
-                                        </button>
-                                      </div>
-                                    ))}
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              canPreview
+                                                ? openGmailAttachmentPreview(msg, att)
+                                                : handleDownloadAttachment(msg.id, att)
+                                            }
+                                            className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                            title={
+                                              canPreview
+                                                ? 'Anteprima PDF/immagine in Zeno'
+                                                : 'Scarica allegato'
+                                            }
+                                          >
+                                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                            <span className="max-w-[180px] truncate">
+                                              {att.filename}
+                                            </span>
+                                          </button>
+                                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                            {formatBytes(att.size)}
+                                          </span>
+                                          {canPreview && (
+                                            <button
+                                              type="button"
+                                              onClick={() => openGmailAttachmentPreview(msg, att)}
+                                              className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                              title="Anteprima diretta in Zeno"
+                                            >
+                                              <Eye className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            disabled={downloadingAttId === att.attachmentId}
+                                            onClick={() => handleDownloadAttachment(msg.id, att)}
+                                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
+                                            title="Scarica allegato"
+                                          >
+                                            <Download className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
+                                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                                            title="Salva allegato su Google Drive"
+                                          >
+                                            <HardDriveUpload className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
                                   </div>
                                 )}
 
@@ -2394,12 +3036,21 @@ export const MailView: React.FC<MailViewProps> = ({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={savingMsgId === msg.id}
-                                    onClick={() => handleSaveGmailMessageAsMsg(msg)}
+                                    disabled={savingMsgId !== null}
+                                    onClick={() => handleSaveGmailMessageAs(msg, 'msg')}
                                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
                                     <FileDown className="h-3.5 w-3.5" />
                                     Salva .MSG
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingMsgId !== null}
+                                    onClick={() => handleSaveGmailMessageAs(msg, 'eml')}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                  >
+                                    <FileDown className="h-3.5 w-3.5" />
+                                    Salva .EML
                                   </button>
                                 </div>
                               </div>
@@ -2427,6 +3078,66 @@ export const MailView: React.FC<MailViewProps> = ({
         onConfirm={handleConfirmMutation}
         onCancel={() => setPendingMutation(null)}
       />
+
+      {previewState && (
+        <AttachmentPreviewModal
+          items={previewState.items}
+          initialIndex={previewState.initialIndex}
+          onClose={() => setPreviewState(null)}
+          onError={(msg) => onNotify(msg, 'error')}
+        />
+      )}
+
+      {shortcutsHelpOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShortcutsHelpOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Scorciatoie da tastiera (Mail)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShortcutsHelpOpen(false)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-2 text-xs">
+              {[
+                { keys: '↑ / ↓ oppure K / J', desc: 'Messaggio precedente / successivo' },
+                { keys: 'N oppure C', desc: 'Nuova email' },
+                { keys: 'R / A / F', desc: 'Rispondi / Rispondi a tutti / Inoltra' },
+                { keys: 'E', desc: 'Archivia email selezionata' },
+                { keys: 'Canc / Backspace', desc: 'Sposta nel Cestino' },
+                { keys: 'U', desc: 'Segna come letta / da leggere' },
+                { keys: 'S', desc: 'Aggiungi / rimuovi Contrassegno' },
+                { keys: '/', desc: 'Vai alla barra di ricerca' },
+                { keys: '?', desc: 'Apri o chiudi questa guida' },
+              ].map((row) => (
+                <div
+                  key={row.keys}
+                  className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-950"
+                >
+                  <span className="text-slate-700 dark:text-slate-300">{row.desc}</span>
+                  <kbd className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                    {row.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
