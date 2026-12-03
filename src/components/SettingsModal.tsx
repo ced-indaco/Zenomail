@@ -1,17 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import DOMPurify from 'dompurify';
 import {
-  AlignLeft,
   ArrowDownToLine,
   ArrowUpToLine,
   Bell,
   BellOff,
+  Bold,
   Check,
+  Clock,
   EyeOff,
+  Image as ImageIcon,
+  Italic,
   Laptop,
+  LayoutGrid,
+  Link2,
+  List,
   Palette,
   PanelBottom,
   PanelRight,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
   Type,
+  Underline,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
@@ -26,59 +38,100 @@ import {
   setDesktopNotificationsEnabled,
   setInAppAlertsEnabled,
 } from '../lib/notifications';
-import { FontId, ThemeId, ZENO_FONTS, ZENO_THEMES } from '../lib/themes';
+import { CustomThemeColors, getThemeById, ZENO_FONTS, ZENO_THEMES } from '../lib/themes';
+import {
+  DEFAULT_PANE_WIDTHS,
+  PaneWidths,
+  UserPreferences,
+} from '../lib/userPreferences';
 
-export type ReadingPaneLayout = 'right' | 'bottom' | 'hidden';
-export type ConversationOrder = 'oldest-first' | 'newest-first';
-export type FontScaleId = 'sm' | 'md' | 'lg' | 'xl';
-export type PreviewLinesCount = 1 | 2 | 3 | 4;
-
-export const FONT_SCALE_OPTIONS: { id: FontScaleId; label: string; percent: number }[] = [
-  { id: 'sm', label: 'Piccolo', percent: 90 },
-  { id: 'md', label: 'Normale', percent: 100 },
-  { id: 'lg', label: 'Grande', percent: 112 },
-  { id: 'xl', label: 'Molto grande', percent: 125 },
-];
+export type { ReadingPaneLayout, ConversationOrder } from '../lib/userPreferences';
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
-  signature: string;
-  onSaveSignature: (sig: string) => void;
-  readingPaneLayout: ReadingPaneLayout;
-  onChangeReadingPaneLayout: (layout: ReadingPaneLayout) => void;
-  conversationOrder: ConversationOrder;
-  onChangeConversationOrder: (order: ConversationOrder) => void;
-  previewLines: PreviewLinesCount;
-  onChangePreviewLines: (lines: PreviewLinesCount) => void;
-  themeId: ThemeId;
-  onChangeTheme: (id: ThemeId) => void;
-  fontId: FontId;
-  onChangeFont: (id: FontId) => void;
-  fontScale: FontScaleId;
-  onChangeFontScale: (scale: FontScaleId) => void;
+  userEmail: string;
+  preferences: UserPreferences;
+  onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
+}
+
+async function compressSignatureImage(file: File, maxWidth = 420): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Lettura immagine fallita.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato immagine non supportato.'));
+      img.onload = () => {
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        // Preserve transparency with PNG for smaller logos, otherwise JPEG
+        const isPngOrWebp = file.type === 'image/png' || file.type === 'image/webp';
+        const out = isPngOrWebp
+          ? canvas.toDataURL('image/png')
+          : canvas.toDataURL('image/jpeg', 0.88);
+        resolve(out);
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function sanitizeSignatureHtml(raw: string): string {
+  if (!raw || !raw.trim()) return '';
+  const hasHtmlTags = /<[a-z][\s\S]*>/i.test(raw);
+  if (!hasHtmlTags) {
+    return raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/\n/g, '<br>');
+  }
+  return DOMPurify.sanitize(raw, {
+    ALLOWED_TAGS: [
+      'a',
+      'b',
+      'strong',
+      'i',
+      'em',
+      'u',
+      'br',
+      'p',
+      'div',
+      'span',
+      'img',
+      'ul',
+      'ol',
+      'li',
+    ],
+    ALLOWED_ATTR: ['href', 'target', 'rel', 'src', 'alt', 'width', 'height', 'style'],
+    ALLOW_DATA_ATTR: false,
+    ALLOWED_URI_REGEXP:
+      /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+  });
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
-  signature,
-  onSaveSignature,
-  readingPaneLayout,
-  onChangeReadingPaneLayout,
-  conversationOrder,
-  onChangeConversationOrder,
-  previewLines,
-  onChangePreviewLines,
-  themeId,
-  onChangeTheme,
-  fontId,
-  onChangeFont,
-  fontScale,
-  onChangeFontScale,
+  userEmail,
+  preferences,
+  onUpdatePreferences,
 }) => {
-  const [draftSig, setDraftSig] = useState(signature);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [imageUrlPromptOpen, setImageUrlPromptOpen] = useState(false);
+  const [imageUrlDraft, setImageUrlDraft] = useState('');
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
     getNotificationPermission()
   );
@@ -89,23 +142,95 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
+  const sigEditorRef = useRef<HTMLDivElement>(null);
+  const sigImageInputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     if (open) {
-      setDraftSig(signature);
       setNotifPerm(getNotificationPermission());
       setNotifEnabled(
         (getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled()) ||
           getInAppAlertsEnabled()
       );
+      setImageUrlPromptOpen(false);
+      setImageUrlDraft('');
+      if (sigEditorRef.current) {
+        sigEditorRef.current.innerHTML = sanitizeSignatureHtml(preferences.signature);
+      }
     }
-  }, [open, signature]);
+  }, [open, preferences.signature]);
 
   if (!open) return null;
 
-  const handleSave = () => {
-    onSaveSignature(draftSig);
+  const activeTheme = getThemeById(preferences.themeId);
+
+  const handleSaveSignature = () => {
+    const html = sanitizeSignatureHtml(sigEditorRef.current?.innerHTML || '');
+    onUpdatePreferences({ signature: html });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const execSigFormat = (cmd: string, value?: string) => {
+    sigEditorRef.current?.focus();
+    document.execCommand(cmd, false, value);
+  };
+
+  const insertImageIntoSignature = (src: string, alt = 'Logo firma') => {
+    if (!sigEditorRef.current) return;
+    sigEditorRef.current.focus();
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = alt;
+    img.style.maxWidth = '240px';
+    img.style.height = 'auto';
+    img.style.display = 'inline-block';
+    img.style.marginTop = '6px';
+
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && sigEditorRef.current.contains(sel.anchorNode)) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      range.insertNode(img);
+      range.setStartAfter(img);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      sigEditorRef.current.appendChild(img);
+    }
+  };
+
+  const resizeSignatureImages = (widthPx: number) => {
+    if (!sigEditorRef.current) return;
+    const imgs = sigEditorRef.current.querySelectorAll('img');
+    imgs.forEach((img) => {
+      img.style.maxWidth = `${widthPx}px`;
+      img.style.height = 'auto';
+    });
+  };
+
+  const clearSignatureImages = () => {
+    if (!sigEditorRef.current) return;
+    sigEditorRef.current.querySelectorAll('img').forEach((img) => img.remove());
+  };
+
+  const updateCustomColor = (key: keyof CustomThemeColors, val: string) => {
+    onUpdatePreferences({
+      customColors: {
+        ...preferences.customColors,
+        [key]: val,
+      },
+    });
+  };
+
+  const updatePaneWidth = (patch: Partial<PaneWidths>) => {
+    onUpdatePreferences({
+      paneWidths: {
+        ...preferences.paneWidths,
+        ...patch,
+      },
+    });
   };
 
   return (
@@ -114,11 +239,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       role="dialog"
       aria-modal="true"
     >
-      <div className="relative z-10 w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="w-full max-w-3xl rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
-          <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-            Impostazioni Outlook & Workspace
-          </h2>
+          <div>
+            <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+              Impostazioni Outlook & Workspace
+            </h2>
+            {userEmail && (
+              <p className="mt-0.5 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                <UserCheck className="h-3.5 w-3.5" />
+                Profilo personale salvato su questo PC e Google Drive per: {userEmail}
+              </p>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -142,13 +275,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </p>
             <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {ZENO_THEMES.map((theme) => {
-                const active = themeId === theme.id;
+                const active = preferences.themeId === theme.id;
                 return (
                   <button
                     key={theme.id}
                     type="button"
-                    onClick={() => onChangeTheme(theme.id)}
-                    className={`relative z-10 pointer-events-auto flex items-start gap-3 rounded-lg border p-3 text-left transition-colors ${
+                    onClick={() => onUpdatePreferences({ themeId: theme.id })}
+                    className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-colors ${
                       active
                         ? 'border-[#0F6CBD] bg-sky-50/70 dark:border-[#479EF5] dark:bg-sky-950/40'
                         : 'border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/70'
@@ -201,52 +334,214 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Font interfaccia & Dimensione testo */}
+          {/* Personalizzazione Colori & Linee di separazione */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Palette className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Colori personalizzati (sfondi e linee di separazione)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ customColors: {} })}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Ripristina tema
+              </button>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
+              {(
+                [
+                  { key: 'canvas', label: 'Sfondo app', fallback: activeTheme.canvas },
+                  { key: 'surface', label: 'Sfondo riquadri', fallback: activeTheme.surface },
+                  { key: 'rail', label: 'Barre laterali', fallback: activeTheme.rail },
+                  { key: 'border', label: 'Linee separazione', fallback: activeTheme.border },
+                  { key: 'accent', label: 'Colore accento', fallback: activeTheme.accent },
+                ] as const
+              ).map((item) => {
+                const value = preferences.customColors[item.key] || item.fallback;
+                return (
+                  <label
+                    key={item.key}
+                    className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {item.label}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={value}
+                        onChange={(e) => updateCustomColor(item.key, e.target.value)}
+                        className="h-7 w-9 cursor-pointer rounded border border-slate-200 bg-transparent p-0"
+                      />
+                      <span className="font-mono text-[11px] uppercase text-slate-500">
+                        {value}
+                      </span>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Larghezza dei riquadri */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Larghezze e proporzioni dei riquadri
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ paneWidths: { ...DEFAULT_PANE_WIDTHS } })}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Predefiniti
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Puoi regolare le dimensioni qui sotto oppure trascinando direttamente i bordi tra i riquadri in Mail e Chat.
+            </p>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                  <span>Barra moduli sinistra</span>
+                  <span className="font-mono">{preferences.paneWidths.navWidthPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={92}
+                  max={200}
+                  value={preferences.paneWidths.navWidthPx}
+                  onChange={(e) => updatePaneWidth({ navWidthPx: Number(e.target.value) })}
+                  className="mt-1.5 w-full accent-[#0F6CBD]"
+                />
+              </label>
+
+              <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                  <span>Cartelle & Gruppi Mail</span>
+                  <span className="font-mono">{preferences.paneWidths.mailFoldersWidthPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={170}
+                  max={340}
+                  value={preferences.paneWidths.mailFoldersWidthPx}
+                  onChange={(e) =>
+                    updatePaneWidth({ mailFoldersWidthPx: Number(e.target.value) })
+                  }
+                  className="mt-1.5 w-full accent-[#0F6CBD]"
+                />
+              </label>
+
+              <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                  <span>Elenco messaggi Mail</span>
+                  <span className="font-mono">{preferences.paneWidths.mailListWidthPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={280}
+                  max={580}
+                  value={preferences.paneWidths.mailListWidthPx}
+                  onChange={(e) => updatePaneWidth({ mailListWidthPx: Number(e.target.value) })}
+                  className="mt-1.5 w-full accent-[#0F6CBD]"
+                />
+              </label>
+
+              <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                  <span>Barra conversazioni Chat</span>
+                  <span className="font-mono">{preferences.paneWidths.chatSidebarWidthPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={220}
+                  max={440}
+                  value={preferences.paneWidths.chatSidebarWidthPx}
+                  onChange={(e) =>
+                    updatePaneWidth({ chatSidebarWidthPx: Number(e.target.value) })
+                  }
+                  className="mt-1.5 w-full accent-[#0F6CBD]"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Lettura automatica e Modalità Mail */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <Clock className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Segna email letta dopo selezione
+                </label>
+              </div>
+              <select
+                value={preferences.autoMarkReadDelaySec}
+                onChange={(e) =>
+                  onUpdatePreferences({ autoMarkReadDelaySec: Number(e.target.value) })
+                }
+                className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value={5}>Dopo 5 secondi (predefinito)</option>
+                <option value={3}>Dopo 3 secondi</option>
+                <option value={10}>Dopo 10 secondi</option>
+                <option value={0}>Immediatamente (0 secondi)</option>
+                <option value={-1}>Solo manualmente</option>
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center gap-2">
+                <LayoutGrid className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Visualizzazione Mail predefinita
+                </label>
+              </div>
+              <select
+                value={preferences.mailViewMode}
+                onChange={(e) =>
+                  onUpdatePreferences({
+                    mailViewMode: e.target.value === 'gmail' ? 'gmail' : 'classic',
+                  })
+                }
+                className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="classic">Classica (Cartelle stile Outlook)</option>
+                <option value="gmail">Gmail (Principale, Promozioni, Social, Aggiornamenti, Forum)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Font interfaccia */}
           <div>
             <div className="flex items-center gap-2">
               <Type className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
               <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Carattere tipografico e grandezza testo
+                Carattere tipografico (Font)
               </label>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Scegli il font preferito e regola la dimensione dei caratteri per tutta l’applicazione.
+              Scegli il font preferito per l’intera interfaccia o mantieni quello predefinito del tema.
             </p>
-
-            {/* Selettore dimensione font */}
-            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {FONT_SCALE_OPTIONS.map((opt) => {
-                const active = fontScale === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => onChangeFontScale(opt.id)}
-                    className={`relative z-10 pointer-events-auto flex items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors ${
-                      active
-                        ? 'border-[#0F6CBD] bg-sky-50/70 font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/40 dark:text-[#479EF5]'
-                        : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800/70'
-                    }`}
-                  >
-                    <div>
-                      <p className="text-xs font-semibold">{opt.label}</p>
-                      <p className="font-mono text-[10px] opacity-75">{opt.percent}%</p>
-                    </div>
-                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-
             <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {ZENO_FONTS.map((font) => {
-                const active = fontId === font.id;
+                const active = preferences.fontId === font.id;
                 return (
                   <button
                     key={font.id}
                     type="button"
-                    onClick={() => onChangeFont(font.id)}
-                    className={`relative z-10 pointer-events-auto flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                    onClick={() => onUpdatePreferences({ fontId: font.id })}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
                       active
                         ? 'border-[#0F6CBD] bg-sky-50/70 font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/40 dark:text-[#479EF5]'
                         : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800/70'
@@ -265,53 +560,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Righe di anteprima messaggi nella lista */}
-          <div>
-            <div className="flex items-center gap-2">
-              <AlignLeft className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-              <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Righe di anteprima nell’elenco messaggi
-              </label>
-            </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Scegli quante righe di testo visualizzare sotto l’oggetto nella lista delle email.
-            </p>
-            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {([1, 2, 3, 4] as PreviewLinesCount[]).map((count) => {
-                const active = previewLines === count;
-                return (
-                  <button
-                    key={count}
-                    type="button"
-                    onClick={() => onChangePreviewLines(count)}
-                    className={`relative z-10 pointer-events-auto flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
-                      active
-                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span>{count === 1 ? '1 riga' : `${count} righe`}</span>
-                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
           {/* Ordine messaggi nelle conversazioni */}
           <div>
             <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
               Ordine dei messaggi nelle conversazioni
             </label>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Decidi se visualizzare l’ultimo messaggio arrivato in cima o in fondo alla conversazione.
-            </p>
             <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => onChangeConversationOrder('oldest-first')}
-                className={`relative z-10 pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                  conversationOrder === 'oldest-first'
+                onClick={() => onUpdatePreferences({ conversationOrder: 'oldest-first' })}
+                className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                  preferences.conversationOrder === 'oldest-first'
                     ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                     : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
                 }`}
@@ -327,9 +586,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => onChangeConversationOrder('newest-first')}
-                className={`relative z-10 pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                  conversationOrder === 'newest-first'
+                onClick={() => onUpdatePreferences({ conversationOrder: 'newest-first' })}
+                className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                  preferences.conversationOrder === 'newest-first'
                     ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                     : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
                 }`}
@@ -357,13 +616,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 { id: 'hidden' as const, label: 'Nascosto', icon: EyeOff },
               ].map((opt) => {
                 const Icon = opt.icon;
-                const active = readingPaneLayout === opt.id;
+                const active = preferences.readingPaneLayout === opt.id;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => onChangeReadingPaneLayout(opt.id)}
-                    className={`relative z-10 pointer-events-auto flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                    onClick={() => onUpdatePreferences({ readingPaneLayout: opt.id })}
+                    className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
                       active
                         ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                         : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -377,11 +636,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Firma email */}
+          {/* Firma email con supporto immagini & formattazione */}
           <div>
             <div className="flex items-center justify-between">
               <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Firma email aziendale
+                Firma email aziendale (con testo formattato e immagini)
               </label>
               {savedNotice && (
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
@@ -390,19 +649,157 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Viene aggiunta automaticamente ai nuovi messaggi e alle risposte.
+              Puoi inserire il logo aziendale dal PC o tramite link URL, oltre a testo formattato.
             </p>
-            <textarea
-              rows={4}
-              value={draftSig}
-              onChange={(e) => setDraftSig(e.target.value)}
-              placeholder="Es. Cordiali saluti,&#10;Mario Rossi — Indaco Servizi"
-              className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
+
+            <div className="mt-2 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700">
+              <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() => execSigFormat('bold')}
+                  className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Grassetto"
+                >
+                  <Bold className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execSigFormat('italic')}
+                  className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Corsivo"
+                >
+                  <Italic className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execSigFormat('underline')}
+                  className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Sottolineato"
+                >
+                  <Underline className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execSigFormat('insertUnorderedList')}
+                  className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Elenco"
+                >
+                  <List className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = window.prompt('Inserisci URL sito o collegamento (https://...):');
+                    if (url && /^https?:\/\//i.test(url)) execSigFormat('createLink', url);
+                  }}
+                  className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Inserisci link"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                </button>
+
+                <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+                <button
+                  type="button"
+                  onClick={() => sigImageInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                >
+                  <ImageIcon className="h-3 w-3" />
+                  Inserisci immagine
+                </button>
+                <input
+                  ref={sigImageInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      try {
+                        const dataUrl = await compressSignatureImage(file);
+                        insertImageIntoSignature(dataUrl, file.name);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    if (sigImageInputRef.current) sigImageInputRef.current.value = '';
+                  }}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => setImageUrlPromptOpen((v) => !v)}
+                  className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Da URL
+                </button>
+
+                <div className="ml-auto flex items-center gap-1">
+                  <span className="hidden text-[10px] text-slate-400 sm:inline">Dim. logo:</span>
+                  {[
+                    { label: 'S', px: 130 },
+                    { label: 'M', px: 220 },
+                    { label: 'L', px: 340 },
+                  ].map((sz) => (
+                    <button
+                      key={sz.label}
+                      type="button"
+                      onClick={() => resizeSignatureImages(sz.px)}
+                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      title={`Ridimensiona immagini firma a ${sz.px}px`}
+                    >
+                      {sz.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={clearSignatureImages}
+                    className="rounded p-1 text-slate-400 hover:text-red-600"
+                    title="Rimuovi tutte le immagini dalla firma"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {imageUrlPromptOpen && (
+                <div className="flex items-center gap-2 border-b border-slate-200 bg-sky-50/60 px-3 py-2 dark:border-slate-700 dark:bg-sky-950/30">
+                  <input
+                    type="url"
+                    value={imageUrlDraft}
+                    onChange={(e) => setImageUrlDraft(e.target.value)}
+                    placeholder="https://dominio.it/logo.png"
+                    className="flex-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (/^https?:\/\//i.test(imageUrlDraft.trim())) {
+                        insertImageIntoSignature(imageUrlDraft.trim());
+                        setImageUrlDraft('');
+                        setImageUrlPromptOpen(false);
+                      }
+                    }}
+                    className="rounded bg-[#0F6CBD] px-2.5 py-1 text-xs font-semibold text-white"
+                  >
+                    Aggiungi
+                  </button>
+                </div>
+              )}
+
+              <div
+                ref={sigEditorRef}
+                contentEditable
+                data-email-paper="1"
+                className="zeno-scroll min-h-[120px] max-h-[240px] overflow-y-auto bg-white p-3 text-sm text-slate-900 focus:outline-none"
+              />
+            </div>
+
             <div className="mt-2 flex justify-end">
               <button
                 type="button"
-                onClick={handleSave}
+                onClick={handleSaveSignature}
                 className="rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
               >
                 Salva firma
@@ -425,12 +822,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </p>
                   <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
                     {notifPerm === 'granted' && notifEnabled
-                      ? 'Attive: ricevi avvisi nativi di Windows/macOS, suono in-app e contatore sull’icona.'
+                      ? 'Attive: ricevi avvisi nativi di Windows/macOS per Mail e Chat, suono in-app e contatore sull’icona.'
                       : isEmbeddedIframe()
                       ? 'Nel riquadro di anteprima i browser bloccano i popup OS di sistema (funzionano su zenomail.it o come App Desktop). Puoi comunque attivare avvisi in-app, suono e badge.'
                       : notifPerm === 'denied'
                       ? 'I popup OS risultano bloccati nelle impostazioni del browser per questo indirizzo; puoi comunque attivare avvisi in-app, suono e badge.'
-                      : 'Abilita gli avvisi nativi per nuove email, suono discreto e il numero di non letti sull’icona.'}
+                      : 'Abilita gli avvisi nativi per nuove email e nuovi messaggi Chat, suono discreto e badge.'}
                   </p>
                 </div>
               </div>
@@ -443,7 +840,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         playNotificationChime();
                         sendDesktopNotification(
                           'Zeno — Notifica di prova',
-                          'Gli avvisi di Zeno sono attivi su questo computer.'
+                          'Gli avvisi di Zeno (Mail & Chat) sono attivi su questo computer.'
                         );
                       }}
                       className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -475,7 +872,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setDesktopNotificationsEnabled(true);
                         sendDesktopNotification(
                           'Zeno — Notifiche attivate',
-                          'Riceverai un avviso all’arrivo di nuovi messaggi di posta.'
+                          'Riceverai un avviso all’arrivo di nuovi messaggi Mail e Chat.'
                         );
                       }
                     }}

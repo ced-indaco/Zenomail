@@ -33,7 +33,7 @@ import {
   SavedPstMeta,
   savePstArchive,
 } from '../lib/pstStorage';
-import { uploadFileToDrive } from '../lib/workspaceApis';
+import { uploadFileToDrive, WorkspaceContact } from '../lib/workspaceApis';
 import {
   createLabel,
   GmailLabel,
@@ -42,11 +42,14 @@ import {
   OutgoingAttachment,
   WorkspaceAuthError,
 } from '../lib/gmailApi';
+import { buildMsgBlob, parseMsgFile, sanitizeMsgFilename } from '../lib/msgFormat';
 import { ComposeInitialState } from './ComposeModal';
 import { ConfirmDialog } from './ConfirmDialog';
+import { UserAvatar } from './UserAvatar';
 
 interface PstViewerProps {
   token: string;
+  contacts?: WorkspaceContact[];
   onForwardViaGmail: (initial: ComposeInitialState) => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -98,6 +101,7 @@ async function blobToBase64(blob: Blob): Promise<string> {
 
 export const PstViewer: React.FC<PstViewerProps> = ({
   token,
+  contacts = [],
   onForwardViaGmail,
   onAuthExpired,
   onNotify,
@@ -221,28 +225,91 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     };
   }, [applyParsedArchive]);
 
-  const handleFile = async (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.pst')) {
-      onNotify('Seleziona un file Outlook valido con estensione .pst', 'error');
+  const handleFiles = async (fileList: File[]) => {
+    if (fileList.length === 0) return;
+    const msgFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.msg'));
+    const pstFile = fileList.find((f) => f.name.toLowerCase().endsWith('.pst'));
+
+    if (msgFiles.length > 0) {
+      setParsing(true);
+      try {
+        const msgEmails: PstEmailItem[] = [];
+        for (const mf of msgFiles) {
+          const parsed = await parseMsgFile(mf);
+          msgEmails.push({
+            id: parsed.id,
+            subject: parsed.subject,
+            senderName: parsed.senderName,
+            senderEmail: parsed.senderEmail,
+            displayTo: parsed.displayTo,
+            displayCc: parsed.displayCc,
+            deliveryTime: parsed.deliveryTime,
+            bodyText: parsed.bodyText,
+            bodyHtml: parsed.bodyHtml,
+            hasAttachments: parsed.hasAttachments,
+            isRead: parsed.isRead,
+            attachments: parsed.attachments.map((a) => ({
+              index: a.index,
+              filename: a.filename,
+              size: a.size,
+              readBlob: a.readBlob,
+            })),
+          });
+        }
+
+        const msgFolder: PstFolderNode = {
+          id: `msg-virtual-${Date.now()}`,
+          name: msgFiles.length === 1 ? msgFiles[0].name : `Messaggi .MSG (${msgEmails.length})`,
+          emailCount: msgEmails.length,
+          unreadCount: msgEmails.filter((e) => !e.isRead).length,
+          emails: msgEmails,
+          subfolders: [],
+        };
+        const totalSize = msgFiles.reduce((sum, f) => sum + f.size, 0);
+        setActiveSavedId(null);
+        applyParsedArchive({
+          filename: msgFiles.length === 1 ? msgFiles[0].name : `${msgFiles.length} file .MSG`,
+          sizeBytes: totalSize,
+          rootFolder: msgFolder,
+          totalMessages: msgEmails.length,
+        });
+        onNotify(
+          `${msgEmails.length} messaggio/i Outlook .MSG aperto/i.`,
+          'success'
+        );
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? `Errore lettura .MSG: ${err.message}` : 'Impossibile aprire il file .MSG.',
+          'error'
+        );
+      } finally {
+        setParsing(false);
+      }
       return;
     }
+
+    if (!pstFile) {
+      onNotify('Seleziona un file Outlook valido (.pst oppure .msg).', 'error');
+      return;
+    }
+
     setParsing(true);
     try {
-      const parsed = await parsePstArchive(file);
+      const parsed = await parsePstArchive(pstFile);
       applyParsedArchive(parsed);
 
       try {
-        const savedMeta = await savePstArchive(file.name, file.size, parsed.arrayBuffer);
+        const savedMeta = await savePstArchive(pstFile.name, pstFile.size, parsed.arrayBuffer);
         const list = await listSavedPstArchives();
         setSavedArchives(list);
         setActiveSavedId(savedMeta.id);
         onNotify(
-          `Archivio "${file.name}" salvato sul PC (${parsed.totalMessages} email).`,
+          `Archivio "${pstFile.name}" salvato sul PC (${parsed.totalMessages} email).`,
           'success'
         );
       } catch {
         onNotify(
-          `Archivio "${file.name}" letto (${parsed.totalMessages} email), ma spazio browser insufficiente per il salvataggio locale.`,
+          `Archivio "${pstFile.name}" letto (${parsed.totalMessages} email), ma spazio browser insufficiente per il salvataggio locale.`,
           'success'
         );
       }
@@ -255,6 +322,44 @@ export const PstViewer: React.FC<PstViewerProps> = ({
       );
     } finally {
       setParsing(false);
+    }
+  };
+
+  const handleSaveAsMsg = async (email: PstEmailItem) => {
+    try {
+      const attPayload: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+      for (const att of email.attachments) {
+        const blob = att.readBlob();
+        if (!blob) continue;
+        const ab = await blob.arrayBuffer();
+        attPayload.push({
+          filename: att.filename,
+          mimeType: blob.type || 'application/octet-stream',
+          bytes: new Uint8Array(ab),
+        });
+      }
+      const msgBlob = buildMsgBlob({
+        subject: email.subject,
+        senderName: email.senderName,
+        senderEmail: email.senderEmail,
+        to: email.displayTo,
+        cc: email.displayCc,
+        deliveryTime: email.deliveryTime,
+        htmlBody: email.bodyHtml,
+        textBody: email.bodyText,
+        attachments: attPayload,
+      });
+      const url = URL.createObjectURL(msgBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = sanitizeMsgFilename(email.subject);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify('Messaggio salvato in formato .MSG.', 'success');
+    } catch {
+      onNotify('Impossibile salvare il messaggio in formato .MSG.', 'error');
     }
   };
 
@@ -651,7 +756,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <Archive className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
           <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-            Archivi Outlook (.PST)
+            Archivi & Messaggi Outlook (.PST / .MSG)
           </span>
           {archiveInfo && (
             <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
@@ -715,16 +820,17 @@ export const PstViewer: React.FC<PstViewerProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
-            {parsing ? 'Lettura in corso...' : archiveInfo ? 'Aggiungi .PST' : 'Carica file .PST'}
+            {parsing ? 'Lettura in corso...' : archiveInfo ? 'Apri .PST / .MSG' : 'Carica .PST / .MSG'}
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pst"
+            accept=".pst,.msg"
+            multiple
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleFile(f);
+              const files = Array.from(e.target.files || []);
+              if (files.length > 0) handleFiles(files);
               if (fileInputRef.current) fileInputRef.current.value = '';
             }}
           />
@@ -741,8 +847,8 @@ export const PstViewer: React.FC<PstViewerProps> = ({
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
-              const f = e.dataTransfer.files?.[0];
-              if (f) handleFile(f);
+              const files = Array.from(e.dataTransfer.files || []);
+              if (files.length > 0) handleFiles(files);
             }}
             className="w-full max-w-xl rounded-2xl border-2 border-dashed border-slate-300 bg-white p-10 text-center dark:border-slate-700 dark:bg-slate-900"
           >
@@ -750,12 +856,12 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               <Archive className="h-7 w-7" />
             </div>
             <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
-              Apri i tuoi archivi Outlook (.PST) e conservali in locale
+              Apri archivi .PST e messaggi .MSG di Outlook
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Trascina qui un file <strong>.pst</strong> dal tuo computer oppure selezionalo.
-              L’archivio viene salvato nella memoria locale del browser (IndexedDB) su questo PC,
-              così rimane già disponibile anche quando chiudi e riapri Zeno.
+              Trascina qui un file <strong>.pst</strong> o uno o più file <strong>.msg</strong> dal tuo
+              computer. Gli archivi .PST vengono conservati nella memoria locale del browser (IndexedDB)
+              su questo PC e puoi anche esportare o importare in Gmail.
             </p>
             <button
               type="button"
@@ -764,7 +870,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#0F6CBD] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
             >
               <Upload className="h-4 w-4" />
-              {parsing ? 'Analisi file PST in corso...' : 'Seleziona file .PST dal computer'}
+              {parsing ? 'Analisi file in corso...' : 'Seleziona .PST o .MSG dal computer'}
             </button>
           </div>
         </div>
@@ -998,27 +1104,45 @@ export const PstViewer: React.FC<PstViewerProps> = ({
             ) : (
               <div className="mx-auto max-w-3xl rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4 dark:border-slate-800">
-                  <div>
-                    <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                      {selectedEmail.subject}
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-                      <strong>{selectedEmail.senderName}</strong>{' '}
-                      {selectedEmail.senderEmail ? `<${selectedEmail.senderEmail}>` : ''}
-                    </p>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      A: {selectedEmail.displayTo || '—'} ·{' '}
-                      {new Date(selectedEmail.deliveryTime).toLocaleString('it-IT')}
-                    </p>
+                  <div className="flex min-w-0 items-start gap-3">
+                    <UserAvatar
+                      name={selectedEmail.senderName}
+                      email={selectedEmail.senderEmail}
+                      contacts={contacts}
+                      size="lg"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                        {selectedEmail.subject}
+                      </h2>
+                      <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                        <strong>{selectedEmail.senderName}</strong>{' '}
+                        {selectedEmail.senderEmail ? `<${selectedEmail.senderEmail}>` : ''}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        A: {selectedEmail.displayTo || '—'} ·{' '}
+                        {new Date(selectedEmail.deliveryTime).toLocaleString('it-IT')}
+                      </p>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleForwardEmail(selectedEmail)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
-                  >
-                    <Forward className="h-3.5 w-3.5" />
-                    Inoltra via Gmail
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveAsMsg(selectedEmail)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <Download className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Salva .MSG
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleForwardEmail(selectedEmail)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                    >
+                      <Forward className="h-3.5 w-3.5" />
+                      Inoltra via Gmail
+                    </button>
+                  </div>
                 </div>
 
                 {selectedEmail.attachments.length > 0 && (
@@ -1053,7 +1177,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                   </div>
                 )}
 
-                <div className="mt-5 rounded-lg bg-white p-3 text-slate-900">
+                <div data-email-paper="1" className="mt-5 rounded-lg bg-white p-3 text-slate-900">
                   {selectedEmail.bodyHtml ? (
                     <div
                       className="email-html-body"

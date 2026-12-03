@@ -1,5 +1,6 @@
 export type ThemeId =
   | 'outlook-classic'
+  | 'sap-fiori'
   | 'saas-minimal'
   | 'warm-neutral'
   | 'officina-dark'
@@ -8,13 +9,12 @@ export type ThemeId =
   | 'apple-minimal'
   | 'blueprint-tecnico'
   | 'material-3'
+  | 'windows-11'
+  | 'ubuntu-26'
   | 'lcars'
   | 'fallout-pipboy'
   | 'alien-nostromo'
-  | 'braun-atelier'
-  | 'plastic'
-  | 'blade-runner'
-  | 'belle-epoque';
+  | 'braun-atelier';
 
 export interface ZenoTheme {
   id: ThemeId;
@@ -34,16 +34,6 @@ export interface ZenoTheme {
   monoUI?: boolean;
 }
 
-export interface CustomThemeColors {
-  accent?: string;
-  accentHover?: string;
-  canvas?: string;
-  rail?: string;
-  surface?: string;
-  elevated?: string;
-  border?: string;
-}
-
 export const ZENO_THEMES: ZenoTheme[] = [
   {
     id: 'outlook-classic',
@@ -60,6 +50,22 @@ export const ZENO_THEMES: ZenoTheme[] = [
     swatchBg: '#F5F7FA',
     swatchRail: '#EEF2F6',
     swatchAccent: '#0F6CBD',
+  },
+  {
+    id: 'sap-fiori',
+    name: 'SAP Fiori',
+    description: 'Horizon Blue aziendale pulito',
+    isDark: false,
+    accent: '#0070F2',
+    accentHover: '#0057C2',
+    canvas: '#F5F6F7',
+    rail: '#EAECEE',
+    surface: '#FFFFFF',
+    elevated: '#EFF1F4',
+    border: '#D9DFE6',
+    swatchBg: '#F5F6F7',
+    swatchRail: '#EAECEE',
+    swatchAccent: '#0070F2',
   },
   {
     id: 'saas-minimal',
@@ -191,6 +197,38 @@ export const ZENO_THEMES: ZenoTheme[] = [
     swatchAccent: '#0B57D0',
   },
   {
+    id: 'windows-11',
+    name: 'Windows 11',
+    description: 'Fluent Mica chiaro e blu accento',
+    isDark: false,
+    accent: '#0067C0',
+    accentHover: '#005299',
+    canvas: '#F3F3F3',
+    rail: '#EAEAEA',
+    surface: '#FFFFFF',
+    elevated: '#F0F0F0',
+    border: '#E0E0E0',
+    swatchBg: '#F3F3F3',
+    swatchRail: '#EAEAEA',
+    swatchAccent: '#0067C0',
+  },
+  {
+    id: 'ubuntu-26',
+    name: 'Ubuntu 26',
+    description: 'Arancione Canonical e prugna chiaro',
+    isDark: false,
+    accent: '#E95420',
+    accentHover: '#C74315',
+    canvas: '#F7F4F6',
+    rail: '#EDE6EB',
+    surface: '#FFFFFF',
+    elevated: '#F2ECF0',
+    border: '#E2D8DF',
+    swatchBg: '#F7F4F6',
+    swatchRail: '#EDE6EB',
+    swatchAccent: '#E95420',
+  },
+  {
     id: 'lcars',
     name: 'LCARS',
     description: 'Console scura nero assoluto e oro',
@@ -255,87 +293,6 @@ export const ZENO_THEMES: ZenoTheme[] = [
     swatchBg: '#F4F3EF',
     swatchRail: '#E7E5DF',
     swatchAccent: '#EA580C',
-  },
-  {
-    id: 'plastic',
-    name: 'Plastic',
-    description: 'Superfici chiare e lucide con azzurro policarbonato',
-    isDark: false,
-    accent: '#0284C7',
-    accentHover: '#0369A1',
-    canvas: '#F0F6FA',
-    rail: '#E2EEF6',
-    surface: '#FFFFFF',
-    elevated: '#EBF4FA',
-    border: '#CFE2EE',
-    swatchBg: '#F0F6FA',
-    swatchRail: '#E2EEF6',
-    swatchAccent: '#0284C7',
-  },
-  {
-    id: 'blade-runner',
-    name: 'Blade Runner',
-    description: 'Atmosfera notturna ad alto contrasto e ambra',
-    isDark: true,
-    accent: '#F59E0B',
-    accentHover: '#D97706',
-    canvas: '#090D16',
-    rail: '#05080F',
-    surface: '#111827',
-    elevated: '#1A2438',
-    border: '#25324B',
-    swatchBg: '#090D16',
-    swatchRail: '#05080F',
-    swatchAccent: '#F59E0B',
-    monoUI: true,
-  },
-{
-    id: 'studio-architettonico',
-    name: 'Studio Architettonico',
-    description: 'Grafite profonda, squadratura CAD e ciano tecnico ad alto contrasto',
-    isDark: true,
-    accent: '#38BDF8',
-    accentHover: '#0EA5E9',
-    canvas: '#0A0E14',
-    rail: '#111822',
-    surface: '#17202C',
-    elevated: '#222E3E',
-    border: '#33445A',
-    swatchBg: '#0A0E14',
-    swatchRail: '#111822',
-    swatchAccent: '#38BDF8',
-  },
-  {
-    id: 'bauhaus-brutalismo',
-    name: 'Bauhaus / Brutalismo',
-    description: 'Nero carbone, bianco ottico e rosso vermiglio ad altissimo contrasto',
-    isDark: true,
-    accent: '#E62E1B',
-    accentHover: '#C41E0E',
-    canvas: '#09090B',
-    rail: '#121215',
-    surface: '#18181C',
-    elevated: '#26262C',
-    border: '#F4F4F5',
-    swatchBg: '#09090B',
-    swatchRail: '#FFFFFF',
-    swatchAccent: '#E62E1B',
-  },
-  {
-    id: 'belle-epoque',
-    name: 'Belle Epoque',
-    description: 'Palette editoriale avorio e bordeaux d’epoca',
-    isDark: false,
-    accent: '#881337',
-    accentHover: '#6B0F2B',
-    canvas: '#FBF7F0',
-    rail: '#F2EAE0',
-    surface: '#FFFDF9',
-    elevated: '#F6EFE4',
-    border: '#E5DACB',
-    swatchBg: '#FBF7F0',
-    swatchRail: '#F2EAE0',
-    swatchAccent: '#881337',
   },
 ];
 
@@ -445,6 +402,24 @@ export const ZENO_FONTS: ZenoFont[] = [
   },
 ];
 
+export interface CustomThemeColors {
+  canvas?: string;
+  rail?: string;
+  surface?: string;
+  border?: string;
+  accent?: string;
+}
+
+function darkenHex(hex: string, amount = 0.14): string {
+  const clean = hex.replace('#', '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return hex;
+  const num = parseInt(clean, 16);
+  const r = Math.max(0, Math.round(((num >> 16) & 0xff) * (1 - amount)));
+  const g = Math.max(0, Math.round(((num >> 8) & 0xff) * (1 - amount)));
+  const b = Math.max(0, Math.round((num & 0xff) * (1 - amount)));
+  return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+}
+
 export function getThemeById(id: string | null | undefined): ZenoTheme {
   return ZENO_THEMES.find((t) => t.id === id) || ZENO_THEMES[0];
 }
@@ -459,22 +434,24 @@ export function applyThemeToDocument(
   customColors?: CustomThemeColors
 ): void {
   const root = document.documentElement;
+  root.setAttribute('data-theme', theme.id);
+  root.classList.toggle('dark', theme.isDark);
+
   const accent = customColors?.accent?.trim() || theme.accent;
-  const accentHover = customColors?.accentHover?.trim() || theme.accentHover;
+  const accentHover = customColors?.accent?.trim()
+    ? darkenHex(customColors.accent.trim(), 0.14)
+    : theme.accentHover;
   const canvas = customColors?.canvas?.trim() || theme.canvas;
   const rail = customColors?.rail?.trim() || theme.rail;
   const surface = customColors?.surface?.trim() || theme.surface;
-  const elevated = customColors?.elevated?.trim() || theme.elevated;
   const border = customColors?.border?.trim() || theme.border;
 
-  root.setAttribute('data-theme', theme.id);
-  root.classList.toggle('dark', theme.isDark);
   root.style.setProperty('--zeno-accent', accent);
   root.style.setProperty('--zeno-accent-hover', accentHover);
   root.style.setProperty('--zeno-canvas', canvas);
   root.style.setProperty('--zeno-rail', rail);
   root.style.setProperty('--zeno-surface', surface);
-  root.style.setProperty('--zeno-elevated', elevated);
+  root.style.setProperty('--zeno-elevated', theme.elevated);
   root.style.setProperty('--zeno-border', border);
 
   const selectedFont = getFontById(fontId);

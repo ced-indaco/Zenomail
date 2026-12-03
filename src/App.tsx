@@ -16,9 +16,7 @@ import {
 } from 'lucide-react';
 import {
   applyThemeToDocument,
-  FontId,
   getThemeById,
-  ThemeId,
   ZENO_FONTS,
   ZENO_THEMES,
 } from './lib/themes';
@@ -29,11 +27,24 @@ import {
   logout,
 } from './lib/workspaceAuth';
 import {
+  ChatAppNotConfiguredError,
+  listChatMessages,
+  listChatSpaces,
   listContacts,
   listDirectoryPeople,
   WorkspaceContact,
 } from './lib/workspaceApis';
 import { getInboxStatus, listThreads, WorkspaceAuthError } from './lib/gmailApi';
+import {
+  getLastSignedInEmail,
+  loadDriveUserPreferences,
+  loadLocalUserPreferences,
+  PaneWidths,
+  saveDriveUserPreferences,
+  saveLocalUserPreferences,
+  setLastSignedInEmail,
+  UserPreferences,
+} from './lib/userPreferences';
 import {
   getDesktopNotificationsEnabled,
   getInAppAlertsEnabled,
@@ -59,14 +70,8 @@ import { NotesView } from './components/NotesView';
 import { PstViewer } from './components/PstViewer';
 import { WhatsAppView } from './components/WhatsAppView';
 import { ComposeInitialState, ComposeModal } from './components/ComposeModal';
-import {
-  ConversationOrder,
-  FONT_SCALE_OPTIONS,
-  FontScaleId,
-  PreviewLinesCount,
-  ReadingPaneLayout,
-  SettingsModal,
-} from './components/SettingsModal';
+import { SettingsModal } from './components/SettingsModal';
+import { UserAvatar } from './components/UserAvatar';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
 
@@ -100,86 +105,10 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  const [themeId, setThemeId] = useState<ThemeId>(() => {
-    try {
-      const savedId = localStorage.getItem('zeno_theme_id');
-      if (savedId && ZENO_THEMES.some((t) => t.id === savedId)) {
-        return savedId as ThemeId;
-      }
-      if (localStorage.getItem('zeno_theme') === 'dark') {
-        return 'officina-dark';
-      }
-    } catch {
-      // ignore
-    }
-    return 'outlook-classic';
-  });
-
-  const [fontId, setFontId] = useState<FontId>(() => {
-    try {
-      const saved = localStorage.getItem('zeno_font_id');
-      if (saved && ZENO_FONTS.some((f) => f.id === saved)) {
-        return saved as FontId;
-      }
-    } catch {
-      // ignore
-    }
-    return 'theme';
-  });
-
-  const [fontScale, setFontScale] = useState<FontScaleId>(() => {
-    try {
-      const saved = localStorage.getItem('zeno_font_scale');
-      if (saved === 'sm' || saved === 'md' || saved === 'lg' || saved === 'xl') {
-        return saved;
-      }
-    } catch {
-      // ignore
-    }
-    return 'md';
-  });
-
-  const [previewLines, setPreviewLines] = useState<PreviewLinesCount>(() => {
-    try {
-      const saved = Number(localStorage.getItem('zeno_preview_lines'));
-      if (saved === 1 || saved === 2 || saved === 3 || saved === 4) {
-        return saved;
-      }
-    } catch {
-      // ignore
-    }
-    return 2;
-  });
-
+  const [preferences, setPreferences] = useState<UserPreferences>(() =>
+    loadLocalUserPreferences(getLastSignedInEmail())
+  );
   const [appearanceTab, setAppearanceTab] = useState<'theme' | 'font'>('theme');
-
-  const [conversationOrder, setConversationOrder] = useState<ConversationOrder>(() => {
-    try {
-      const saved = localStorage.getItem('zeno_conversation_order');
-      if (saved === 'newest-first' || saved === 'oldest-first') return saved;
-    } catch {
-      // ignore
-    }
-    return 'oldest-first';
-  });
-
-  const [readingPaneLayout, setReadingPaneLayout] = useState<ReadingPaneLayout>(() => {
-    try {
-      const saved = localStorage.getItem('zeno_reading_pane');
-      if (saved === 'right' || saved === 'bottom' || saved === 'hidden') return saved;
-    } catch {
-      // ignore
-    }
-    return 'right';
-  });
-
-  const [signature, setSignature] = useState<string>(() => {
-    try {
-      return localStorage.getItem('zeno_signature') || '';
-    } catch {
-      return '';
-    }
-  });
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
@@ -209,52 +138,40 @@ export default function App() {
     summaryText: string;
   } | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [chatUnreadBySpace, setChatUnreadBySpace] = useState<Record<string, number>>({});
   const [desktopNotifOn, setDesktopNotifOn] = useState<boolean>(
     () =>
       (getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled()) ||
       getInAppAlertsEnabled()
   );
   const prevUnreadCountRef = useRef<number | null>(null);
+  const drivePrefsFileIdRef = useRef<string | null>(null);
+  const loadedEmailRef = useRef<string>('');
+  const driveSyncTimerRef = useRef<number | null>(null);
+  const tokenRef = useRef<string | null>(token);
+  const userEmailRef = useRef<string>('');
+  const activeModuleRef = useRef<ActiveModule>(activeModule);
+  const activeChatSpaceRef = useRef<string | null>(null);
+  const chatLastSeenMsgRef = useRef<Record<string, string>>({});
+  const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
+  const chatUnavailableRef = useRef(false);
 
   useEffect(() => {
-    const theme = getThemeById(themeId);
-    applyThemeToDocument(theme, fontId);
-    try {
-      localStorage.setItem('zeno_theme_id', theme.id);
-      localStorage.setItem('zeno_theme', theme.isDark ? 'dark' : 'light');
-      localStorage.setItem('zeno_font_id', fontId);
-    } catch {
-      // ignore
-    }
-  }, [themeId, fontId]);
+    tokenRef.current = token;
+  }, [token]);
 
   useEffect(() => {
-    const opt = FONT_SCALE_OPTIONS.find((o) => o.id === fontScale) || FONT_SCALE_OPTIONS[1];
-    document.documentElement.style.fontSize = `${opt.percent}%`;
-    try {
-      localStorage.setItem('zeno_font_scale', fontScale);
-    } catch {
-      // ignore
-    }
-  }, [fontScale]);
+    userEmailRef.current = (user?.email || '').trim().toLowerCase();
+  }, [user?.email]);
 
-  const handleChangeFontScale = (scale: FontScaleId) => {
-    setFontScale(scale);
-    try {
-      localStorage.setItem('zeno_font_scale', scale);
-    } catch {
-      // ignore
-    }
-  };
+  useEffect(() => {
+    activeModuleRef.current = activeModule;
+  }, [activeModule]);
 
-  const handleChangePreviewLines = (lines: PreviewLinesCount) => {
-    setPreviewLines(lines);
-    try {
-      localStorage.setItem('zeno_preview_lines', String(lines));
-    } catch {
-      // ignore
-    }
-  };
+  useEffect(() => {
+    const theme = getThemeById(preferences.themeId);
+    applyThemeToDocument(theme, preferences.fontId, preferences.customColors);
+  }, [preferences.themeId, preferences.fontId, preferences.customColors]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -268,7 +185,12 @@ export default function App() {
         setNeedsAuth(true);
       }
     );
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (driveSyncTimerRef.current) {
+        window.clearTimeout(driveSyncTimerRef.current);
+      }
+    };
   }, []);
 
   const notify = useCallback((message: string, type: 'success' | 'error' = 'success') => {
@@ -283,8 +205,106 @@ export default function App() {
     clearCachedToken();
     setToken(null);
     setNeedsAuth(true);
+    loadedEmailRef.current = '';
     setAuthError('La sessione Google Workspace è scaduta. Accedi nuovamente per continuare.');
   }, []);
+
+  const persistPreferences = useCallback((next: UserPreferences) => {
+    const email = userEmailRef.current;
+    if (!email) return;
+    saveLocalUserPreferences(email, next);
+    const currentToken = tokenRef.current;
+    if (!currentToken) return;
+    if (driveSyncTimerRef.current) {
+      window.clearTimeout(driveSyncTimerRef.current);
+    }
+    driveSyncTimerRef.current = window.setTimeout(async () => {
+      try {
+        const savedId = await saveDriveUserPreferences(
+          currentToken,
+          email,
+          next,
+          drivePrefsFileIdRef.current
+        );
+        if (savedId) {
+          drivePrefsFileIdRef.current = savedId;
+        }
+      } catch {
+        // local storage already persisted; Drive retry happens on next change
+      }
+    }, 1200);
+  }, []);
+
+  const updatePreferences = useCallback(
+    (patch: Partial<UserPreferences>) => {
+      setPreferences((prev) => {
+        const next: UserPreferences = {
+          ...prev,
+          ...patch,
+          updatedAt: Date.now(),
+        };
+        persistPreferences(next);
+        return next;
+      });
+    },
+    [persistPreferences]
+  );
+
+  const updatePaneWidths = useCallback(
+    (patch: Partial<PaneWidths>) => {
+      setPreferences((prev) => {
+        const next: UserPreferences = {
+          ...prev,
+          paneWidths: {
+            ...prev.paneWidths,
+            ...patch,
+          },
+          updatedAt: Date.now(),
+        };
+        persistPreferences(next);
+        return next;
+      });
+    },
+    [persistPreferences]
+  );
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !email) return;
+    if (loadedEmailRef.current === email) return;
+
+    loadedEmailRef.current = email;
+    setLastSignedInEmail(email);
+
+    const localPrefs = loadLocalUserPreferences(email);
+    setPreferences(localPrefs);
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { fileId, prefs: drivePrefs } = await loadDriveUserPreferences(token, email);
+        if (cancelled) return;
+        drivePrefsFileIdRef.current = fileId;
+        if (drivePrefs && drivePrefs.updatedAt > localPrefs.updatedAt) {
+          setPreferences(drivePrefs);
+          saveLocalUserPreferences(email, drivePrefs);
+        } else if (!fileId && localPrefs.updatedAt > 0) {
+          const createdId = await saveDriveUserPreferences(token, email, localPrefs, null);
+          if (!cancelled && createdId) {
+            drivePrefsFileIdRef.current = createdId;
+          }
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          handleAuthExpired();
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, needsAuth, user?.email, handleAuthExpired]);
 
   const loadWorkspaceContacts = useCallback(async () => {
     if (!token) return;
@@ -327,7 +347,6 @@ export default function App() {
     try {
       const { unreadCount: nextCount } = await getInboxStatus(token);
       setUnreadCount(nextCount);
-      updateAppBadge(nextCount);
 
       const prevCount = prevUnreadCountRef.current;
       prevUnreadCountRef.current = nextCount;
@@ -370,19 +389,126 @@ export default function App() {
     }
   }, [token, needsAuth, handleAuthExpired, notify]);
 
+  const triggerChatAlert = useCallback(
+    (senderLabel: string, previewText: string, messageKey?: string) => {
+      if (messageKey) {
+        if (chatNotifiedMsgNamesRef.current.has(messageKey)) return;
+        chatNotifiedMsgNamesRef.current.add(messageKey);
+      }
+      const osAllowed =
+        getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled();
+      const inAppAllowed = getInAppAlertsEnabled();
+      if (osAllowed) {
+        sendDesktopNotification(`Google Chat · ${senderLabel}`, previewText, () =>
+          setActiveModule('chat')
+        );
+      }
+      if (inAppAllowed) {
+        playNotificationChime();
+        notify(`Google Chat · ${senderLabel}: ${previewText.slice(0, 80)}`, 'success');
+      }
+    },
+    [notify]
+  );
+
+  const pollChatNotifications = useCallback(async () => {
+    if (!token || needsAuth || chatUnavailableRef.current) return;
+    try {
+      const spaces = await listChatSpaces(token);
+      const topSpaces = [...spaces]
+        .sort((a, b) => (b.lastActiveTime || '').localeCompare(a.lastActiveTime || ''))
+        .slice(0, 8);
+
+      const selfEmail = (user?.email || '').trim().toLowerCase();
+      const selfName = (user?.displayName || '').trim().toLowerCase();
+
+      for (let i = 0; i < topSpaces.length; i += 4) {
+        const chunk = topSpaces.slice(i, i + 4);
+        await Promise.all(
+          chunk.map(async (sp) => {
+            try {
+              const msgs = await listChatMessages(token, sp.name, 1);
+              const newest = msgs[msgs.length - 1];
+              const msgKey = newest?.name || '__empty__';
+
+              if (!(sp.name in chatLastSeenMsgRef.current)) {
+                chatLastSeenMsgRef.current[sp.name] = msgKey;
+                return;
+              }
+              if (newest?.name && newest.name !== chatLastSeenMsgRef.current[sp.name]) {
+                chatLastSeenMsgRef.current[sp.name] = newest.name;
+                const senderNameLower = (newest.sender?.displayName || '').trim().toLowerCase();
+                const isSelf =
+                  (selfName && senderNameLower === selfName) ||
+                  (selfEmail && newest.sender?.name === `users/${selfEmail}`);
+                if (!isSelf) {
+                  const isViewingSpace =
+                    activeModuleRef.current === 'chat' && activeChatSpaceRef.current === sp.name;
+                  if (!isViewingSpace) {
+                    setChatUnreadBySpace((prev) => ({
+                      ...prev,
+                      [sp.name]: (prev[sp.name] || 0) + 1,
+                    }));
+                  }
+                  const senderLabel =
+                    newest.sender?.displayName || sp.displayName || 'Collega Google Chat';
+                  const preview =
+                    newest.text || newest.formattedText || 'Nuovo allegato/messaggio';
+                  triggerChatAlert(senderLabel, preview, newest.name);
+                }
+              }
+            } catch (err) {
+              if (err instanceof WorkspaceAuthError) throw err;
+              if (err instanceof ChatAppNotConfiguredError) throw err;
+            }
+          })
+        );
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        handleAuthExpired();
+      } else if (err instanceof ChatAppNotConfiguredError) {
+        chatUnavailableRef.current = true;
+      }
+    }
+  }, [token, needsAuth, user?.displayName, user?.email, handleAuthExpired, triggerChatAlert]);
+
   useEffect(() => {
     if (!token || needsAuth) {
       prevUnreadCountRef.current = null;
       setUnreadCount(0);
+      setChatUnreadBySpace({});
+      chatLastSeenMsgRef.current = {};
+      chatNotifiedMsgNamesRef.current.clear();
+      chatUnavailableRef.current = false;
       updateAppBadge(0);
       return;
     }
     void pollInboxUnread();
-    const timer = window.setInterval(() => {
+    const mailTimer = window.setInterval(() => {
       void pollInboxUnread();
     }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [token, needsAuth, refreshTrigger, pollInboxUnread]);
+
+    void pollChatNotifications();
+    const chatTimer = window.setInterval(() => {
+      void pollChatNotifications();
+    }, 15_000);
+
+    return () => {
+      window.clearInterval(mailTimer);
+      window.clearInterval(chatTimer);
+    };
+  }, [token, needsAuth, refreshTrigger, pollInboxUnread, pollChatNotifications]);
+
+  const chatUnreadCount = Object.values(chatUnreadBySpace).reduce((sum, n) => sum + n, 0);
+
+  useEffect(() => {
+    if (!token || needsAuth) {
+      updateAppBadge(0);
+      return;
+    }
+    updateAppBadge(unreadCount + chatUnreadCount);
+  }, [token, needsAuth, unreadCount, chatUnreadCount]);
 
   useEffect(() => {
     if (!settingsOpen) {
@@ -417,36 +543,11 @@ export default function App() {
   const handleLogout = async () => {
     setProfileMenuOpen(false);
     await logout();
+    loadedEmailRef.current = '';
+    drivePrefsFileIdRef.current = null;
     setToken(null);
     setUser(null);
     setNeedsAuth(true);
-  };
-
-  const handleSaveSignature = (sig: string) => {
-    setSignature(sig);
-    try {
-      localStorage.setItem('zeno_signature', sig);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleChangeReadingPaneLayout = (layout: ReadingPaneLayout) => {
-    setReadingPaneLayout(layout);
-    try {
-      localStorage.setItem('zeno_reading_pane', layout);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleChangeConversationOrder = (order: ConversationOrder) => {
-    setConversationOrder(order);
-    try {
-      localStorage.setItem('zeno_conversation_order', order);
-    } catch {
-      // ignore
-    }
   };
 
   const handleOpenCompose = (initial: ComposeInitialState) => {
@@ -460,6 +561,22 @@ export default function App() {
     setSearchQuery(searchDraft);
   };
 
+  const handleNavResizeMouseDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = preferences.paneWidths.navWidthPx;
+    const onMove = (ev: MouseEvent) => {
+      const nextW = Math.min(200, Math.max(92, Math.round(startW + (ev.clientX - startX))));
+      updatePaneWidths({ navWidthPx: nextW });
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   if (needsAuth || !token) {
     return (
       <>
@@ -467,6 +584,7 @@ export default function App() {
           onSignIn={handleLogin}
           isLoggingIn={isLoggingIn}
           errorMessage={authError}
+          lastUserEmail={getLastSignedInEmail()}
         />
         <OfflineIndicator />
       </>
@@ -505,7 +623,7 @@ export default function App() {
       {/* Top Outlook Header Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white">
         {/* Zone 1: Uploaded Zeno Brand Logo */}
-        <div className="flex shrink-0 items-center whitespace-nowrap">
+        <div className="flex items-center whitespace-nowrap shrink-0">
           <img
             src="/assets/aistudio/Zeno_Mail_d5c66c2d.png"
             alt="Zeno"
@@ -544,7 +662,7 @@ export default function App() {
         </form>
 
         {/* Zone 3: Gemini + PWA Install + Account */}
-        <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => setGeminiOpen((v) => !v)}
@@ -583,6 +701,7 @@ export default function App() {
                   playNotificationChime();
                   notify('Notifiche desktop Windows/macOS attivate.', 'success');
                 } else {
+                  // Enable in-app chime + banner + badge counter so alerts still work everywhere
                   setInAppAlertsEnabled(true);
                   setDesktopNotifOn(true);
                   playNotificationChime();
@@ -634,18 +753,12 @@ export default function App() {
               onClick={() => setProfileMenuOpen((v) => !v)}
               className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              {user?.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={userName}
-                  referrerPolicy="no-referrer"
-                  className="h-7 w-7 rounded-full object-cover"
-                />
-              ) : (
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[#0F6CBD]/10 text-[11px] font-bold text-[#0F6CBD] dark:bg-[#479EF5]/20 dark:text-[#479EF5]">
-                  {userName.slice(0, 2).toUpperCase()}
-                </div>
-              )}
+              <UserAvatar
+                name={userName}
+                email={userEmail}
+                photoUrl={user?.photoURL || undefined}
+                size="sm"
+              />
               <span className="hidden max-w-[140px] truncate md:inline">{userName}</span>
             </button>
 
@@ -681,15 +794,20 @@ export default function App() {
       </header>
 
       {/* Body: Left Outlook App Rail + Active Module */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div
+        className="flex min-h-0 flex-1 overflow-hidden"
+        style={{ '--zeno-nav-w': `${preferences.paneWidths.navWidthPx}px` } as React.CSSProperties}
+      >
         {/* Left Text Navigation Column */}
         <nav
           aria-label="Moduli Workspace"
-          className="flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-28"
+          className="flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
         >
           <div className="flex flex-col gap-1">
             {primaryNavItems.map((item) => {
               const active = activeModule === item.id;
+              const badgeCount =
+                item.id === 'mail' ? unreadCount : item.id === 'chat' ? chatUnreadCount : 0;
               return (
                 <button
                   key={item.id}
@@ -703,9 +821,9 @@ export default function App() {
                   }`}
                 >
                   <span className="truncate">{item.label}</span>
-                  {item.id === 'mail' && unreadCount > 0 && (
+                  {badgeCount > 0 && (
                     <span className="ml-1 font-mono text-[11px] font-bold text-[#0F6CBD] tabular-nums dark:text-[#479EF5]">
-                      {unreadCount > 99 ? '99+' : unreadCount}
+                      {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
                   )}
                 </button>
@@ -749,13 +867,16 @@ export default function App() {
             >
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-full border border-slate-300/80"
-                style={{ backgroundColor: getThemeById(themeId).accent }}
+                style={{
+                  backgroundColor:
+                    preferences.customColors.accent || getThemeById(preferences.themeId).accent,
+                }}
               />
               <span className="truncate">Temi & Font</span>
             </button>
 
             {themeMenuOpen && (
-              <div className="absolute bottom-10 left-24 z-50 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:left-28">
+              <div className="absolute bottom-10 left-full z-50 ml-2 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
                 <div className="flex items-center border-b border-slate-200 bg-slate-50 p-1.5 dark:border-slate-800 dark:bg-slate-950">
                   <button
                     type="button"
@@ -786,13 +907,13 @@ export default function App() {
                 {appearanceTab === 'theme' ? (
                   <div className="zeno-scroll max-h-[60vh] space-y-0.5 overflow-y-auto p-2">
                     {ZENO_THEMES.map((t) => {
-                      const active = themeId === t.id;
+                      const active = preferences.themeId === t.id;
                       return (
                         <button
                           key={t.id}
                           type="button"
                           onClick={() => {
-                            setThemeId(t.id);
+                            updatePreferences({ themeId: t.id });
                             setThemeMenuOpen(false);
                           }}
                           className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
@@ -816,13 +937,13 @@ export default function App() {
                 ) : (
                   <div className="zeno-scroll max-h-[60vh] space-y-0.5 overflow-y-auto p-2">
                     {ZENO_FONTS.map((f) => {
-                      const active = fontId === f.id;
+                      const active = preferences.fontId === f.id;
                       return (
                         <button
                           key={f.id}
                           type="button"
                           onClick={() => {
-                            setFontId(f.id);
+                            updatePreferences({ fontId: f.id });
                             setThemeMenuOpen(false);
                           }}
                           className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
@@ -868,18 +989,42 @@ export default function App() {
           </div>
         </nav>
 
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={handleNavResizeMouseDown}
+          title="Trascina per ridimensionare la barra moduli"
+          className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/35 sm:block"
+        />
+
         {/* Active Module Viewport */}
         <main className="min-w-0 flex-1 overflow-hidden">
           {activeModule === 'mail' && (
             <MailView
               token={token}
               userEmail={userEmail}
+              userName={userName}
+              selfPhotoUrl={user?.photoURL || null}
+              contacts={contacts}
               searchQuery={searchQuery}
-              readingPaneLayout={readingPaneLayout}
-              onChangeReadingPaneLayout={handleChangeReadingPaneLayout}
-              conversationOrder={conversationOrder}
-              onChangeConversationOrder={handleChangeConversationOrder}
-              previewLines={previewLines}
+              readingPaneLayout={preferences.readingPaneLayout}
+              onChangeReadingPaneLayout={(layout) =>
+                updatePreferences({ readingPaneLayout: layout })
+              }
+              conversationOrder={preferences.conversationOrder}
+              onChangeConversationOrder={(order) =>
+                updatePreferences({ conversationOrder: order })
+              }
+              mailViewMode={preferences.mailViewMode}
+              onChangeMailViewMode={(mode) => updatePreferences({ mailViewMode: mode })}
+              autoMarkReadDelaySec={preferences.autoMarkReadDelaySec}
+              paneWidths={preferences.paneWidths}
+              onChangePaneWidths={updatePaneWidths}
+              pinnedGroupEmails={preferences.pinnedGroupEmails}
+              onChangePinnedGroupEmails={(emails) =>
+                updatePreferences({ pinnedGroupEmails: emails })
+              }
+              onThreadMarkedRead={() => void pollInboxUnread()}
               onOpenCompose={handleOpenCompose}
               onScheduleFromEmail={(summary, description, attendees, extra) => {
                 setDraftEventFromMail({
@@ -976,19 +1121,29 @@ export default function App() {
               contacts={contacts}
               userEmail={userEmail}
               userName={userName}
-              onIncomingMessage={(sender, text) => {
-                const osAllowed =
-                  getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled();
-                const inAppAllowed = getInAppAlertsEnabled();
-                if (osAllowed) {
-                  sendDesktopNotification(`Google Chat · ${sender}`, text, () =>
-                    setActiveModule('chat')
-                  );
+              selfPhotoUrl={user?.photoURL || null}
+              unreadBySpace={chatUnreadBySpace}
+              onSpaceRead={(spaceName) => {
+                activeChatSpaceRef.current = spaceName;
+                setChatUnreadBySpace((prev) => {
+                  if (!prev[spaceName]) return prev;
+                  const next = { ...prev };
+                  delete next[spaceName];
+                  return next;
+                });
+              }}
+              sidebarWidthPx={preferences.paneWidths.chatSidebarWidthPx}
+              onChangeSidebarWidthPx={(px) => updatePaneWidths({ chatSidebarWidthPx: px })}
+              onIncomingMessage={(sender, text, spaceName) => {
+                const isViewingSpace =
+                  activeModuleRef.current === 'chat' && activeChatSpaceRef.current === spaceName;
+                if (!isViewingSpace) {
+                  setChatUnreadBySpace((prev) => ({
+                    ...prev,
+                    [spaceName]: (prev[spaceName] || 0) + 1,
+                  }));
                 }
-                if (inAppAllowed) {
-                  playNotificationChime();
-                  notify(`Google Chat · ${sender}: ${text.slice(0, 80)}`, 'success');
-                }
+                triggerChatAlert(sender, text);
               }}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
@@ -1014,6 +1169,7 @@ export default function App() {
           {activeModule === 'pst' && (
             <PstViewer
               token={token}
+              contacts={contacts}
               onForwardViaGmail={(initial) => handleOpenCompose(initial)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
@@ -1060,7 +1216,7 @@ export default function App() {
         open={composeOpen}
         initial={composeInitial}
         token={token}
-        signature={signature}
+        signature={preferences.signature}
         contacts={contacts}
         onClose={() => setComposeOpen(false)}
         onSent={() => setRefreshTrigger((n) => n + 1)}
@@ -1072,20 +1228,9 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        signature={signature}
-        onSaveSignature={handleSaveSignature}
-        readingPaneLayout={readingPaneLayout}
-        onChangeReadingPaneLayout={handleChangeReadingPaneLayout}
-        conversationOrder={conversationOrder}
-        onChangeConversationOrder={handleChangeConversationOrder}
-        previewLines={previewLines}
-        onChangePreviewLines={handleChangePreviewLines}
-        themeId={themeId}
-        onChangeTheme={setThemeId}
-        fontId={fontId}
-        onChangeFont={setFontId}
-        fontScale={fontScale}
-        onChangeFontScale={handleChangeFontScale}
+        userEmail={userEmail}
+        preferences={preferences}
+        onUpdatePreferences={updatePreferences}
       />
 
       {/* Toast Notification */}

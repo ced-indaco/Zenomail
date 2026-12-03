@@ -806,6 +806,22 @@ export interface ChatMembership {
   };
 }
 
+export interface ChatAttachmentMeta {
+  name?: string;
+  contentName?: string;
+  contentType?: string;
+  attachmentDataRef?: {
+    resourceName?: string;
+    attachmentUploadToken?: string;
+  };
+  driveDataRef?: {
+    driveFileId?: string;
+  };
+  thumbnailUri?: string;
+  downloadUri?: string;
+  source?: string;
+}
+
 export interface ChatMessage {
   name: string;
   text?: string;
@@ -815,6 +831,15 @@ export interface ChatMessage {
     name?: string;
     displayName?: string;
     type?: string;
+  };
+  attachment?: ChatAttachmentMeta[];
+}
+
+export interface UploadedChatAttachment {
+  contentName: string;
+  contentType: string;
+  attachmentDataRef: {
+    attachmentUploadToken: string;
   };
 }
 
@@ -961,9 +986,13 @@ export async function setupGroupChatSpace(
   return (await res.json()) as ChatSpace;
 }
 
-export async function listChatMessages(token: string, spaceName: string): Promise<ChatMessage[]> {
+export async function listChatMessages(
+  token: string,
+  spaceName: string,
+  pageSize = 60
+): Promise<ChatMessage[]> {
   const res = await fetch(
-    `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=60&orderBy=createTime desc`,
+    `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=${pageSize}&orderBy=createTime desc`,
     {
       headers: { Authorization: `Bearer ${token}` },
     }
@@ -976,18 +1005,94 @@ export async function listChatMessages(token: string, spaceName: string): Promis
   return (data.messages || []).reverse();
 }
 
+export async function uploadChatAttachment(
+  token: string,
+  spaceName: string,
+  blob: Blob,
+  filename: string,
+  mimeType: string
+): Promise<UploadedChatAttachment> {
+  const boundary = `zeno_chat_att_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const safeName = filename || 'allegato.bin';
+  const safeMime = mimeType || 'application/octet-stream';
+  const metaPart =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify({ filename: safeName })}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${safeMime}\r\n\r\n`;
+  const endPart = `\r\n--${boundary}--`;
+
+  const body = new Blob([metaPart, blob, endPart], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const res = await fetch(
+    `https://chat.googleapis.com/upload/v1/${spaceName}/attachments:upload?uploadType=multipart`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  const data = (await res.json()) as {
+    attachmentDataRef?: { attachmentUploadToken?: string };
+  };
+  const uploadToken = data.attachmentDataRef?.attachmentUploadToken;
+  if (!uploadToken) {
+    throw new Error('Risposta upload Google Chat priva di token allegato.');
+  }
+  return {
+    contentName: safeName,
+    contentType: safeMime,
+    attachmentDataRef: { attachmentUploadToken: uploadToken },
+  };
+}
+
+export async function fetchChatMediaBlob(
+  token: string,
+  resourceName: string
+): Promise<Blob> {
+  const cleanRes = resourceName.replace(/^\/+/, '');
+  const res = await fetch(
+    `https://chat.googleapis.com/v1/media/${cleanRes}?alt=media`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Impossibile scaricare media Google Chat (${res.status}).`);
+  }
+  return res.blob();
+}
+
 export async function sendChatMessage(
   token: string,
   spaceName: string,
-  text: string
+  text: string,
+  attachments?: UploadedChatAttachment[]
 ): Promise<ChatMessage> {
+  const payload: Record<string, unknown> = {};
+  if (text.trim()) {
+    payload.text = text;
+  }
+  if (attachments && attachments.length > 0) {
+    payload.attachment = attachments;
+  }
   const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(payload),
   });
   if (res.status === 401) throw new WorkspaceAuthError();
   if (!res.ok) {

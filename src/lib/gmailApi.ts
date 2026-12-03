@@ -51,6 +51,21 @@ export interface ParsedMessage {
   isUnread: boolean;
   isStarred: boolean;
   isDraft: boolean;
+  listId?: string;
+  listPost?: string;
+  xGoogleGroupId?: string;
+  deliveredTo?: string;
+}
+
+export type GmailCategory = 'primary' | 'promotions' | 'social' | 'updates' | 'forums';
+
+export interface DiscoveredGroup {
+  key: string;
+  name: string;
+  email: string;
+  listId?: string;
+  query: string;
+  messageCount: number;
 }
 
 export interface ThreadSummary {
@@ -390,6 +405,70 @@ export function parseGmailMessage(
     isUnread: labelIds.includes('UNREAD'),
     isStarred: labelIds.includes('STARRED'),
     isDraft: labelIds.includes('DRAFT'),
+    listId: headers['list-id'] || '',
+    listPost: headers['list-post'] || '',
+    xGoogleGroupId: headers['x-google-group-id'] || '',
+    deliveredTo: headers['delivered-to'] || '',
+  };
+}
+
+export function extractGroupInfoFromMessage(
+  msg: ParsedMessage
+): { key: string; name: string; email: string; listId?: string; query: string } | null {
+  const listIdRaw = (msg.listId || '').trim();
+  const listPostRaw = (msg.listPost || '').trim();
+  const xGroupId = (msg.xGoogleGroupId || '').trim();
+  if (!listIdRaw && !xGroupId && !listPostRaw) return null;
+
+  let email = '';
+  const postMatch = listPostRaw.match(/<mailto:([^>\s]+@[^>\s]+)>/i);
+  if (postMatch) {
+    email = postMatch[1].trim().toLowerCase();
+  }
+
+  let listId = '';
+  let labelName = '';
+  if (listIdRaw) {
+    const lidMatch = listIdRaw.match(/^(.*?)<([^>]+)>$/);
+    if (lidMatch) {
+      labelName = lidMatch[1].replace(/^["']|["']$/g, '').trim();
+      listId = lidMatch[2].trim();
+    } else {
+      listId = listIdRaw.replace(/[<>]/g, '').trim();
+    }
+  }
+
+  if (!email && listId) {
+    // Convert List-Id like "amministrazione.gruppoks.it" or "team.googlegroups.com"
+    const cleanLid = listId.replace(/\.googlegroups\.com$/i, '@googlegroups.com');
+    if (cleanLid.includes('@')) {
+      email = cleanLid.toLowerCase();
+    } else if (listId.includes('.')) {
+      const dotIdx = listId.indexOf('.');
+      email = `${listId.slice(0, dotIdx)}@${listId.slice(dotIdx + 1)}`.toLowerCase();
+    }
+  }
+
+  const display =
+    labelName ||
+    (email ? email.split('@')[0].replace(/[._-]+/g, ' ') : listId || `Gruppo ${xGroupId}`);
+  const prettyName = display
+    ? display.replace(/\b\w/g, (ch) => ch.toUpperCase())
+    : email || listId;
+
+  const key = (email || listId || xGroupId).toLowerCase();
+  const query = listId
+    ? `list:${listId}`
+    : email
+    ? `to:${email} OR cc:${email} OR deliveredto:${email}`
+    : 'list:*';
+
+  return {
+    key,
+    name: prettyName,
+    email,
+    listId: listId || undefined,
+    query,
   };
 }
 
@@ -485,7 +564,7 @@ export async function listThreads(
   }
 
   const metadataHeadersQuery =
-    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References';
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
 
   const mapped = await runWithConcurrency(rawThreads, 2, async (t) => {
     try {
@@ -590,6 +669,26 @@ export async function downloadAttachment(
   return base64UrlToBlob(res.data || '', attachment.mimeType);
 }
 
+export async function downloadAttachmentBytes(
+  token: string,
+  messageId: string,
+  attachment: EmailAttachment
+): Promise<Uint8Array> {
+  const res = await gmailFetch<{ data: string }>(
+    token,
+    `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachment.attachmentId)}`
+  );
+  const base64 = (res.data || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = base64.length % 4;
+  const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export interface ComposePayload {
   to: string;
   cc?: string;
@@ -602,8 +701,45 @@ export interface ComposePayload {
   attachments?: OutgoingAttachment[];
 }
 
+interface InlineCidImage {
+  cid: string;
+  mimeType: string;
+  base64Data: string;
+  filename: string;
+}
+
+function extractInlineCidImages(html: string): {
+  htmlWithCids: string;
+  inlineImages: InlineCidImage[];
+} {
+  const inlineImages: InlineCidImage[] = [];
+  const dataUriRegex = /src=(["'])(data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=\r\n]+))\1/gi;
+
+  const htmlWithCids = html.replace(
+    dataUriRegex,
+    (_full, quote: string, _dataUrl: string, mimeRaw: string, b64Raw: string) => {
+      const idx = inlineImages.length;
+      const mimeType = mimeRaw.toLowerCase() === 'image/jpg' ? 'image/jpeg' : mimeRaw.toLowerCase();
+      const ext = mimeType.split('/')[1] || 'png';
+      const cid = `zeno-inline-${Date.now()}-${idx}@zeno.local`;
+      inlineImages.push({
+        cid,
+        mimeType,
+        base64Data: b64Raw.replace(/\s+/g, ''),
+        filename: `inline-${idx + 1}.${ext}`,
+      });
+      return `src=${quote}cid:${cid}${quote}`;
+    }
+  );
+
+  return { htmlWithCids, inlineImages };
+}
+
 function buildMimeMessage(payload: ComposePayload): string {
-  const boundaryMixed = `----=_ZenoMixed_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const rand = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const boundaryMixed = `----=_ZenoMixed_${rand}`;
+  const boundaryRelated = `----=_ZenoRelated_${rand}`;
+
   const lines: string[] = [
     `MIME-Version: 1.0`,
     `To: ${payload.to}`,
@@ -614,24 +750,71 @@ function buildMimeMessage(payload: ComposePayload): string {
   if (payload.inReplyTo) lines.push(`In-Reply-To: ${payload.inReplyTo}`);
   if (payload.references) lines.push(`References: ${payload.references}`);
 
-  const hasAttachments = payload.attachments && payload.attachments.length > 0;
-  if (!hasAttachments) {
+  const { htmlWithCids, inlineImages } = extractInlineCidImages(payload.htmlBody || '');
+  const hasAttachments = Boolean(payload.attachments && payload.attachments.length > 0);
+  const hasInline = inlineImages.length > 0;
+
+  if (!hasAttachments && !hasInline) {
     lines.push(`Content-Type: text/html; charset="UTF-8"`);
     lines.push(`Content-Transfer-Encoding: base64`);
     lines.push('');
-    lines.push(toStandardBase64(payload.htmlBody));
+    lines.push(toStandardBase64(htmlWithCids));
+  } else if (!hasAttachments && hasInline) {
+    lines.push(`Content-Type: multipart/related; boundary="${boundaryRelated}"`);
+    lines.push('');
+    lines.push(`--${boundaryRelated}`);
+    lines.push(`Content-Type: text/html; charset="UTF-8"`);
+    lines.push(`Content-Transfer-Encoding: base64`);
+    lines.push('');
+    lines.push(toStandardBase64(htmlWithCids));
+
+    for (const img of inlineImages) {
+      lines.push(`--${boundaryRelated}`);
+      lines.push(`Content-Type: ${img.mimeType}; name="${img.filename}"`);
+      lines.push(`Content-ID: <${img.cid}>`);
+      lines.push(`Content-Disposition: inline; filename="${img.filename}"`);
+      lines.push(`Content-Transfer-Encoding: base64`);
+      lines.push('');
+      lines.push(img.base64Data);
+    }
+    lines.push(`--${boundaryRelated}--`);
   } else {
     lines.push(`Content-Type: multipart/mixed; boundary="${boundaryMixed}"`);
     lines.push('');
-    lines.push(`--${boundaryMixed}`);
-    lines.push(`Content-Type: text/html; charset="UTF-8"`);
-    lines.push(`Content-Transfer-Encoding: base64`);
-    lines.push('');
-    lines.push(toStandardBase64(payload.htmlBody));
+
+    if (hasInline) {
+      lines.push(`--${boundaryMixed}`);
+      lines.push(`Content-Type: multipart/related; boundary="${boundaryRelated}"`);
+      lines.push('');
+      lines.push(`--${boundaryRelated}`);
+      lines.push(`Content-Type: text/html; charset="UTF-8"`);
+      lines.push(`Content-Transfer-Encoding: base64`);
+      lines.push('');
+      lines.push(toStandardBase64(htmlWithCids));
+
+      for (const img of inlineImages) {
+        lines.push(`--${boundaryRelated}`);
+        lines.push(`Content-Type: ${img.mimeType}; name="${img.filename}"`);
+        lines.push(`Content-ID: <${img.cid}>`);
+        lines.push(`Content-Disposition: inline; filename="${img.filename}"`);
+        lines.push(`Content-Transfer-Encoding: base64`);
+        lines.push('');
+        lines.push(img.base64Data);
+      }
+      lines.push(`--${boundaryRelated}--`);
+    } else {
+      lines.push(`--${boundaryMixed}`);
+      lines.push(`Content-Type: text/html; charset="UTF-8"`);
+      lines.push(`Content-Transfer-Encoding: base64`);
+      lines.push('');
+      lines.push(toStandardBase64(htmlWithCids));
+    }
 
     for (const att of payload.attachments!) {
       lines.push(`--${boundaryMixed}`);
-      lines.push(`Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${encodeUtf8Header(att.filename)}"`);
+      lines.push(
+        `Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${encodeUtf8Header(att.filename)}"`
+      );
       lines.push(`Content-Disposition: attachment; filename="${encodeUtf8Header(att.filename)}"`);
       lines.push(`Content-Transfer-Encoding: base64`);
       lines.push('');

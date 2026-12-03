@@ -26,6 +26,7 @@ import {
   WorkspaceContact,
 } from '../lib/workspaceApis';
 import { ConfirmDialog } from './ConfirmDialog';
+import { UserAvatar } from './UserAvatar';
 
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward';
@@ -120,12 +121,38 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       ? textToSafeParagraphsHtml(initial.initialBodyText)
       : '<p><br></p>';
 
-    const sigHtml = signature
-      ? `<br><br><div data-zeno-sig="1" style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${signature
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/\n/g, '<br>')}</div>`
-      : '';
+    const sigHtml = (() => {
+      if (!signature || !signature.trim()) return '';
+      const hasHtmlTags = /<[a-z][\s\S]*>/i.test(signature);
+      const rawSig = hasHtmlTags
+        ? DOMPurify.sanitize(signature, {
+            ALLOWED_TAGS: [
+              'a',
+              'b',
+              'strong',
+              'i',
+              'em',
+              'u',
+              'br',
+              'p',
+              'div',
+              'span',
+              'img',
+              'ul',
+              'ol',
+              'li',
+            ],
+            ALLOWED_ATTR: ['href', 'target', 'rel', 'src', 'alt', 'width', 'height', 'style'],
+            ALLOW_DATA_ATTR: false,
+            ALLOWED_URI_REGEXP:
+              /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+          })
+        : signature
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/\n/g, '<br>');
+      return `<br><br><div data-zeno-sig="1" style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${rawSig}</div>`;
+    })();
     const sanitizedQuote = initial.quotedHtml
       ? DOMPurify.sanitize(initial.quotedHtml, {
           USE_PROFILES: { html: true },
@@ -633,11 +660,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                     }}
                     className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-sky-50 dark:hover:bg-slate-700"
                   >
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                        {c.name}
-                      </p>
-                      <p className="truncate text-slate-500 dark:text-slate-400">{c.email}</p>
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <UserAvatar
+                        name={c.name}
+                        email={c.email}
+                        photoUrl={c.photoUrl}
+                        contacts={contacts}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                          {c.name}
+                        </p>
+                        <p className="truncate text-slate-500 dark:text-slate-400">{c.email}</p>
+                      </div>
                     </div>
                     <span className="ml-3 shrink-0 text-[11px] text-slate-400">
                       {c.source === 'directory' ? 'Directory aziendale' : 'Contatti'}

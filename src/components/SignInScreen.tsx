@@ -6,12 +6,14 @@ interface SignInScreenProps {
   onSignIn: () => void;
   isLoggingIn: boolean;
   errorMessage?: string | null;
+  lastUserEmail?: string;
 }
 
 export const SignInScreen: React.FC<SignInScreenProps> = ({
   onSignIn,
   isLoggingIn,
   errorMessage,
+  lastUserEmail,
 }) => {
   return (
     <div className="flex min-h-screen flex-col bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
@@ -119,6 +121,13 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
               {errorMessage && (
                 <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
                   {errorMessage}
+                </div>
+              )}
+
+              {lastUserEmail && (
+                <div className="mt-4 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
+                  Ultimo accesso salvato: <strong>{lastUserEmail}</strong> — le tue personalizzazioni
+                  (temi, colori, firma, larghezze e vista posta) verranno ripristinate automaticamente.
                 </div>
               )}
 

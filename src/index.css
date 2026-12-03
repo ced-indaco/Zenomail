@@ -176,8 +176,18 @@
 .bg-\[\#F5F7FA\] {
   background-color: var(--zeno-canvas);
 }
-.bg-\[\#EEF2F6\] {
+.bg-\[\#EEF2F6\],
+.bg-\[\#F8FAFC\] {
   background-color: var(--zeno-rail);
+}
+html:not(.dark) .bg-white:not([data-email-paper="1"]) {
+  background-color: var(--zeno-surface);
+}
+html:not(.dark) .border-slate-200,
+html:not(.dark) .border-slate-100,
+html:not(.dark) .divide-slate-200 > :not(:last-child),
+html:not(.dark) .divide-slate-100 > :not(:last-child) {
+  border-color: var(--zeno-border);
 }
 .bg-sky-50,
 .bg-sky-50\/70,
@@ -192,14 +202,17 @@
 .dark .dark\:bg-slate-950 {
   background-color: var(--zeno-rail);
 }
-.dark .dark\:bg-slate-900 {
+.dark .dark\:bg-slate-900,
+.dark .dark\:bg-slate-900\/80 {
   background-color: var(--zeno-surface);
 }
 .dark .dark\:bg-slate-800 {
   background-color: var(--zeno-elevated);
 }
 .dark .dark\:border-slate-800,
-.dark .dark\:border-slate-700 {
+.dark .dark\:border-slate-700,
+.dark .dark\:divide-slate-800 > :not(:last-child),
+.dark .dark\:divide-slate-700 > :not(:last-child) {
   border-color: var(--zeno-border);
 }
 .dark .dark\:text-\[\#479EF5\] {
