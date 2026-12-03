@@ -1,6 +1,6 @@
 {
   "name": "Zeno Mail",
   "description": "Client di posta elettronica aziendale in stile Outlook integrato con Google Workspace (Gmail, Calendar, Contacts e Tasks), installabile come PWA.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

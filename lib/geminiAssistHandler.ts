@@ -160,3 +160,83 @@ export async function handleGeminiAssistRequest(
     return { status, payload: { error: msg } };
   }
 }
+
+export interface GeminiChatBody {
+  prompt?: string;
+  contents?: unknown;
+  systemInstruction?: string | { parts?: { text?: string }[] };
+  generationConfig?: { responseMimeType?: string };
+  model?: string;
+}
+
+const ALLOWED_SERVER_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-transcribe',
+]);
+
+export async function handleGeminiChatRequest(
+  body: GeminiChatBody | null | undefined
+): Promise<{ status: number; payload: { text?: string; modelUsed?: string; error?: string } }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      status: 503,
+      payload: {
+        error:
+          'Chiave Gemini API non configurata sul server. Verifica la variabile GEMINI_API_KEY nelle impostazioni ambiente (Settings > Secrets su AI Studio o Environment Variables su Vercel).',
+      },
+    };
+  }
+
+  const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+  const formattedContents = body?.contents || (prompt ? prompt : null);
+  if (!formattedContents) {
+    return {
+      status: 400,
+      payload: { error: 'Manca il campo "prompt" o "contents".' },
+    };
+  }
+
+  let systemInstruction: string | undefined = undefined;
+  if (typeof body?.systemInstruction === 'string') {
+    systemInstruction = body.systemInstruction;
+  } else if (
+    body?.systemInstruction &&
+    Array.isArray(body.systemInstruction.parts)
+  ) {
+    systemInstruction = body.systemInstruction.parts
+      .map((p) => p?.text || '')
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  const requestedModel =
+    typeof body?.model === 'string' && ALLOWED_SERVER_MODELS.has(body.model)
+      ? body.model
+      : 'gemini-4-hydrogen';
+
+  const responseMimeType =
+    typeof body?.generationConfig?.responseMimeType === 'string'
+      ? body.generationConfig.responseMimeType
+      : undefined;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: requestedModel,
+      contents: formattedContents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+      config: {
+        ...(systemInstruction ? { systemInstruction } : {}),
+        ...(responseMimeType ? { responseMimeType } : {}),
+      },
+    });
+    return {
+      status: 200,
+      payload: { text: response.text || '', modelUsed: requestedModel },
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Errore chiamata Gemini API.';
+    const status = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') ? 429 : 502;
+    return { status, payload: { error: msg } };
+  }
+}

@@ -112,6 +112,10 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
+  const [openThreadRequest, setOpenThreadRequest] = useState<{
+    threadId: string;
+    nonce: number;
+  } | null>(null);
 
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
     loadLocalUserPreferences(getLastSignedInEmail())
@@ -754,10 +758,10 @@ export default function App() {
                 ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
             }`}
-            title="Apri assistente Gemini"
+            title="Parla o scrivi a Zeno per cercare nelle tue email"
           >
             <Sparkles className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span className="hidden sm:inline">Chiedi a Gemini</span>
+            <span className="hidden sm:inline">Chiedi a Zeno</span>
           </button>
 
           {isNotificationSupported() && (
@@ -1134,6 +1138,7 @@ export default function App() {
               refreshTrigger={refreshTrigger}
               scheduledRefreshTick={scheduledRefreshTick}
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
+              openThreadRequest={openThreadRequest}
             />
           )}
 
@@ -1279,6 +1284,7 @@ export default function App() {
         {geminiOpen && (
           <GeminiPanel
             token={token}
+            userName={userName}
             activeModuleLabel={
               [...primaryNavItems, ...toolNavItems].find((item) => item.id === activeModule)?.label ||
               'Workspace'
@@ -1295,6 +1301,10 @@ export default function App() {
                     : '',
                 initialBodyText: text,
               });
+            }}
+            onOpenEmailThread={(threadId) => {
+              setActiveModule('mail');
+              setOpenThreadRequest({ threadId, nonce: Date.now() });
             }}
             onAuthExpired={handleAuthExpired}
             onNotify={notify}

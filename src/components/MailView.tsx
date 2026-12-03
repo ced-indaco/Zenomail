@@ -136,6 +136,7 @@ interface MailViewProps {
   refreshTrigger: number;
   scheduledRefreshTick?: number;
   onScheduledChanged?: () => void;
+  openThreadRequest?: { threadId: string; nonce: number } | null;
 }
 
 type SystemFolderKey =
@@ -236,6 +237,7 @@ export const MailView: React.FC<MailViewProps> = ({
   refreshTrigger,
   scheduledRefreshTick,
   onScheduledChanged,
+  openThreadRequest,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -701,6 +703,46 @@ export const MailView: React.FC<MailViewProps> = ({
       setLoadingThread(false);
     }
   };
+
+  useEffect(() => {
+    if (!openThreadRequest?.threadId || !token) return;
+    const tid = openThreadRequest.threadId;
+    let active = true;
+
+    autoReadCancelledRef.current = null;
+    setOpenedMsgEmail(null);
+    setSelectedThreadId(tid);
+    setThreadSummary(null);
+
+    const cachedFull = threadCacheRef.current.get(tid);
+    if (cachedFull && cachedFull.messages.length > 0) {
+      setActiveThread(cachedFull);
+      setExpandedMessages({ [cachedFull.lastMessage.id]: true });
+      setLoadingThread(false);
+      return;
+    }
+
+    setLoadingThread(true);
+    void (async () => {
+      try {
+        const full = await getThread(token, tid);
+        if (!active) return;
+        threadCacheRef.current.set(full.id, full);
+        setActiveThread(full);
+        if (full.lastMessage) {
+          setExpandedMessages({ [full.lastMessage.id]: true });
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+      } finally {
+        if (active) setLoadingThread(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [openThreadRequest?.nonce, openThreadRequest?.threadId, token, onAuthExpired]);
 
   const handleOpenMsgFile = async (file: File) => {
     const lower = file.name.toLowerCase();

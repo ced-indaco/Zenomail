@@ -14,8 +14,8 @@ export default async function handler(req, res) {
       contents,
       systemInstruction,
       generationConfig,
-      model = 'gemini-3.8-flash',
-      fallbackModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+      model = 'gemini-4-hydrogen',
+      fallbackModels = ['gemini-3.1-flash-lite'],
     } = req.body || {};
 
     const formattedContents =

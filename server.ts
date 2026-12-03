@@ -4,7 +4,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
-import { GeminiAssistBody, handleGeminiAssistRequest } from './lib/geminiAssistHandler.js';
+import {
+  GeminiAssistBody,
+  GeminiChatBody,
+  handleGeminiAssistRequest,
+  handleGeminiChatRequest,
+} from './lib/geminiAssistHandler.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,7 +20,12 @@ const isProduction = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '10mb' }));
+
+  app.post('/api/gemini', async (req, res) => {
+    const result = await handleGeminiChatRequest(req.body as GeminiChatBody);
+    res.status(result.status).json(result.payload);
+  });
 
   app.post('/api/gemini/assist', async (req, res) => {
     const result = await handleGeminiAssistRequest(
