@@ -52,8 +52,10 @@ import {
   DiscoveredGroup,
   downloadAttachment,
   downloadAttachmentBytes,
+  downloadAttachmentStandardBase64,
   EmailAttachment,
   extractGroupInfoFromMessage,
+  findDraftIdByMessageId,
   getThread,
   GmailCategory,
   GmailLabel,
@@ -61,6 +63,7 @@ import {
   listLabels,
   listThreads,
   modifyThreadLabels,
+  OutgoingAttachment,
   ParsedMessage,
   sendDraft,
   sendEmail,
@@ -80,6 +83,7 @@ import {
 import {
   buildImmediateCidMap,
   isAttachmentReferencedInline,
+  replaceCidUrlsInHtml,
   resolveMissingCidImages,
   sanitizeEmailHtmlWithImages,
 } from '../lib/emailImages';
@@ -282,6 +286,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
+  const [draftActionKey, setDraftActionKey] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{
     items: PreviewAttachmentItem[];
     initialIndex: number;
@@ -717,6 +722,7 @@ export const MailView: React.FC<MailViewProps> = ({
     const force = refreshTrigger > 0;
     if (force) {
       folderCacheRef.current.clear();
+      threadCacheRef.current.clear();
     }
     loadFolderThreads(undefined, force);
     return () => {
@@ -1639,6 +1645,161 @@ export const MailView: React.FC<MailViewProps> = ({
       inReplyTo: msg.messageIdHeader,
       references: [msg.referencesHeader, msg.messageIdHeader].filter(Boolean).join(' '),
       initialBodyText,
+    });
+  };
+
+  const handleEditDraft = async (msg: ParsedMessage) => {
+    if (draftActionKey) return;
+    setDraftActionKey(`${msg.id}:edit`);
+    try {
+      const [draftId, cidMap] = await Promise.all([
+        findDraftIdByMessageId(token, msg.id, msg.threadId).catch((err) => {
+          if (err instanceof WorkspaceAuthError) throw err;
+          return null;
+        }),
+        resolveMissingCidImages(token, msg).catch(() => cidMapsByMsgId[msg.id] || {}),
+      ]);
+
+      const nonInlineAttachments = msg.attachments.filter(
+        (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+      );
+      const initialAttachments: OutgoingAttachment[] = [];
+      for (const att of nonInlineAttachments) {
+        try {
+          const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+          initialAttachments.push({
+            filename: att.filename,
+            mimeType: att.mimeType,
+            base64Content,
+          });
+        } catch {
+          // skip unreadable attachment rather than blocking draft editing
+        }
+      }
+
+      const bodyHtml = msg.htmlBody
+        ? replaceCidUrlsInHtml(msg.htmlBody, cidMap, false)
+        : msg.textBody
+        ? `<p>${escapeHtmlText(msg.textBody).replace(/\n/g, '<br>')}</p>`
+        : '<p><br></p>';
+
+      onOpenCompose({
+        mode: 'draft',
+        draftId: draftId || undefined,
+        to: msg.to || '',
+        cc: msg.cc || '',
+        bcc: msg.bcc || '',
+        subject: msg.subject === '(Nessun oggetto)' ? '' : msg.subject,
+        initialBodyHtml: bodyHtml,
+        initialBodyText: msg.textBody || '',
+        threadId: msg.threadId,
+        inReplyTo: msg.messageIdHeader,
+        references: msg.referencesHeader,
+        initialAttachments,
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile aprire la bozza per la modifica.', 'error');
+    } finally {
+      setDraftActionKey(null);
+    }
+  };
+
+  const handleSendDraftNow = (msg: ParsedMessage) => {
+    if (!msg.to || !msg.to.trim()) {
+      onNotify('Aggiungi almeno un destinatario prima di inviare la bozza.', 'error');
+      void handleEditDraft(msg);
+      return;
+    }
+
+    setPendingMutation({
+      title: 'Inviare questa bozza ora?',
+      description: 'La bozza verrà inviata immediatamente tramite il tuo account Google Workspace.',
+      details: [
+        `A: ${msg.to}`,
+        ...(msg.cc ? [`Cc: ${msg.cc}`] : []),
+        `Oggetto: ${msg.subject || '(Nessun oggetto)'}`,
+      ],
+      confirmLabel: 'Invia ora',
+      variant: 'primary',
+      execute: async () => {
+        const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
+        const rollback =
+          activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
+        setPendingMutation(null);
+        try {
+          if (draftId) {
+            await sendDraft(token, draftId);
+          } else {
+            const cidMap = await resolveMissingCidImages(token, msg).catch(
+              () => cidMapsByMsgId[msg.id] || {}
+            );
+            const htmlBody = msg.htmlBody
+              ? replaceCidUrlsInHtml(msg.htmlBody, cidMap, false)
+              : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
+            const nonInline = msg.attachments.filter(
+              (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+            );
+            const attachments: OutgoingAttachment[] = [];
+            for (const att of nonInline) {
+              const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+              attachments.push({
+                filename: att.filename,
+                mimeType: att.mimeType,
+                base64Content,
+              });
+            }
+            await sendEmail(token, {
+              to: msg.to,
+              cc: msg.cc,
+              bcc: msg.bcc,
+              subject: msg.subject,
+              htmlBody,
+              threadId: msg.threadId,
+              inReplyTo: msg.messageIdHeader,
+              references: msg.referencesHeader,
+              attachments,
+            });
+            await trashThread(token, msg.threadId).catch(() => {});
+          }
+          folderCacheRef.current.clear();
+          threadCacheRef.current.delete(msg.threadId);
+          onNotify(`Bozza inviata a ${msg.to}.`, 'success');
+          await refreshAll();
+        } catch (err) {
+          rollback?.();
+          throw err;
+        }
+      },
+    });
+  };
+
+  const handleDeleteDraftNow = (msg: ParsedMessage) => {
+    setPendingMutation({
+      title: 'Eliminare questa bozza?',
+      description: 'La bozza verrà rimossa definitivamente dalle Bozze di Gmail.',
+      details: [`Oggetto: ${msg.subject || '(Nessun oggetto)'}`],
+      confirmLabel: 'Elimina bozza',
+      variant: 'danger',
+      execute: async () => {
+        const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
+        const rollback =
+          activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
+        setPendingMutation(null);
+        try {
+          if (draftId) {
+            await deleteDraft(token, draftId);
+          } else {
+            await trashThread(token, msg.threadId);
+          }
+          folderCacheRef.current.clear();
+          threadCacheRef.current.delete(msg.threadId);
+          onNotify('Bozza eliminata.', 'success');
+        } catch (err) {
+          rollback?.();
+          throw err;
+        }
+      },
     });
   };
 
@@ -3046,6 +3207,42 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        {(() => {
+                          const headerDraftMsg =
+                            activeThread.messages.find((m) => m.isDraft) ||
+                            (activeThread.lastMessage.isDraft || activeFolder === 'DRAFT'
+                              ? activeThread.lastMessage
+                              : null);
+                          if (!headerDraftMsg) return null;
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                disabled={draftActionKey !== null}
+                                onClick={() => handleSendDraftNow(headerDraftMsg)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
+                                title="Invia questa bozza ora"
+                              >
+                                <Send className="h-3.5 w-3.5" />
+                                Invia
+                              </button>
+                              <button
+                                type="button"
+                                disabled={draftActionKey !== null}
+                                onClick={() => void handleEditDraft(headerDraftMsg)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
+                                title="Modifica questa bozza"
+                              >
+                                {draftActionKey === `${headerDraftMsg.id}:edit` ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <PenSquare className="h-3.5 w-3.5" />
+                                )}
+                                Modifica
+                              </button>
+                            </>
+                          );
+                        })()}
                         <button
                           type="button"
                           disabled={summarizingThread}
@@ -3394,6 +3591,43 @@ export const MailView: React.FC<MailViewProps> = ({
                                 </div>
 
                                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                                  {(msg.isDraft ||
+                                    (activeFolder === 'DRAFT' &&
+                                      orderedMessages.length === 1)) && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={draftActionKey !== null}
+                                        onClick={() => handleSendDraftNow(msg)}
+                                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                                      >
+                                        <Send className="h-3.5 w-3.5" />
+                                        Invia
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={draftActionKey !== null}
+                                        onClick={() => void handleEditDraft(msg)}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
+                                      >
+                                        {draftActionKey === `${msg.id}:edit` ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                          <PenSquare className="h-3.5 w-3.5" />
+                                        )}
+                                        Modifica
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={draftActionKey !== null}
+                                        onClick={() => handleDeleteDraftNow(msg)}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                        Elimina bozza
+                                      </button>
+                                    </>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => buildReplyCompose('reply', msg)}

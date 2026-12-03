@@ -18,7 +18,16 @@ import {
   Underline,
   X,
 } from 'lucide-react';
-import { ComposePayload, OutgoingAttachment, saveDraft, sendEmail, WorkspaceAuthError } from '../lib/gmailApi';
+import {
+  ComposePayload,
+  deleteDraft,
+  OutgoingAttachment,
+  saveDraft,
+  sendEmail,
+  updateDraft,
+  WorkspaceAuthError,
+} from '../lib/gmailApi';
+import { sanitizeEmailHtmlWithImages } from '../lib/emailImages';
 import { addScheduledSend } from '../lib/scheduledSend';
 import { askGeminiAssist } from '../lib/geminiClient';
 import {
@@ -31,11 +40,14 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { UserAvatar } from './UserAvatar';
 
 export interface ComposeInitialState {
-  mode: 'new' | 'reply' | 'replyAll' | 'forward';
+  mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
+  draftId?: string;
   to: string;
   cc?: string;
+  bcc?: string;
   subject: string;
   quotedHtml?: string;
+  initialBodyHtml?: string;
   threadId?: string;
   inReplyTo?: string;
   references?: string;
@@ -78,6 +90,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
   const [isExpanded, setIsExpanded] = useState(false);
   const [activeField, setActiveField] = useState<'to' | 'cc' | 'bcc' | null>(null);
+  const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
   const [confirmAction, setConfirmAction] = useState<'send' | 'draft' | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -117,10 +130,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   useEffect(() => {
     if (!open || !initial) return;
+    setActiveDraftId(initial.draftId);
     setTo(initial.to || '');
     setCc(initial.cc || '');
-    setBcc('');
-    setShowCcBcc(Boolean(initial.cc));
+    setBcc(initial.bcc || '');
+    setShowCcBcc(Boolean(initial.cc || initial.bcc));
     setSubject(initial.subject || '');
     setAttachments(initial.initialAttachments || []);
     setDrivePickerOpen(false);
@@ -135,6 +149,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setScheduleTime('08:30');
     setGeminiPrompt('');
     setGeminiPreview('');
+
+    if (initial.mode === 'draft' && initial.initialBodyHtml !== undefined) {
+      const sanitizedDraftHtml = initial.initialBodyHtml
+        ? sanitizeEmailHtmlWithImages(initial.initialBodyHtml)
+        : initial.initialBodyText
+        ? textToSafeParagraphsHtml(initial.initialBodyText)
+        : '<p><br></p>';
+      if (editorRef.current) {
+        editorRef.current.innerHTML = sanitizedDraftHtml || '<p><br></p>';
+      }
+      return;
+    }
 
     const bodyHtml = initial.initialBodyText
       ? textToSafeParagraphsHtml(initial.initialBodyText)
@@ -173,10 +199,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       return `<br><br><div data-zeno-sig="1" style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${rawSig}</div>`;
     })();
     const sanitizedQuote = initial.quotedHtml
-      ? DOMPurify.sanitize(initial.quotedHtml, {
-          USE_PROFILES: { html: true },
-          FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
-        })
+      ? sanitizeEmailHtmlWithImages(initial.quotedHtml)
       : '';
     const quoteBlock = sanitizedQuote ? `<br><br><div data-zeno-quote="1">${sanitizedQuote}</div>` : '';
 
@@ -310,35 +333,41 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const handleConfirmedSubmit = async () => {
     if (!confirmAction) return;
     const htmlBody = editorRef.current?.innerHTML || '';
+    const payload: ComposePayload = {
+      to: to.trim().replace(/,\s*$/, ''),
+      cc: cc.trim().replace(/,\s*$/, ''),
+      bcc: bcc.trim().replace(/,\s*$/, ''),
+      subject: subject.trim() || '(Nessun oggetto)',
+      htmlBody,
+      threadId: initial.threadId,
+      inReplyTo: initial.inReplyTo,
+      references: initial.references,
+      attachments,
+    };
+
     setSubmitting(true);
     try {
       if (confirmAction === 'send') {
-        await sendEmail(token, {
-          to: to.trim().replace(/,\s*$/, ''),
-          cc: cc.trim().replace(/,\s*$/, ''),
-          bcc: bcc.trim().replace(/,\s*$/, ''),
-          subject: subject.trim() || '(Nessun oggetto)',
-          htmlBody,
-          threadId: initial.threadId,
-          inReplyTo: initial.inReplyTo,
-          references: initial.references,
-          attachments,
-        });
+        await sendEmail(token, payload);
+        if (activeDraftId) {
+          await deleteDraft(token, activeDraftId).catch(() => {
+            // ignore if draft was already removed
+          });
+        }
         onNotify('Email inviata tramite Google Workspace.', 'success');
         setConfirmAction(null);
         onSent();
         onClose();
       } else {
-        await saveDraft(token, {
-          to: to.trim().replace(/,\s*$/, ''),
-          cc: cc.trim().replace(/,\s*$/, ''),
-          bcc: bcc.trim().replace(/,\s*$/, ''),
-          subject: subject.trim() || '(Nessun oggetto)',
-          htmlBody,
-          threadId: initial.threadId,
-          attachments,
-        });
-        onNotify('Bozza salvata su Gmail.', 'success');
+        if (activeDraftId) {
+          const updated = await updateDraft(token, activeDraftId, payload);
+          setActiveDraftId(updated.id || activeDraftId);
+          onNotify('Bozza aggiornata su Gmail.', 'success');
+        } else {
+          const saved = await saveDraft(token, payload);
+          setActiveDraftId(saved.id);
+          onNotify('Bozza salvata su Gmail.', 'success');
+        }
         setConfirmAction(null);
         onSent();
       }
@@ -403,11 +432,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
     setScheduling(true);
     try {
-      const saved = await saveDraft(token, payload);
+      const saved = activeDraftId
+        ? await updateDraft(token, activeDraftId, payload)
+        : await saveDraft(token, payload);
       addScheduledSend(userEmail || 'default', {
         id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         userEmail: (userEmail || 'default').toLowerCase(),
-        draftId: saved.id,
+        draftId: saved.id || activeDraftId || '',
         to: payload.to,
         subject: payload.subject,
         scheduledAt: targetMs,
@@ -437,7 +468,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   };
 
   const modalTitle =
-    initial.mode === 'reply'
+    initial.mode === 'draft' || activeDraftId
+      ? 'Modifica bozza'
+      : initial.mode === 'reply'
       ? 'Rispondi'
       : initial.mode === 'replyAll'
       ? 'Rispondi a tutti'

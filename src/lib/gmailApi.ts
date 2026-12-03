@@ -42,6 +42,7 @@ export interface ParsedMessage {
   fromEmail: string;
   to: string;
   cc: string;
+  bcc?: string;
   subject: string;
   dateStr: string;
   messageIdHeader: string;
@@ -401,6 +402,7 @@ export function parseGmailMessage(
     fromEmail,
     to: headers['to'] || '',
     cc: headers['cc'] || '',
+    bcc: headers['bcc'] || '',
     subject: headers['subject'] || '(Nessun oggetto)',
     dateStr: headers['date'] || '',
     messageIdHeader: headers['message-id'] || '',
@@ -1029,6 +1031,57 @@ export async function saveDraft(token: string, payload: ComposePayload): Promise
   });
 }
 
+export async function updateDraft(
+  token: string,
+  draftId: string,
+  payload: ComposePayload
+): Promise<{ id: string }> {
+  const mime = buildMimeMessage(payload);
+  const raw = encodeBase64Url(mime);
+  return gmailFetch<{ id: string }>(token, `/drafts/${encodeURIComponent(draftId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      message: {
+        raw,
+        ...(payload.threadId ? { threadId: payload.threadId } : {}),
+      },
+    }),
+  });
+}
+
+export async function findDraftIdByMessageId(
+  token: string,
+  messageId: string,
+  threadId?: string
+): Promise<string | null> {
+  let pageToken: string | undefined;
+  let threadMatchFallback: string | null = null;
+
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({ maxResults: '100' });
+    if (pageToken) params.set('pageToken', pageToken);
+    const res = await gmailFetch<{
+      drafts?: { id: string; message?: { id?: string; threadId?: string } }[];
+      nextPageToken?: string;
+    }>(token, `/drafts?${params.toString()}`);
+
+    const list = res.drafts || [];
+    for (const d of list) {
+      if (d.message?.id === messageId) {
+        return d.id;
+      }
+      if (!threadMatchFallback && threadId && d.message?.threadId === threadId) {
+        threadMatchFallback = d.id;
+      }
+    }
+
+    if (!res.nextPageToken) break;
+    pageToken = res.nextPageToken;
+  }
+
+  return threadMatchFallback;
+}
+
 export async function sendDraft(token: string, draftId: string): Promise<void> {
   cachedLabelsByToken = null;
   await gmailFetch(token, '/drafts/send', {
@@ -1042,6 +1095,25 @@ export async function deleteDraft(token: string, draftId: string): Promise<void>
   await gmailFetch(token, `/drafts/${encodeURIComponent(draftId)}`, {
     method: 'DELETE',
   });
+}
+
+export async function downloadAttachmentStandardBase64(
+  token: string,
+  messageId: string,
+  attachment: EmailAttachment
+): Promise<string> {
+  if (attachment.inlineBase64Data) {
+    const std = attachment.inlineBase64Data.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = std.length % 4;
+    return pad ? std + '='.repeat(4 - pad) : std;
+  }
+  const res = await gmailFetch<{ data: string }>(
+    token,
+    `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachment.attachmentId)}`
+  );
+  const std = (res.data || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = std.length % 4;
+  return pad ? std + '='.repeat(4 - pad) : std;
 }
 
 export async function getInboxStatus(token: string): Promise<{ unreadCount: number }> {
