@@ -39,9 +39,26 @@ async function startServer() {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
+      plugins: disableHmr
+        ? [
+            {
+              name: 'disable-hmr-client-ws',
+              enforce: 'post',
+              transform(code, id) {
+                if (id.replace(/\\/g, '/').endsWith('/vite/dist/client/client.mjs')) {
+                  return code.replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* HMR disabled: WebSocket connection skipped */'
+                  );
+                }
+              },
+            },
+          ]
+        : [],
       server: {
         middlewareMode: true,
         hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
         watch: disableHmr ? null : {},
       },
       appType: 'spa',

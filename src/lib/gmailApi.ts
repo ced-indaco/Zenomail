@@ -26,6 +26,7 @@ export interface EmailAttachment {
   size: number;
   partId?: string;
   contentId?: string;
+  contentLocation?: string;
   inlineBase64Data?: string;
   isInline?: boolean;
 }
@@ -320,7 +321,10 @@ function walkParts(
   if (!part) return;
   const mime = (part.mimeType || '').toLowerCase();
   const headers = extractHeaders(part.headers);
-  const contentId = headers['content-id']?.replace(/^<|>$/g, '').trim();
+  const contentId = (headers['content-id'] || headers['x-attachment-id'])
+    ?.replace(/^<|>$/g, '')
+    .trim();
+  const contentLocation = headers['content-location']?.trim();
   const disposition = (headers['content-disposition'] || '').toLowerCase();
 
   const hasAttachmentId = Boolean(part.body?.attachmentId);
@@ -348,6 +352,7 @@ function walkParts(
       : `allegato-${part.partId || acc.attachments.length + 1}.${ext}`;
     const isInline =
       Boolean(contentId) ||
+      Boolean(contentLocation) ||
       disposition.includes('inline') ||
       (!part.filename && mime.startsWith('image/'));
 
@@ -358,6 +363,7 @@ function walkParts(
       size: part.body?.size || (part.body?.data ? Math.round((part.body.data.length * 3) / 4) : 0),
       partId: part.partId,
       contentId,
+      contentLocation,
       inlineBase64Data: !hasAttachmentId && hasInlineData ? part.body!.data : undefined,
       isInline,
     });
@@ -539,10 +545,108 @@ export interface ListThreadsOptions {
   signal?: AbortSignal;
 }
 
+interface BatchThreadMeta {
+  id: string;
+  historyId?: string;
+  messages?: RawGmailMessage[];
+}
+
+async function batchGetThreadsMetadata(
+  token: string,
+  threadIds: string[],
+  metadataHeadersQuery: string,
+  signal?: AbortSignal
+): Promise<Map<string, BatchThreadMeta>> {
+  const results = new Map<string, BatchThreadMeta>();
+  if (threadIds.length === 0) return results;
+
+  const boundary = `zeno_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const bodyLines: string[] = [];
+
+  for (let i = 0; i < threadIds.length; i++) {
+    const tid = threadIds[i];
+    bodyLines.push(`--${boundary}`);
+    bodyLines.push('Content-Type: application/http');
+    bodyLines.push(`Content-ID: <item-${i}>`);
+    bodyLines.push('');
+    bodyLines.push(
+      `GET /gmail/v1/users/me/threads/${encodeURIComponent(tid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
+    );
+    bodyLines.push('');
+  }
+  bodyLines.push(`--${boundary}--`);
+
+  const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/mixed; boundary=${boundary}`,
+    },
+    body: bodyLines.join('\r\n'),
+  });
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+  if (!res.ok) {
+    throw new Error(`Gmail batch error (${res.status})`);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
+  if (!boundaryMatch) {
+    throw new Error('Risposta batch non valida.');
+  }
+  const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
+  const rawText = await res.text();
+  const parts = rawText.split(`--${respBoundary}`);
+
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '--') continue;
+
+    // Inner HTTP response starts after the outer MIME headers (first blank line)
+    const outerSplit = trimmed.split(/\r?\n\r?\n/);
+    if (outerSplit.length < 2) continue;
+
+    const httpPart = outerSplit.slice(1).join('\r\n\r\n');
+    const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
+    if (innerBlankIdx < 0) continue;
+
+    const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
+    const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
+
+    const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
+    const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
+    const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
+    if (statusCode === 401) {
+      throw new WorkspaceAuthError();
+    }
+    if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+
+    try {
+      const parsed = JSON.parse(httpBodyBlock) as BatchThreadMeta;
+      if (parsed?.id) {
+        results.set(parsed.id, parsed);
+      }
+    } catch {
+      // skip malformed batch entry; fallback will pick it up
+    }
+  }
+
+  return results;
+}
+
 export async function listThreads(
   token: string,
   options: ListThreadsOptions = {}
-): Promise<{ threads: ThreadSummary[]; nextPageToken?: string; resultSizeEstimate?: number }> {
+): Promise<{
+  threads: ThreadSummary[];
+  nextPageToken?: string;
+  resultSizeEstimate?: number;
+  latestHistoryId?: string;
+}> {
   const params = new URLSearchParams();
   params.set('maxResults', String(options.maxResults ?? 20));
   if (options.pageToken) params.set('pageToken', options.pageToken);
@@ -567,44 +671,103 @@ export async function listThreads(
   const metadataHeadersQuery =
     '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
 
-  const mapped = await runWithConcurrency(rawThreads, 6, async (t) => {
-    try {
-      const meta = await gmailFetch<{
-        id: string;
-        historyId?: string;
-        messages?: RawGmailMessage[];
-      }>(
-        token,
-        `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`,
-        {},
-        { signal: options.signal }
-      );
-      const rawMsgs = meta.messages || [];
-      const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
-      if (parsedMsgs.length === 0) return null;
-      const lastMessage = parsedMsgs[parsedMsgs.length - 1];
-      return {
-        id: meta.id,
-        snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
-        historyId: meta.historyId,
-        messages: [],
-        lastMessage,
-        isUnread: parsedMsgs.some((m) => m.isUnread),
-        isStarred: parsedMsgs.some((m) => m.isStarred),
-        hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
-        messageCount: parsedMsgs.length,
-      } as ThreadSummary;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      return null;
+  const metaById = new Map<string, BatchThreadMeta>();
+  try {
+    const batchMap = await batchGetThreadsMetadata(
+      token,
+      rawThreads.map((t) => t.id),
+      metadataHeadersQuery,
+      options.signal
+    );
+    for (const [k, v] of batchMap.entries()) {
+      metaById.set(k, v);
     }
-  });
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    // Fallback below will fetch missing threads
+  }
+
+  const missingThreads = rawThreads.filter((t) => !metaById.has(t.id));
+  if (missingThreads.length > 0) {
+    await runWithConcurrency(missingThreads, 6, async (t) => {
+      try {
+        const meta = await gmailFetch<BatchThreadMeta>(
+          token,
+          `/threads/${encodeURIComponent(t.id)}?format=metadata${metadataHeadersQuery}`,
+          {},
+          { signal: options.signal }
+        );
+        if (meta?.id) {
+          metaById.set(meta.id, meta);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+      return null;
+    });
+  }
+
+  let latestHistoryId: string | undefined;
+  const threads: ThreadSummary[] = [];
+
+  for (const t of rawThreads) {
+    const meta = metaById.get(t.id);
+    if (!meta) continue;
+    const rawMsgs = meta.messages || [];
+    const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
+    if (parsedMsgs.length === 0) continue;
+    const lastMessage = parsedMsgs[parsedMsgs.length - 1];
+    const hid = meta.historyId || t.historyId;
+    if (hid && (!latestHistoryId || Number(hid) > Number(latestHistoryId))) {
+      latestHistoryId = hid;
+    }
+    threads.push({
+      id: meta.id,
+      snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
+      historyId: hid,
+      messages: [],
+      lastMessage,
+      isUnread: parsedMsgs.some((m) => m.isUnread),
+      isStarred: parsedMsgs.some((m) => m.isStarred),
+      hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
+      messageCount: parsedMsgs.length,
+    });
+  }
 
   return {
-    threads: mapped.filter((item): item is ThreadSummary => item !== null),
+    threads,
     nextPageToken: listRes.nextPageToken,
     resultSizeEstimate: listRes.resultSizeEstimate,
+    latestHistoryId,
   };
+}
+
+export async function hasHistoryUpdatesSince(
+  token: string,
+  startHistoryId: string,
+  signal?: AbortSignal
+): Promise<{ changed: boolean; latestHistoryId?: string }> {
+  try {
+    const res = await gmailFetch<{
+      history?: { id: string }[];
+      historyId?: string;
+    }>(
+      token,
+      `/history?startHistoryId=${encodeURIComponent(startHistoryId)}&maxResults=10`,
+      {},
+      { signal, maxRetries: 0 }
+    );
+    const hasChanges = Array.isArray(res.history) && res.history.length > 0;
+    return {
+      changed: hasChanges,
+      latestHistoryId: res.historyId || startHistoryId,
+    };
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return { changed: true };
+  }
 }
 
 export async function getThread(token: string, threadId: string): Promise<ThreadSummary> {

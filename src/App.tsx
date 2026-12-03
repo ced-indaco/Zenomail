@@ -1135,8 +1135,9 @@ export default function App() {
 
         {/* Active Module Viewport */}
         <main className="min-w-0 flex-1 overflow-hidden">
-          {activeModule === 'mail' && (
+          <div className={activeModule === 'mail' ? 'h-full w-full' : 'hidden'}>
             <MailView
+              isActive={activeModule === 'mail'}
               token={token}
               userEmail={userEmail}
               userName={userName}
@@ -1167,6 +1168,9 @@ export default function App() {
                 updatePreferences({ pinnedGroupEmails: emails })
               }
               onThreadMarkedRead={() => void pollInboxUnread()}
+              onOptimisticUnreadDelta={(delta) =>
+                setUnreadCount((prev) => Math.max(0, prev + delta))
+              }
               onOpenCompose={handleOpenCompose}
               onScheduleFromEmail={(summary, description, attendees, extra) => {
                 setDraftEventFromMail({
@@ -1189,7 +1193,7 @@ export default function App() {
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
               openThreadRequest={openThreadRequest}
             />
-          )}
+          </div>
 
           {activeModule === 'calendar' && (
             <CalendarView
