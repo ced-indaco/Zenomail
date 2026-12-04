@@ -320,19 +320,105 @@ export async function listContacts(token: string): Promise<WorkspaceContact[]> {
 }
 
 export async function listDirectoryPeople(token: string, query = ''): Promise<WorkspaceContact[]> {
-  try {
-    const base = query.trim()
-      ? `https://people.googleapis.com/v1/people:searchDirectoryPeople?query=${encodeURIComponent(query.trim())}&readMask=names,emailAddresses,phoneNumbers,organizations,photos&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=50`
-      : `https://people.googleapis.com/v1/people:listDirectoryPeople?readMask=names,emailAddresses,phoneNumbers,organizations,photos&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=100`;
+  const fetchWithSources = async (sourcesParam: string): Promise<WorkspaceContact[]> => {
+    const collected: WorkspaceContact[] = [];
+    let pageToken = '';
+    for (let page = 0; page < 3; page++) {
+      const base = query.trim()
+        ? `https://people.googleapis.com/v1/people:searchDirectoryPeople?query=${encodeURIComponent(
+            query.trim()
+          )}&readMask=names,emailAddresses,phoneNumbers,organizations,photos&${sourcesParam}&pageSize=50${
+            pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+          }`
+        : `https://people.googleapis.com/v1/people:listDirectoryPeople?readMask=names,emailAddresses,phoneNumbers,organizations,photos&${sourcesParam}&pageSize=500${
+            pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+          }`;
+      const res = await googleApiFetch<{ people?: RawPerson[]; nextPageToken?: string }>(token, base);
+      for (const p of res.people || []) {
+        const mapped = mapRawPerson(p, 'directory');
+        if (mapped) collected.push(mapped);
+      }
+      if (!res.nextPageToken || query.trim()) break;
+      pageToken = res.nextPageToken;
+    }
+    return collected;
+  };
 
-    const res = await googleApiFetch<{ people?: RawPerson[] }>(token, base);
-    return (res.people || [])
-      .map((p) => mapRawPerson(p, 'directory'))
-      .filter((c): c is WorkspaceContact => c !== null);
-  } catch {
-    // Consumer Gmail accounts or restricted domains may return 403/400 on directory API
-    return [];
+  try {
+    return await fetchWithSources(
+      'sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT'
+    );
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    try {
+      return await fetchWithSources('sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE');
+    } catch {
+      // Consumer Gmail accounts or restricted domains may return 403/400 on directory API
+      return [];
+    }
   }
+}
+
+export interface ResolvedChatPerson {
+  userResourceName: string;
+  name?: string;
+  email?: string;
+  photoUrl?: string;
+}
+
+export async function batchGetPeopleByChatUserIds(
+  token: string,
+  chatUserResourceNames: string[]
+): Promise<Record<string, ResolvedChatPerson>> {
+  const ids = Array.from(
+    new Set(
+      chatUserResourceNames
+        .map((u) => u.trim())
+        .filter((u) => /^users\/[A-Za-z0-9._-]+$/.test(u))
+    )
+  );
+  if (ids.length === 0) return {};
+
+  const out: Record<string, ResolvedChatPerson> = {};
+  for (let i = 0; i < ids.length; i += 40) {
+    const chunk = ids.slice(i, i + 40);
+    const params = new URLSearchParams();
+    for (const userRes of chunk) {
+      const personId = userRes.replace(/^users\//, '');
+      params.append('resourceNames', `people/${personId}`);
+    }
+    params.set('personFields', 'names,emailAddresses,photos');
+    try {
+      const res = await googleApiFetch<{
+        responses?: { httpStatusCode?: number; requestedResourceName?: string; person?: RawPerson }[];
+      }>(token, `https://people.googleapis.com/v1/people:batchGet?${params.toString()}`);
+
+      for (const item of res.responses || []) {
+        const person = item.person;
+        if (!person) continue;
+        const rawRes = person.resourceName || item.requestedResourceName || '';
+        const chatUserRes = rawRes.startsWith('people/')
+          ? rawRes.replace(/^people\//, 'users/')
+          : rawRes;
+        if (!chatUserRes) continue;
+        const email = person.emailAddresses?.[0]?.value?.trim();
+        const name = person.names?.[0]?.displayName?.trim();
+        const photoUrl = person.photos?.[0]?.url;
+        if (email || name || photoUrl) {
+          out[chatUserRes] = {
+            userResourceName: chatUserRes,
+            name,
+            email,
+            photoUrl,
+          };
+        }
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) throw err;
+      // Non-fatal fallback if domain restricts batchGet
+    }
+  }
+  return out;
 }
 
 export interface ContactFormPayload {

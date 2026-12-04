@@ -168,6 +168,7 @@ export default function App() {
     Record<string, ZenoPresenceRecord>
   >({});
   const [emailToHashMap, setEmailToHashMap] = useState<Record<string, string>>({});
+  const [discoveredPresenceEmails, setDiscoveredPresenceEmails] = useState<string[]>([]);
   const [presenceTick, setPresenceTick] = useState(0);
 
   const [composeInitial, setComposeInitial] = useState<ComposeInitialState | null>(null);
@@ -816,29 +817,57 @@ export default function App() {
       return;
     }
 
-    const unsubscribe = subscribeDomainPresence(cleanEmail, (domainRecords) => {
-      setPresenceRecordsByHash((prev) => ({
-        ...prev,
-        ...domainRecords,
-      }));
-    });
+    const unsubscribe = subscribeDomainPresence(
+      cleanEmail,
+      (domainRecords) => {
+        setPresenceRecordsByHash((prev) => ({
+          ...prev,
+          ...domainRecords,
+        }));
+      },
+      () => {
+        // Non-blocking domain presence listener fallback
+      }
+    );
 
     return () => unsubscribe();
   }, [token, needsAuth, user?.email]);
+
+  const handleDiscoverPresenceEmails = useCallback((emails: string[]) => {
+    const cleanList = emails
+      .map((e) => normalizeEmailKey(e))
+      .filter((e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply'));
+    if (cleanList.length === 0) return;
+    setDiscoveredPresenceEmails((prev) => {
+      const existing = new Set(prev);
+      let added = false;
+      const next = [...prev];
+      for (const em of cleanList) {
+        if (!existing.has(em)) {
+          existing.add(em);
+          next.push(em);
+          added = true;
+        }
+      }
+      return added ? next : prev;
+    });
+  }, []);
 
   useEffect(() => {
     const cleanSelf = normalizeEmailKey(user?.email || '');
     const allEmails = Array.from(
       new Set(
-        [cleanSelf, ...contacts.map((c) => normalizeEmailKey(c.email || ''))].filter(
-          (e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply')
-        )
+        [
+          cleanSelf,
+          ...contacts.map((c) => normalizeEmailKey(c.email || '')),
+          ...discoveredPresenceEmails,
+        ].filter((e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply'))
       )
     );
     if (allEmails.length === 0) return;
 
     let cancelled = false;
-    void (async () => {
+    const syncHashesAndTargets = async () => {
       const nextMap: Record<string, string> = {};
       await Promise.all(
         allEmails.map(async (em) => {
@@ -862,12 +891,18 @@ export default function App() {
           setPresenceRecordsByHash((prev) => ({ ...prev, ...fetched }));
         }
       }
-    })();
+    };
+
+    void syncHashesAndTargets();
+    const timer = window.setInterval(() => {
+      void syncHashesAndTargets();
+    }, 45_000);
 
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [token, needsAuth, user?.email, contacts]);
+  }, [token, needsAuth, user?.email, contacts, discoveredPresenceEmails]);
 
   const presenceByEmail: Record<string, ZenoPresenceStatus> = useMemo(() => {
     const now = Date.now();
@@ -1868,6 +1903,7 @@ export default function App() {
                 triggerChatAlert(sender, text);
               }}
               presenceByEmail={presenceByEmail}
+              onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />

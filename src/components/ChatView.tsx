@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  batchGetPeopleByChatUserIds,
   ChatAppNotConfiguredError,
   ChatAttachmentMeta,
   ChatMessage,
@@ -28,6 +29,7 @@ import {
   listChatMembers,
   listChatMessages,
   listChatSpaces,
+  listDirectoryPeople,
   sendChatMessage,
   setupDirectMessageSpace,
   setupGroupChatSpace,
@@ -54,7 +56,54 @@ interface ChatViewProps {
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
+  onDiscoverPresenceEmails?: (emails: string[]) => void;
 }
+
+function normalizePersonText(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function findContactForChatName(
+  displayName: string,
+  contacts: WorkspaceContact[]
+): WorkspaceContact | undefined {
+  const norm = normalizePersonText(displayName);
+  if (!norm) return undefined;
+
+  // 1. Exact full name match
+  const exact = contacts.find((c) => normalizePersonText(c.name) === norm);
+  if (exact) return exact;
+
+  // 2. First/Last or swapped Last/First match
+  const tokensNorm = norm.split(' ').filter(Boolean).sort().join(' ');
+  const swapped = contacts.find((c) => {
+    const full = normalizePersonText(c.name);
+    if (full.split(' ').filter(Boolean).sort().join(' ') === tokensNorm) return true;
+    const givenFamily = normalizePersonText(`${c.givenName || ''} ${c.familyName || ''}`);
+    const familyGiven = normalizePersonText(`${c.familyName || ''} ${c.givenName || ''}`);
+    return Boolean(givenFamily && (givenFamily === norm || familyGiven === norm));
+  });
+  if (swapped) return swapped;
+
+  // 3. Local-part email match (e.g. displayName == "fbalboni")
+  return contacts.find((c) => {
+    const local = (c.email || '').split('@')[0]?.toLowerCase() || '';
+    return local && local === norm;
+  });
+}
+
+const PRESENCE_SORT_RANK: Record<ZenoPresenceStatus, number> = {
+  online: 0,
+  busy: 1,
+  vacation: 2,
+  sick: 3,
+  offline: 4,
+};
 
 interface PendingLocalAttachment {
   id: string;
@@ -194,10 +243,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onAuthExpired,
   onNotify,
   presenceByEmail,
+  onDiscoverPresenceEmails,
 }) => {
   const [spaces, setSpaces] = useState<ChatSpace[]>([]);
   const [spaceLabelMap, setSpaceLabelMap] = useState<Record<string, string>>({});
   const [spaceEmailMap, setSpaceEmailMap] = useState<Record<string, string>>({});
+  const [spacePartnerUserIds, setSpacePartnerUserIds] = useState<Record<string, string>>({});
+  const [chatUserEmailMap, setChatUserEmailMap] = useState<Record<string, string>>({});
+  const [chatUserPhotoMap, setChatUserPhotoMap] = useState<Record<string, string>>({});
+  const [groupSpaceMembers, setGroupSpaceMembers] = useState<
+    Record<string, { name: string; email?: string; userId?: string }[]>
+  >({});
   const [myChatUserIds, setMyChatUserIds] = useState<Record<string, string>>({});
   const [activeSpace, setActiveSpace] = useState<ChatSpace | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -205,6 +261,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [startingChatEmail, setStartingChatEmail] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [presenceFilter, setPresenceFilter] = useState<'all' | 'online'>('all');
 
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState('');
@@ -231,6 +288,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const fileUploadRef = useRef<HTMLInputElement>(null);
   const imageUploadRef = useRef<HTMLInputElement>(null);
   const resizingRef = useRef(false);
+  const contactsRef = useRef<WorkspaceContact[]>(contacts);
+  const resolvedUserIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    contactsRef.current = contacts;
+  }, [contacts]);
 
   const focusComposer = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -238,32 +301,68 @@ export const ChatView: React.FC<ChatViewProps> = ({
     });
   }, []);
 
-  const resolvePresence = (email?: string): ZenoPresenceStatus | undefined => {
-    if (!email || !presenceByEmail) return undefined;
-    const key = normalizeEmailKey(email);
-    return key ? presenceByEmail[key] : undefined;
-  };
+  const resolvePresence = useCallback(
+    (email?: string): ZenoPresenceStatus | undefined => {
+      if (!email) return undefined;
+      if (presenceByEmail) {
+        const key = normalizeEmailKey(email);
+        if (key && key in presenceByEmail) {
+          return presenceByEmail[key];
+        }
+      }
+      // Once email is known inside Chat, default unknown/unregistered users to "Non collegato"
+      return 'offline';
+    },
+    [presenceByEmail]
+  );
+
+  // Sync any newly updated contacts list into existing DM spaces without re-fetching Google Chat
+  useEffect(() => {
+    if (contacts.length === 0) return;
+    const discovered: string[] = [];
+    setSpaceEmailMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [spName, label] of Object.entries(spaceLabelMap)) {
+        if (!next[spName] && label) {
+          const matched = findContactForChatName(label, contacts);
+          if (matched?.email) {
+            next[spName] = matched.email;
+            discovered.push(matched.email);
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (discovered.length > 0) {
+      onDiscoverPresenceEmails?.(discovered);
+    }
+  }, [contacts, spaceLabelMap, onDiscoverPresenceEmails]);
 
   const resolveDmSpaceNames = useCallback(
     async (rawSpaces: ChatSpace[]) => {
       const dmSpaces = rawSpaces.filter(
-        (sp) => sp.spaceType === 'DIRECT_MESSAGE' && !sp.displayName
+        (sp) => sp.spaceType === 'DIRECT_MESSAGE' && !sp.singleUserBotDm
       );
       if (dmSpaces.length === 0) return;
 
+      const currentContacts = contactsRef.current;
       const labelUpdates: Record<string, string> = {};
       const emailUpdates: Record<string, string> = {};
+      const partnerIdUpdates: Record<string, string> = {};
       const selfIdUpdates: Record<string, string> = {};
+      const userIdToResolve = new Map<string, { spName: string; displayName: string }>();
 
       await Promise.all(
-        dmSpaces.slice(0, 20).map(async (sp) => {
+        dmSpaces.slice(0, 30).map(async (sp) => {
           const members = await listChatMembers(token, sp.name);
           const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
           const selfMember = humanMembers.find(
             (m) =>
               m.member?.displayName &&
               userName &&
-              m.member.displayName.toLowerCase() === userName.toLowerCase()
+              normalizePersonText(m.member.displayName) === normalizePersonText(userName)
           );
           if (selfMember?.member?.name) {
             selfIdUpdates[sp.name] = selfMember.member.name;
@@ -271,17 +370,80 @@ export const ChatView: React.FC<ChatViewProps> = ({
           const other =
             humanMembers.find((m) => m.member?.name !== selfMember?.member?.name) ||
             humanMembers[0];
-          if (other?.member?.displayName) {
-            labelUpdates[sp.name] = other.member.displayName;
-            const matchedContact = contacts.find(
-              (c) => c.name.toLowerCase() === other.member?.displayName?.toLowerCase()
-            );
-            if (matchedContact?.email) {
-              emailUpdates[sp.name] = matchedContact.email;
-            }
+          const otherDisplayName = other?.member?.displayName || sp.displayName || '';
+          const otherUserId = other?.member?.name || '';
+
+          if (otherDisplayName) {
+            labelUpdates[sp.name] = otherDisplayName;
+          }
+          if (otherUserId) {
+            partnerIdUpdates[sp.name] = otherUserId;
+          }
+
+          const matchedContact = otherDisplayName
+            ? findContactForChatName(otherDisplayName, currentContacts)
+            : undefined;
+          if (matchedContact?.email) {
+            emailUpdates[sp.name] = matchedContact.email;
+          } else if (otherUserId && !resolvedUserIdsRef.current.has(otherUserId)) {
+            userIdToResolve.set(otherUserId, {
+              spName: sp.name,
+              displayName: otherDisplayName,
+            });
           }
         })
       );
+
+      // Resolve any remaining DM user IDs directly via Google People batchGet + directory fallback
+      const discoveredEmails: string[] = [...Object.values(emailUpdates)];
+      const userEmailUpdates: Record<string, string> = {};
+      const userPhotoUpdates: Record<string, string> = {};
+
+      if (userIdToResolve.size > 0) {
+        const idsToFetch = Array.from(userIdToResolve.keys());
+        idsToFetch.forEach((id) => resolvedUserIdsRef.current.add(id));
+        const resolvedPeople = await batchGetPeopleByChatUserIds(token, idsToFetch);
+
+        const stillUnresolved: { userId: string; spName: string; displayName: string }[] = [];
+        for (const [userId, info] of userIdToResolve.entries()) {
+          const person = resolvedPeople[userId];
+          if (person?.email) {
+            emailUpdates[info.spName] = person.email;
+            userEmailUpdates[userId] = person.email;
+            discoveredEmails.push(person.email);
+            if (person.name && !labelUpdates[info.spName]) {
+              labelUpdates[info.spName] = person.name;
+            }
+            if (person.photoUrl) {
+              userPhotoUpdates[userId] = person.photoUrl;
+            }
+          } else if (info.displayName) {
+            stillUnresolved.push({ userId, ...info });
+          }
+        }
+
+        // Targeted directory search fallback for unresolved names
+        if (stillUnresolved.length > 0) {
+          await Promise.all(
+            stillUnresolved.slice(0, 6).map(async (item) => {
+              try {
+                const dirMatches = await listDirectoryPeople(token, item.displayName);
+                const matched = findContactForChatName(item.displayName, dirMatches) || dirMatches[0];
+                if (matched?.email) {
+                  emailUpdates[item.spName] = matched.email;
+                  userEmailUpdates[item.userId] = matched.email;
+                  discoveredEmails.push(matched.email);
+                  if (matched.photoUrl) {
+                    userPhotoUpdates[item.userId] = matched.photoUrl;
+                  }
+                }
+              } catch {
+                // ignore directory fallback failures
+              }
+            })
+          );
+        }
+      }
 
       if (Object.keys(labelUpdates).length > 0) {
         setSpaceLabelMap((prev) => ({ ...prev, ...labelUpdates }));
@@ -289,11 +451,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (Object.keys(emailUpdates).length > 0) {
         setSpaceEmailMap((prev) => ({ ...prev, ...emailUpdates }));
       }
+      if (Object.keys(partnerIdUpdates).length > 0) {
+        setSpacePartnerUserIds((prev) => ({ ...prev, ...partnerIdUpdates }));
+      }
+      if (Object.keys(userEmailUpdates).length > 0) {
+        setChatUserEmailMap((prev) => ({ ...prev, ...userEmailUpdates }));
+      }
+      if (Object.keys(userPhotoUpdates).length > 0) {
+        setChatUserPhotoMap((prev) => ({ ...prev, ...userPhotoUpdates }));
+      }
       if (Object.keys(selfIdUpdates).length > 0) {
         setMyChatUserIds((prev) => ({ ...prev, ...selfIdUpdates }));
       }
+      if (discoveredEmails.length > 0) {
+        onDiscoverPresenceEmails?.(discoveredEmails);
+      }
     },
-    [token, userName, contacts]
+    [token, userName, onDiscoverPresenceEmails]
   );
 
   const loadSpaces = useCallback(
@@ -371,6 +545,76 @@ export const ChatView: React.FC<ChatViewProps> = ({
     loadSpaces(false);
   }, [loadSpaces]);
 
+  // Resolve Group Space members & their emails so we can show who is online inside Group Spaces
+  useEffect(() => {
+    if (!activeSpace || activeSpace.spaceType === 'DIRECT_MESSAGE' || configError) return;
+    if (groupSpaceMembers[activeSpace.name]) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const members = await listChatMembers(token, activeSpace.name);
+        const humans = members.filter((m) => m.member?.type !== 'BOT');
+        const currentContacts = contactsRef.current;
+        const unresolvedIds: string[] = [];
+        const prelim = humans.map((m) => {
+          const dName = m.member?.displayName || 'Collega';
+          const uId = m.member?.name || '';
+          const matched = findContactForChatName(dName, currentContacts);
+          if (!matched?.email && uId && !chatUserEmailMap[uId]) {
+            unresolvedIds.push(uId);
+          }
+          return {
+            name: dName,
+            userId: uId || undefined,
+            email: matched?.email || (uId ? chatUserEmailMap[uId] : undefined),
+          };
+        });
+
+        let resolvedPeople: Record<string, { email?: string; photoUrl?: string }> = {};
+        if (unresolvedIds.length > 0) {
+          resolvedPeople = await batchGetPeopleByChatUserIds(token, unresolvedIds);
+        }
+
+        const userEmailUpdates: Record<string, string> = {};
+        const userPhotoUpdates: Record<string, string> = {};
+        const discovered: string[] = [];
+
+        const finalMembers = prelim.map((pm) => {
+          const p = pm.userId ? resolvedPeople[pm.userId] : undefined;
+          const email = pm.email || p?.email;
+          if (email && pm.userId) {
+            userEmailUpdates[pm.userId] = email;
+          }
+          if (p?.photoUrl && pm.userId) {
+            userPhotoUpdates[pm.userId] = p.photoUrl;
+          }
+          if (email) discovered.push(email);
+          return { ...pm, email };
+        });
+
+        if (!cancelled) {
+          setGroupSpaceMembers((prev) => ({ ...prev, [activeSpace.name]: finalMembers }));
+          if (Object.keys(userEmailUpdates).length > 0) {
+            setChatUserEmailMap((prev) => ({ ...prev, ...userEmailUpdates }));
+          }
+          if (Object.keys(userPhotoUpdates).length > 0) {
+            setChatUserPhotoMap((prev) => ({ ...prev, ...userPhotoUpdates }));
+          }
+          if (discovered.length > 0) {
+            onDiscoverPresenceEmails?.(discovered);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSpace, configError, token, groupSpaceMembers, chatUserEmailMap, onDiscoverPresenceEmails]);
+
   useEffect(() => {
     if (activeSpace && !configError) {
       prevMsgCountRef.current = 0;
@@ -438,9 +682,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
   );
 
   const getSpaceEmail = useCallback(
-    (sp: ChatSpace): string => sp.partnerEmail || spaceEmailMap[sp.name] || '',
-    [spaceEmailMap]
+    (sp: ChatSpace): string => {
+      if (sp.partnerEmail) return sp.partnerEmail;
+      if (spaceEmailMap[sp.name]) return spaceEmailMap[sp.name];
+      const partnerUid = spacePartnerUserIds[sp.name];
+      if (partnerUid && chatUserEmailMap[partnerUid]) return chatUserEmailMap[partnerUid];
+      return '';
+    },
+    [spaceEmailMap, spacePartnerUserIds, chatUserEmailMap]
   );
+
+  const onlineContactsCount = useMemo(() => {
+    return contacts.filter((c) => {
+      if (!c.email || c.email.toLowerCase() === userEmail.toLowerCase()) return false;
+      const st = resolvePresence(c.email);
+      return st === 'online' || st === 'busy';
+    }).length;
+  }, [contacts, userEmail, resolvePresence]);
 
   const filteredContacts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -453,14 +711,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
           c.email.toLowerCase().includes(q) ||
           (c.organization || '').toLowerCase().includes(q)
       )
-      .slice(0, 60);
-  }, [contacts, searchQuery, userEmail]);
+      .filter((c) => {
+        if (presenceFilter !== 'online') return true;
+        const st = resolvePresence(c.email);
+        return st === 'online' || st === 'busy';
+      })
+      .sort((a, b) => {
+        const ra = PRESENCE_SORT_RANK[resolvePresence(a.email) || 'offline'];
+        const rb = PRESENCE_SORT_RANK[resolvePresence(b.email) || 'offline'];
+        if (ra !== rb) return ra - rb;
+        return a.name.localeCompare(b.name, 'it');
+      })
+      .slice(0, 80);
+  }, [contacts, searchQuery, userEmail, presenceFilter, resolvePresence]);
 
   const filteredSpaces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return spaces;
-    return spaces.filter((sp) => getSpaceTitle(sp).toLowerCase().includes(q));
-  }, [spaces, searchQuery, getSpaceTitle]);
+    return spaces.filter((sp) => {
+      if (q && !getSpaceTitle(sp).toLowerCase().includes(q)) return false;
+      if (presenceFilter === 'online' && sp.spaceType === 'DIRECT_MESSAGE') {
+        const em = getSpaceEmail(sp);
+        const st = resolvePresence(em);
+        return st === 'online' || st === 'busy';
+      }
+      return true;
+    });
+  }, [spaces, searchQuery, getSpaceTitle, presenceFilter, getSpaceEmail, resolvePresence]);
 
   const directEmailCandidate = useMemo(() => {
     const trimmed = searchQuery.trim();
@@ -503,6 +779,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleOpenOrStartDm = async (email: string, displayName?: string) => {
     if (!email || startingChatEmail) return;
+    onDiscoverPresenceEmails?.([email]);
     setStartingChatEmail(email);
     try {
       const existing = await findDirectMessageSpace(token, email);
@@ -826,6 +1103,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 )}
               </div>
 
+              <div className="mt-2 flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() => setPresenceFilter('all')}
+                  className={`flex-1 rounded-md px-2 py-1 font-medium transition-colors ${
+                    presenceFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-800 dark:text-white'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  Tutti
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPresenceFilter('online')}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 font-medium transition-colors ${
+                    presenceFilter === 'online'
+                      ? 'bg-white text-emerald-700 shadow-2xs dark:bg-slate-800 dark:text-emerald-400'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: PRESENCE_META.online.dotColor }}
+                  />
+                  Online ({onlineContactsCount})
+                </button>
+              </div>
+
               {newSpaceOpen && (
                 <div className="mt-2.5 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-950">
                   <div className="flex items-center justify-between">
@@ -903,6 +1209,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       const isDm = sp.spaceType === 'DIRECT_MESSAGE';
                       const title = getSpaceTitle(sp);
                       const partnerMail = getSpaceEmail(sp);
+                      const partnerUid = spacePartnerUserIds[sp.name];
+                      const dmPresence = isDm && !sp.singleUserBotDm ? resolvePresence(partnerMail) : undefined;
+                      const dmMeta = dmPresence ? PRESENCE_META[dmPresence] : null;
                       const unreadNum = unreadBySpace[sp.name] || 0;
                       return (
                         <button
@@ -924,10 +1233,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             <UserAvatar
                               name={title}
                               email={partnerMail}
+                              photoUrl={partnerUid ? chatUserPhotoMap[partnerUid] : undefined}
                               contacts={contacts}
                               selfEmail={userEmail}
                               selfPhotoUrl={selfPhotoUrl}
-                              presenceStatus={resolvePresence(partnerMail)}
+                              presenceStatus={dmPresence}
                               size="sm"
                             />
                           ) : (
@@ -937,10 +1247,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           )}
                           <div className="min-w-0 flex-1">
                             <p className="truncate">{title}</p>
-                            {partnerMail && (
-                              <p className="truncate text-[10px] font-normal text-slate-400">
-                                {partnerMail}
+                            {dmMeta ? (
+                              <p
+                                className="mt-0.5 flex items-center gap-1 truncate text-[10px] font-medium"
+                                style={{ color: dmPresence === 'offline' ? '#64748b' : dmMeta.dotColor }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: dmMeta.dotColor }}
+                                />
+                                <span className="truncate">{dmMeta.label}</span>
                               </p>
+                            ) : (
+                              partnerMail && (
+                                <p className="truncate text-[10px] font-normal text-slate-400">
+                                  {partnerMail}
+                                </p>
+                              )
                             )}
                           </div>
                           {unreadNum > 0 && (
@@ -963,13 +1286,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <div className="mt-1 space-y-0.5">
                   {filteredContacts.length === 0 ? (
                     <p className="px-2 py-2 text-xs text-slate-400">
-                      Nessun contatto corrispondente. Digita un indirizzo email per avviare una chat.
+                      {presenceFilter === 'online'
+                        ? 'Nessun contatto online o occupato in questo momento.'
+                        : 'Nessun contatto corrispondente. Digita un indirizzo email per avviare una chat.'}
                     </p>
                   ) : (
                     filteredContacts.map((c) => {
                       const isOpening = startingChatEmail === c.email;
                       const isSelectedContact =
                         activeSpace?.partnerEmail?.toLowerCase() === c.email.toLowerCase();
+                      const contactPresence = resolvePresence(c.email) || 'offline';
+                      const contactMeta = PRESENCE_META[contactPresence];
                       return (
                         <button
                           key={`${c.source}-${c.resourceName}-${c.email}`}
@@ -987,13 +1314,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             email={c.email}
                             photoUrl={c.photoUrl}
                             contacts={contacts}
-                            presenceStatus={resolvePresence(c.email)}
+                            presenceStatus={contactPresence}
                             size="sm"
                           />
                           <div className="min-w-0 flex-1">
-                            <p className="truncate font-medium text-slate-900 dark:text-slate-100">
-                              {c.name}
-                            </p>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <p className="truncate font-medium text-slate-900 dark:text-slate-100">
+                                {c.name}
+                              </p>
+                              <span
+                                className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold"
+                                style={{
+                                  color: contactPresence === 'offline' ? '#64748b' : contactMeta.dotColor,
+                                }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full"
+                                  style={{ backgroundColor: contactMeta.dotColor }}
+                                />
+                                {contactMeta.label}
+                              </span>
+                            </div>
                             <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
                               {c.email}
                             </p>
@@ -1031,6 +1372,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <UserAvatar
                       name={getSpaceTitle(activeSpace)}
                       email={getSpaceEmail(activeSpace)}
+                      photoUrl={
+                        spacePartnerUserIds[activeSpace.name]
+                          ? chatUserPhotoMap[spacePartnerUserIds[activeSpace.name]]
+                          : undefined
+                      }
                       contacts={contacts}
                       selfEmail={userEmail}
                       selfPhotoUrl={selfPhotoUrl}
@@ -1047,7 +1393,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
                         {getSpaceTitle(activeSpace)}
                       </h2>
-                      {activeSpace.spaceType === 'DIRECT_MESSAGE' && (() => {
+                      {activeSpace.spaceType === 'DIRECT_MESSAGE' && !activeSpace.singleUserBotDm && (() => {
                         const st = resolvePresence(getSpaceEmail(activeSpace));
                         if (!st) return null;
                         const meta = PRESENCE_META[st];
@@ -1074,7 +1420,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         ? getSpaceEmail(activeSpace)
                         : activeSpace.spaceType === 'DIRECT_MESSAGE'
                         ? 'Messaggio diretto Google Chat'
-                        : 'Spazio Google Chat'}
+                        : (() => {
+                            const members = groupSpaceMembers[activeSpace.name] || [];
+                            if (members.length === 0) return 'Spazio Google Chat';
+                            const onlineCount = members.filter((m) => {
+                              const st = resolvePresence(m.email);
+                              return st === 'online' || st === 'busy';
+                            }).length;
+                            return `${members.length} membri · ${onlineCount} online`;
+                          })()}
                     </p>
                   </div>
                 </div>
@@ -1125,12 +1479,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         (activeSpace.spaceType === 'DIRECT_MESSAGE'
                           ? partnerTitle
                           : m.sender?.name || 'Collega Workspace');
+                    const senderId = m.sender?.name || '';
                     const avatarName = isSelf ? userName : senderLabel;
                     const avatarEmail = isSelf
                       ? userEmail
                       : activeSpace.spaceType === 'DIRECT_MESSAGE'
                       ? partnerMail
-                      : undefined;
+                      : (senderId && chatUserEmailMap[senderId]) ||
+                        findContactForChatName(senderLabel, contacts)?.email;
 
                     return (
                       <div
@@ -1141,6 +1497,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <UserAvatar
                             name={avatarName}
                             email={avatarEmail}
+                            photoUrl={senderId ? chatUserPhotoMap[senderId] : undefined}
                             contacts={contacts}
                             selfEmail={userEmail}
                             selfPhotoUrl={selfPhotoUrl}
