@@ -10,6 +10,13 @@ import {
   handleGeminiAssistRequest,
   handleGeminiChatRequest,
 } from './lib/geminiAssistHandler.js';
+import {
+  handleWaConnect,
+  handleWaGetMessages,
+  handleWaLogout,
+  handleWaSendMessage,
+  handleWaStatus,
+} from './lib/whatsappGateway.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +39,36 @@ async function startServer() {
       req.headers.authorization,
       req.body as GeminiAssistBody
     );
+    res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/whatsapp/connect', async (req, res) => {
+    const forceNewQr = Boolean((req.body as { forceNewQr?: boolean } | undefined)?.forceNewQr);
+    const result = await handleWaConnect(req.headers.authorization, forceNewQr);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/whatsapp/status', async (req, res) => {
+    const result = await handleWaStatus(req.headers.authorization);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/whatsapp/messages', async (req, res) => {
+    const jid = typeof req.query.jid === 'string' ? req.query.jid : undefined;
+    const result = await handleWaGetMessages(req.headers.authorization, jid);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/whatsapp/send', async (req, res) => {
+    const result = await handleWaSendMessage(
+      req.headers.authorization,
+      req.body as { to?: string; text?: string }
+    );
+    res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/whatsapp/logout', async (req, res) => {
+    const result = await handleWaLogout(req.headers.authorization);
     res.status(result.status).json(result.payload);
   });
 

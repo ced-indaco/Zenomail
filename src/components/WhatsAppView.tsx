@@ -1,21 +1,59 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   ExternalLink,
-  Info,
+  Loader2,
+  LogOut,
   MessageCircle,
   Phone,
+  Plus,
   QrCode,
+  RefreshCw,
   Search,
   Send,
+  Smartphone,
   User,
+  Users,
 } from 'lucide-react';
 import { WorkspaceContact } from '../lib/workspaceApis';
 
 interface WhatsAppViewProps {
+  token: string;
   contacts: WorkspaceContact[];
   initialDraft?: { phone?: string; name?: string; text?: string } | null;
   onClearInitialDraft?: () => void;
+  onAuthExpired: () => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+type WaConnectionPhase = 'disconnected' | 'connecting' | 'qr' | 'connected' | 'error';
+
+interface WaChatSummary {
+  jid: string;
+  name: string;
+  isGroup: boolean;
+  unreadCount: number;
+  lastMessageText: string;
+  lastTimestamp: number;
+}
+
+interface WaMessageItem {
+  id: string;
+  jid: string;
+  fromMe: boolean;
+  senderName: string;
+  text: string;
+  timestamp: number;
+}
+
+interface WaStatusSnapshot {
+  status: WaConnectionPhase;
+  qrDataUrl: string | null;
+  me: { id: string; name?: string; phone?: string } | null;
+  error: string | null;
+  chats: WaChatSummary[];
+  hasSavedSession: boolean;
 }
 
 const QUICK_TEMPLATES = [
@@ -37,54 +75,313 @@ function normalizePhoneForWhatsApp(raw: string): string {
   const digits = raw.replace(/[^\d+]/g, '');
   if (digits.startsWith('+')) return digits.slice(1);
   if (digits.startsWith('00')) return digits.slice(2);
-  // Default Italian international prefix if starts with 3 (mobile) and 9-10 digits
   if (digits.startsWith('3') && digits.length >= 9 && digits.length <= 10) {
     return `39${digits}`;
   }
   return digits;
 }
 
+function phoneToJid(raw: string): string {
+  const clean = normalizePhoneForWhatsApp(raw);
+  return clean.length >= 6 ? `${clean}@s.whatsapp.net` : '';
+}
+
+function formatWaTime(tsSec: number): string {
+  if (!tsSec) return '';
+  const d = new Date(tsSec * 1000);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+  }
+  return d.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' });
+}
+
 export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
+  token,
   contacts,
   initialDraft,
   onClearInitialDraft,
+  onAuthExpired,
+  onNotify,
 }) => {
   const contactsWithPhone = useMemo(
     () => contacts.filter((c) => Boolean(c.phone && c.phone.trim())),
     [contacts]
   );
 
-  const [myNumber, setMyNumber] = useState<string>(() => {
-    try {
-      return localStorage.getItem('zeno_my_whatsapp_number') || '';
-    } catch {
-      return '';
-    }
+  // Embedded WhatsApp Web gateway state
+  const [gatewaySupported, setGatewaySupported] = useState<boolean>(true);
+  const [waState, setWaState] = useState<WaStatusSnapshot>({
+    status: 'disconnected',
+    qrDataUrl: null,
+    me: null,
+    error: null,
+    chats: [],
+    hasSavedSession: false,
   });
-  const [savedMyNumber, setSavedMyNumber] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
 
+  // Active chat & messages
+  const [leftTab, setLeftTab] = useState<'chats' | 'contacts'>('chats');
   const [search, setSearch] = useState('');
+  const [activeJid, setActiveJid] = useState<string>('');
+  const [activeTitle, setActiveTitle] = useState<string>('');
+  const [messages, setMessages] = useState<WaMessageItem[]>([]);
+  const [loadingMsgs, setLoadingMsgs] = useState(false);
+  const [composerText, setComposerText] = useState(initialDraft?.text || '');
+  const [sending, setSending] = useState(false);
+
+  // New chat by manual number
+  const [showNewNumberBox, setShowNewNumberBox] = useState(false);
+  const [newNumberInput, setNewNumberInput] = useState('');
+
+  // Fallback bridge state (for external wa.me when disconnected or serverless)
   const [selectedContact, setSelectedContact] = useState<WorkspaceContact | null>(null);
   const [phoneInput, setPhoneInput] = useState(initialDraft?.phone || '');
-  const [messageText, setMessageText] = useState(initialDraft?.text || '');
+  const [fallbackText, setFallbackText] = useState(initialDraft?.text || '');
 
-  React.useEffect(() => {
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
     if (initialDraft) {
-      if (initialDraft.phone) setPhoneInput(initialDraft.phone);
-      if (initialDraft.text) setMessageText(initialDraft.text);
+      if (initialDraft.phone) {
+        setPhoneInput(initialDraft.phone);
+        const jid = phoneToJid(initialDraft.phone);
+        if (jid) {
+          setActiveJid(jid);
+          setActiveTitle(initialDraft.name || initialDraft.phone);
+        }
+      }
+      if (initialDraft.text) {
+        setComposerText(initialDraft.text);
+        setFallbackText(initialDraft.text);
+      }
       onClearInitialDraft?.();
     }
   }, [initialDraft, onClearInitialDraft]);
 
-  const handleSaveMyNumber = () => {
+  const fetchStatus = useCallback(async () => {
+    if (!token) return;
     try {
-      localStorage.setItem('zeno_my_whatsapp_number', myNumber.trim());
+      const res = await fetch('/api/whatsapp/status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (res.status === 404 || res.status === 405) {
+        setGatewaySupported(false);
+        return;
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setGatewaySupported(false);
+        return;
+      }
+      const data = (await res.json()) as WaStatusSnapshot & { error?: string };
+      if (res.ok) {
+        setGatewaySupported(true);
+        setWaState(data);
+        if (data.status === 'connected' && !activeJid && data.chats.length > 0) {
+          setActiveJid(data.chats[0].jid);
+          setActiveTitle(data.chats[0].name);
+        }
+      }
     } catch {
-      // ignore
+      // Keep polling gracefully on transient network hiccup
     }
-    setSavedMyNumber(true);
-    setTimeout(() => setSavedMyNumber(false), 2000);
+  }, [token, activeJid, onAuthExpired]);
+
+  const fetchMessages = useCallback(
+    async (jid: string, quiet = false) => {
+      if (!token || !jid || !gatewaySupported) return;
+      if (!quiet) setLoadingMsgs(true);
+      try {
+        const res = await fetch(`/api/whatsapp/messages?jid=${encodeURIComponent(jid)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          onAuthExpired();
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as { jid: string; messages: WaMessageItem[] };
+          setMessages(data.messages || []);
+        }
+      } catch {
+        // ignore transient errors during poll
+      } finally {
+        if (!quiet) setLoadingMsgs(false);
+      }
+    },
+    [token, gatewaySupported, onAuthExpired]
+  );
+
+  useEffect(() => {
+    void fetchStatus();
+  }, [fetchStatus]);
+
+  // Poll status faster while pairing QR, calmly while connected
+  useEffect(() => {
+    if (!gatewaySupported) return;
+    const intervalMs =
+      waState.status === 'qr' || waState.status === 'connecting'
+        ? 2000
+        : waState.status === 'connected'
+        ? 3500
+        : 0;
+    if (!intervalMs) return;
+
+    const timer = window.setInterval(() => {
+      void fetchStatus();
+      if (waState.status === 'connected' && activeJid) {
+        void fetchMessages(activeJid, true);
+      }
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [gatewaySupported, waState.status, activeJid, fetchStatus, fetchMessages]);
+
+  useEffect(() => {
+    if (waState.status === 'connected' && activeJid) {
+      void fetchMessages(activeJid, false);
+    }
+  }, [waState.status, activeJid, fetchMessages]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, activeJid]);
+
+  const handleConnect = async (forceNewQr = false) => {
+    setConnecting(true);
+    try {
+      const res = await fetch('/api/whatsapp/connect', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ forceNewQr }),
+      });
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (res.status === 404 || res.status === 405) {
+        setGatewaySupported(false);
+        return;
+      }
+      const data = (await res.json()) as WaStatusSnapshot & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Impossibile avviare il collegamento WhatsApp Web.');
+      }
+      setWaState(data);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Errore connessione WhatsApp Web.',
+        'error'
+      );
+    } finally {
+      setConnecting(false);
+    }
   };
+
+  const handleDisconnect = async () => {
+    setDisconnecting(true);
+    try {
+      const res = await fetch('/api/whatsapp/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setWaState({
+        status: 'disconnected',
+        qrDataUrl: null,
+        me: null,
+        error: null,
+        chats: [],
+        hasSavedSession: false,
+      });
+      setActiveJid('');
+      setActiveTitle('');
+      setMessages([]);
+      onNotify('Sessione WhatsApp Web scollegata.', 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Errore durante la disconnessione.',
+        'error'
+      );
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+
+  const handleSendEmbedded = async () => {
+    const clean = composerText.trim();
+    if (!activeJid || !clean || sending) return;
+    setSending(true);
+    try {
+      const res = await fetch('/api/whatsapp/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ to: activeJid, text: clean }),
+      });
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        jid?: string;
+        message?: WaMessageItem;
+        error?: string;
+      };
+      if (!res.ok || !data.message) {
+        throw new Error(data.error || 'Invio messaggio non riuscito.');
+      }
+      setComposerText('');
+      setMessages((prev) =>
+        prev.some((m) => m.id === data.message!.id) ? prev : [...prev, data.message!]
+      );
+      void fetchStatus();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Invio WhatsApp fallito.', 'error');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStartNewNumberChat = () => {
+    const jid = phoneToJid(newNumberInput);
+    if (!jid) {
+      onNotify('Inserisci un numero valido con prefisso (es. +39 333 1234567).', 'error');
+      return;
+    }
+    setActiveJid(jid);
+    setActiveTitle(newNumberInput.trim());
+    setNewNumberInput('');
+    setShowNewNumberBox(false);
+    setLeftTab('chats');
+  };
+
+  const filteredChats = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return waState.chats;
+    return waState.chats.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.jid.toLowerCase().includes(q) ||
+        c.lastMessageText.toLowerCase().includes(q)
+    );
+  }, [waState.chats, search]);
 
   const filteredContacts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -99,239 +396,622 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   const targetPhone = normalizePhoneForWhatsApp(phoneInput || selectedContact?.phone || '');
   const waUrl = targetPhone
-    ? `https://wa.me/${targetPhone}?text=${encodeURIComponent(messageText.trim())}`
+    ? `https://wa.me/${targetPhone}?text=${encodeURIComponent(fallbackText.trim())}`
     : '';
 
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
+      {/* Top Ribbon */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center gap-2">
-          <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        <div className="flex items-center gap-2.5">
+          <MessageCircle className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
           <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-            WhatsApp Business & Desktop Bridge
+            WhatsApp Web in Zeno
           </span>
+          {gatewaySupported && (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                waState.status === 'connected'
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : waState.status === 'qr' || waState.status === 'connecting'
+                  ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  waState.status === 'connected'
+                    ? 'bg-emerald-500'
+                    : waState.status === 'qr' || waState.status === 'connecting'
+                    ? 'animate-pulse bg-amber-500'
+                    : 'bg-slate-400'
+                }`}
+              />
+              {waState.status === 'connected'
+                ? `Connesso${waState.me?.phone ? ` (+${waState.me.phone})` : ''}`
+                : waState.status === 'qr'
+                ? 'In attesa scansione QR'
+                : waState.status === 'connecting'
+                ? 'Connessione...'
+                : 'Non collegato'}
+            </span>
+          )}
         </div>
-        <a
-          href="https://web.whatsapp.com"
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700"
-        >
-          <QrCode className="h-3.5 w-3.5" />
-          Apri WhatsApp Web (QR)
-          <ExternalLink className="h-3.5 w-3.5" />
-        </a>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {gatewaySupported && waState.status === 'connected' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  void fetchStatus();
+                  if (activeJid) void fetchMessages(activeJid, false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Aggiorna
+              </button>
+              <button
+                type="button"
+                disabled={disconnecting}
+                onClick={() => void handleDisconnect()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                {disconnecting ? 'Scollegamento...' : 'Disconnetti WhatsApp'}
+              </button>
+            </>
+          )}
+
+          {gatewaySupported && waState.status !== 'connected' && (
+            <button
+              type="button"
+              disabled={connecting}
+              onClick={() => void handleConnect(waState.status === 'qr')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {connecting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <QrCode className="h-3.5 w-3.5" />
+              )}
+              {waState.status === 'qr' ? 'Rigenera QR' : 'Collega WhatsApp (QR)'}
+            </button>
+          )}
+
+          <a
+            href="https://web.whatsapp.com"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <span>WhatsApp Web esterno</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Contacts with phone numbers */}
-        <aside className="hidden w-72 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 sm:flex">
-          <div className="border-b border-slate-200 p-3 dark:border-slate-800">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cerca contatto o numero..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-          </div>
+      {/* CONNECTED: Embedded WhatsApp Web Split Interface inside Zeno */}
+      {gatewaySupported && waState.status === 'connected' ? (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left Pane: Synced WhatsApp Chats & Google Contacts */}
+          <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white sm:w-80 dark:border-slate-800 dark:bg-slate-900">
+            <div className="space-y-2 border-b border-slate-200 p-3 dark:border-slate-800">
+              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('chats')}
+                  className={`flex-1 rounded-md py-1 text-xs font-semibold transition-colors ${
+                    leftTab === 'chats'
+                      ? 'bg-white text-emerald-700 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  Chat ({waState.chats.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('contacts')}
+                  className={`flex-1 rounded-md py-1 text-xs font-semibold transition-colors ${
+                    leftTab === 'contacts'
+                      ? 'bg-white text-emerald-700 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  Rubrica ({contactsWithPhone.length})
+                </button>
+              </div>
 
-          <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
-            {filteredContacts.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
-                Nessun contatto Google con numero di telefono salvato. Inserisci un numero manualmente a destra.
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={
+                      leftTab === 'chats' ? 'Cerca chat o messaggi...' : 'Cerca contatto Google...'
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowNewNumberBox((v) => !v)}
+                  title="Scrivi a nuovo numero"
+                  className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 hover:bg-emerald-50 hover:text-emerald-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+
+              {showNewNumberBox && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2 dark:border-emerald-900/50 dark:bg-emerald-950/20">
+                  <input
+                    type="tel"
+                    value={newNumberInput}
+                    onChange={(e) => setNewNumberInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleStartNewNumberChat();
+                    }}
+                    placeholder="+39 333 1234567"
+                    className="min-w-0 flex-1 rounded border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleStartNewNumberChat}
+                    className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    Apri
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+              {leftTab === 'chats' ? (
+                filteredChats.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {waState.chats.length === 0
+                      ? 'Sincronizzazione delle chat recenti in corso... Oppure scegli un contatto in Rubrica.'
+                      : 'Nessuna chat trovata per questa ricerca.'}
+                  </div>
+                ) : (
+                  filteredChats.map((chat) => {
+                    const isActive = activeJid === chat.jid;
+                    return (
+                      <button
+                        key={chat.jid}
+                        type="button"
+                        onClick={() => {
+                          setActiveJid(chat.jid);
+                          setActiveTitle(chat.name);
+                        }}
+                        className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors ${
+                          isActive
+                            ? 'bg-emerald-50/80 dark:bg-emerald-950/35'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-xs font-bold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                          {chat.isGroup ? (
+                            <Users className="h-4 w-4" />
+                          ) : (
+                            chat.name.slice(0, 2).toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                              {chat.name}
+                            </p>
+                            {chat.lastTimestamp > 0 && (
+                              <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                                {formatWaTime(chat.lastTimestamp)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between gap-2">
+                            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {chat.lastMessageText || (chat.isGroup ? 'Gruppo WhatsApp' : chat.jid.split('@')[0])}
+                            </p>
+                            {chat.unreadCount > 0 && (
+                              <span className="inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full bg-emerald-600 px-1 font-mono text-[10px] font-bold text-white">
+                                {chat.unreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )
+              ) : filteredContacts.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  Nessun contatto Google con numero di telefono. Usa il tasto + in alto per scrivere a qualsiasi numero.
+                </div>
+              ) : (
+                filteredContacts.map((c) => {
+                  const jid = phoneToJid(c.phone || '');
+                  const isActive = Boolean(jid && activeJid === jid);
+                  return (
+                    <button
+                      key={`${c.source}-${c.resourceName}-${c.phone}`}
+                      type="button"
+                      onClick={() => {
+                        if (!jid) return;
+                        setActiveJid(jid);
+                        setActiveTitle(c.name);
+                      }}
+                      className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors ${
+                        isActive
+                          ? 'bg-emerald-50/80 dark:bg-emerald-950/35'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-xs font-bold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                        {c.name.slice(0, 2).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                          {c.name}
+                        </p>
+                        <p className="truncate font-mono text-[11px] text-slate-500 tabular-nums">
+                          {c.phone}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+
+          {/* Right Pane: Live Conversation & Composer */}
+          <div className="flex min-w-0 flex-1 flex-col bg-[#EFEAE2] dark:bg-[#0B141A]">
+            {!activeJid ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                  <MessageCircle className="h-7 w-7" />
+                </div>
+                <h3 className="mt-4 font-display text-base font-bold text-slate-900 dark:text-white">
+                  WhatsApp Web collegato in Zeno
+                </h3>
+                <p className="mt-1 max-w-sm text-xs text-slate-600 dark:text-slate-400">
+                  Seleziona una conversazione a sinistra, scegli un collega dalla Rubrica oppure
+                  clicca su <strong>+</strong> per scrivere subito a un numero WhatsApp.
+                </p>
               </div>
             ) : (
-              filteredContacts.map((c) => {
-                const active = selectedContact?.resourceName === c.resourceName;
-                return (
-                  <button
-                    key={`${c.source}-${c.resourceName}-${c.phone}`}
-                    type="button"
-                    onClick={() => {
-                      setSelectedContact(c);
-                      setPhoneInput(c.phone || '');
-                    }}
-                    className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors ${
-                      active
-                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
-                  >
+              <>
+                <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex min-w-0 items-center gap-3">
                     <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-xs font-bold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                      {c.name.slice(0, 2).toUpperCase()}
+                      {activeJid.endsWith('@g.us') ? (
+                        <Users className="h-4 w-4" />
+                      ) : (
+                        (activeTitle || 'WA').slice(0, 2).toUpperCase()
+                      )}
                     </div>
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                        {c.name}
+                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                        {activeTitle || activeJid.split('@')[0]}
                       </p>
-                      <p className="truncate font-mono text-[11px] text-slate-500 tabular-nums">
-                        {c.phone}
+                      <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {activeJid.endsWith('@g.us')
+                          ? 'Gruppo WhatsApp'
+                          : `+${activeJid.split('@')[0]}`}
                       </p>
                     </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </aside>
-
-        {/* Composer + Account pairing explanation */}
-        <div className="zeno-scroll flex-1 overflow-y-auto p-6">
-          <div className="mx-auto max-w-2xl space-y-5">
-            {/* Pairing & Technical Notice */}
-            <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-start gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
-                  <QrCode className="h-5 w-5" />
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                    Collegamento account WhatsApp & scansione QR
-                  </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                    Per policy di sicurezza di Meta, WhatsApp Web blocca l’apertura diretta dentro
-                    pagine esterne e la scansione QR multi-dispositivo richiede un server backend
-                    dedicato (es. gateway Node.js/Docker su VPS o WhatsApp Cloud API). In modalità
-                    web/PWA statica puoi impostare qui il tuo numero aziendale e avviare la sessione
-                    QR ufficiale in una finestra dedicata oppure inviare messaggi precompilati ai
-                    contatti Workspace.
-                  </p>
 
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <input
-                      type="tel"
-                      value={myNumber}
-                      onChange={(e) => setMyNumber(e.target.value)}
-                      placeholder="Il tuo numero WhatsApp aziendale (es. +39 ...)"
-                      className="min-w-[230px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                {/* Message History */}
+                <div className="zeno-scroll flex-1 space-y-2 overflow-y-auto px-4 py-4">
+                  {loadingMsgs && messages.length === 0 ? (
+                    <div className="flex items-center justify-center py-10 text-xs text-slate-500">
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Caricamento messaggi...
+                    </div>
+                  ) : messages.length === 0 ? (
+                    <div className="mx-auto max-w-sm rounded-xl border border-slate-200/70 bg-white/90 px-4 py-3 text-center text-xs text-slate-600 shadow-xs dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300">
+                      Nessun messaggio recente in memoria per questa chat. Scrivi qui sotto per
+                      inviare subito su WhatsApp.
+                    </div>
+                  ) : (
+                    messages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`flex ${msg.fromMe ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[78%] rounded-xl px-3.5 py-2 text-xs shadow-xs ${
+                            msg.fromMe
+                              ? 'bg-[#D9FDD3] text-slate-900 dark:bg-emerald-900 dark:text-emerald-50'
+                              : 'bg-white text-slate-900 dark:bg-slate-800 dark:text-slate-100'
+                          }`}
+                        >
+                          {!msg.fromMe && activeJid.endsWith('@g.us') && (
+                            <p className="mb-0.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                              {msg.senderName}
+                            </p>
+                          )}
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {msg.text}
+                          </p>
+                          <p className="mt-1 text-right font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                            {formatWaTime(msg.timestamp)}
+                          </p>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Live Composer */}
+                <div className="border-t border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {QUICK_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        onClick={() => setComposerText(tpl.text)}
+                        className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      rows={2}
+                      value={composerText}
+                      onChange={(e) => setComposerText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendEmbedded();
+                        }
+                      }}
+                      placeholder="Scrivi un messaggio WhatsApp (Invio per spedire)..."
+                      className="min-h-[42px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                     <button
                       type="button"
-                      onClick={handleSaveMyNumber}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      disabled={!composerText.trim() || sending}
+                      onClick={() => void handleSendEmbedded()}
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                     >
-                      {savedMyNumber ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
-                          Salvato
-                        </>
+                      {sending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        'Salva numero'
+                        <Send className="h-3.5 w-3.5" />
                       )}
+                      Invia
                     </button>
                   </div>
-
-                  <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    <Info className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      Per ricevere e rispondere alle chat direttamente dentro Zeno è necessario
-                      attivare un gateway WhatsApp dedicato lato server.
-                    </span>
-                  </div>
                 </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
+        /* NOT CONNECTED YET: Live QR Pairing Inside Zeno + Quick Contacts Fallback */
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <aside className="hidden w-72 shrink-0 flex-col border-r border-slate-200 bg-white sm:flex dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 p-3 dark:border-slate-800">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Cerca contatto o numero..."
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
               </div>
             </div>
-
-            {/* Message Composer */}
-            <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-start gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
-                  <MessageCircle className="h-5 w-5" />
+            <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+              {filteredContacts.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  Nessun contatto Google con numero salvato.
                 </div>
-                <div>
-                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                    Invia messaggio WhatsApp da Zeno
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    Seleziona un contatto dalla rubrica Google o digita un numero internazionale
-                    per aprire subito la chat in WhatsApp Desktop o WhatsApp Web.
-                  </p>
-                </div>
-              </div>
+              ) : (
+                filteredContacts.map((c) => {
+                  const active = selectedContact?.resourceName === c.resourceName;
+                  return (
+                    <button
+                      key={`${c.source}-${c.resourceName}-${c.phone}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedContact(c);
+                        setPhoneInput(c.phone || '');
+                      }}
+                      className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors ${
+                        active
+                          ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-xs font-bold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                        {c.name.slice(0, 2).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                          {c.name}
+                        </p>
+                        <p className="truncate font-mono text-[11px] text-slate-500 tabular-nums">
+                          {c.phone}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
 
-              <div className="mt-5 space-y-4">
-                {selectedContact && (
-                  <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                    <User className="h-3.5 w-3.5 text-slate-400" />
-                    <span>
-                      Destinatario: <strong>{selectedContact.name}</strong>
-                    </span>
+          <div className="zeno-scroll flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-2xl space-y-5">
+              {/* Embedded QR Code Pairing Card */}
+              <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                {gatewaySupported ? (
+                  <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+                    <div className="flex shrink-0 flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
+                      {waState.status === 'qr' && waState.qrDataUrl ? (
+                        <img
+                          src={waState.qrDataUrl}
+                          alt="QR Code WhatsApp Web"
+                          className="h-48 w-48 rounded-lg bg-white p-1.5 shadow-xs"
+                        />
+                      ) : waState.status === 'connecting' || connecting ? (
+                        <div className="flex h-48 w-48 flex-col items-center justify-center gap-2 text-slate-500">
+                          <Loader2 className="h-8 w-8 animate-spin text-emerald-600" />
+                          <span className="text-xs font-medium">Generazione QR WhatsApp...</span>
+                        </div>
+                      ) : (
+                        <div className="flex h-48 w-48 flex-col items-center justify-center gap-2 text-slate-400">
+                          <QrCode className="h-14 w-14 text-emerald-600/80" />
+                          <span className="text-center text-[11px]">
+                            Clicca "Collega WhatsApp (QR)" per visualizzare il codice
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <Smartphone className="h-4 w-4 text-emerald-600" />
+                        <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                          Usa WhatsApp Web dentro Zeno
+                        </h2>
+                      </div>
+
+                      <ol className="space-y-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                        <li>
+                          1. Clicca su <strong>Collega WhatsApp (QR)</strong> qui sotto.
+                        </li>
+                        <li>
+                          2. Sul telefono apri <strong>WhatsApp → Dispositivi collegati → Collega un dispositivo</strong>.
+                        </li>
+                        <li>
+                          3. Inquadra il QR: chat e messaggi appariranno subito dentro Zeno!
+                        </li>
+                      </ol>
+
+                      {waState.error && (
+                        <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{waState.error}</span>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={connecting}
+                          onClick={() => void handleConnect(waState.status === 'error')}
+                          className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                        >
+                          {connecting ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <QrCode className="h-3.5 w-3.5" />
+                          )}
+                          {waState.status === 'qr'
+                            ? 'Genera nuovo QR'
+                            : 'Collega WhatsApp (QR)'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                    <div className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        Gateway WhatsApp QR non attivo su hosting statico
+                      </p>
+                      <p className="mt-1">
+                        L’integrazione WhatsApp Web con scansione QR funziona sul server Node.js
+                        integrato di Zeno. Puoi comunque usare qui sotto l’invio rapido verso
+                        WhatsApp Desktop o Web.
+                      </p>
+                    </div>
                   </div>
                 )}
+              </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Numero destinatario (con prefisso, es. +39 333 1234567)
-                  </label>
-                  <div className="relative mt-1.5">
+              {/* Quick External Composer */}
+              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Invio rapido tramite rubrica (senza QR)
+                </h3>
+                <div className="mt-3 space-y-3">
+                  {selectedContact && (
+                    <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <User className="h-3.5 w-3.5 text-slate-400" />
+                      <span>
+                        Destinatario: <strong>{selectedContact.name}</strong>
+                      </span>
+                    </div>
+                  )}
+                  <div className="relative">
                     <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <input
                       type="tel"
                       value={phoneInput}
                       onChange={(e) => setPhoneInput(e.target.value)}
                       placeholder="+39 333 1234567"
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
-                </div>
-
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Testo del messaggio
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {QUICK_TEMPLATES.map((tpl) => (
-                        <button
-                          key={tpl.label}
-                          type="button"
-                          onClick={() => setMessageText(tpl.text)}
-                          className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                        >
-                          {tpl.label}
-                        </button>
-                      ))}
-                    </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        onClick={() => setFallbackText(tpl.text)}
+                        className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
                   </div>
                   <textarea
-                    rows={5}
-                    value={messageText}
-                    onChange={(e) => setMessageText(e.target.value)}
-                    placeholder="Scrivi qui il messaggio WhatsApp o un riepilogo da inviare al cliente..."
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    rows={3}
+                    value={fallbackText}
+                    onChange={(e) => setFallbackText(e.target.value)}
+                    placeholder="Scrivi un messaggio rapido..."
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
-                </div>
-
-                <div className="flex items-center justify-end gap-3 pt-2">
-                  <button
-                    type="button"
-                    disabled={!targetPhone || !messageText.trim()}
-                    onClick={() => {
-                      if (waUrl) {
-                        const a = document.createElement('a');
-                        a.href = waUrl;
-                        a.target = '_blank';
-                        a.rel = 'noopener noreferrer';
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                      }
-                    }}
-                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    Apri in WhatsApp
-                  </button>
+                  <div className="flex justify-end">
+                    <a
+                      href={waUrl || '#'}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-disabled={!targetPhone || !fallbackText.trim()}
+                      onClick={(e) => {
+                        if (!targetPhone || !fallbackText.trim()) e.preventDefault();
+                      }}
+                      className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors ${
+                        targetPhone && fallbackText.trim()
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'cursor-not-allowed bg-emerald-600/50'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Apri in WhatsApp
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

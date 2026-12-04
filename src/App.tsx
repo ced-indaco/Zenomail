@@ -1902,9 +1902,12 @@ export default function App() {
 
           {activeModule === 'whatsapp' && (
             <WhatsAppView
+              token={token}
               contacts={contacts}
               initialDraft={whatsappDraft}
               onClearInitialDraft={() => setWhatsappDraft(null)}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
             />
           )}
         </main>
