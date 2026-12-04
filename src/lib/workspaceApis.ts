@@ -47,6 +47,54 @@ export interface WorkspaceCalendar {
   accessRole?: string;
 }
 
+export interface CalendarEventColorOption {
+  id: string;
+  name: string;
+  hex: string;
+  googleColorId: string;
+}
+
+export const ZENO_EVENT_COLORS: CalendarEventColorOption[] = [
+  { id: 'c01', name: 'Blu Zeno', hex: '#0F6CBD', googleColorId: '9' },
+  { id: 'c02', name: 'Cobalto', hex: '#2563EB', googleColorId: '9' },
+  { id: 'c03', name: 'Indaco', hex: '#4F46E5', googleColorId: '1' },
+  { id: 'c04', name: 'Lavanda', hex: '#7986CB', googleColorId: '1' },
+  { id: 'c05', name: 'Viola', hex: '#7C3AED', googleColorId: '3' },
+  { id: 'c06', name: 'Uva', hex: '#8E24AA', googleColorId: '3' },
+  { id: 'c07', name: 'Magenta', hex: '#C026D3', googleColorId: '3' },
+  { id: 'c08', name: 'Fenicottero', hex: '#E67C73', googleColorId: '4' },
+  { id: 'c09', name: 'Corallo', hex: '#F43F5E', googleColorId: '4' },
+  { id: 'c10', name: 'Pomodoro', hex: '#D50000', googleColorId: '11' },
+  { id: 'c11', name: 'Cremisi', hex: '#B91C1C', googleColorId: '11' },
+  { id: 'c12', name: 'Mandarino', hex: '#F4511E', googleColorId: '6' },
+  { id: 'c13', name: 'Arancio', hex: '#EA580C', googleColorId: '6' },
+  { id: 'c14', name: 'Ambra', hex: '#D97706', googleColorId: '5' },
+  { id: 'c15', name: 'Banana', hex: '#F6BF26', googleColorId: '5' },
+  { id: 'c16', name: 'Lime', hex: '#65A30D', googleColorId: '2' },
+  { id: 'c17', name: 'Salvia', hex: '#33B679', googleColorId: '2' },
+  { id: 'c18', name: 'Basilico', hex: '#0B8043', googleColorId: '10' },
+  { id: 'c19', name: 'Smeraldo', hex: '#059669', googleColorId: '10' },
+  { id: 'c20', name: 'Turchese', hex: '#0D9488', googleColorId: '7' },
+  { id: 'c21', name: 'Pavone', hex: '#039BE5', googleColorId: '7' },
+  { id: 'c22', name: 'Ciano', hex: '#0891B2', googleColorId: '7' },
+  { id: 'c23', name: 'Ardesia', hex: '#475569', googleColorId: '8' },
+  { id: 'c24', name: 'Grafite', hex: '#616161', googleColorId: '8' },
+];
+
+export const GOOGLE_CALENDAR_COLOR_MAP: Record<string, string> = {
+  '1': '#7986CB',
+  '2': '#33B679',
+  '3': '#8E24AA',
+  '4': '#E67C73',
+  '5': '#F6BF26',
+  '6': '#F4511E',
+  '7': '#039BE5',
+  '8': '#616161',
+  '9': '#3F51B5',
+  '10': '#0B8043',
+  '11': '#D50000',
+};
+
 export interface WorkspaceEvent {
   id: string;
   summary?: string;
@@ -57,10 +105,29 @@ export interface WorkspaceEvent {
   hangoutLink?: string;
   htmlLink?: string;
   status?: string;
+  colorId?: string;
+  extendedProperties?: {
+    private?: Record<string, string>;
+    shared?: Record<string, string>;
+  };
   organizer?: { email?: string; displayName?: string; self?: boolean };
   attendees?: { email: string; displayName?: string; responseStatus?: string }[];
   calendarId?: string;
   calendarColor?: string;
+}
+
+export function resolveEventAccentColor(
+  ev: WorkspaceEvent,
+  localOverrides?: Record<string, string>
+): string {
+  const custom = ev.extendedProperties?.private?.zenoColor;
+  if (custom && /^#[0-9A-Fa-f]{6}$/.test(custom)) return custom;
+  const overrideKey = `${ev.calendarId || 'primary'}:${ev.id}`;
+  if (localOverrides?.[overrideKey]) return localOverrides[overrideKey];
+  if (ev.colorId && GOOGLE_CALENDAR_COLOR_MAP[ev.colorId]) {
+    return GOOGLE_CALENDAR_COLOR_MAP[ev.colorId];
+  }
+  return ev.calendarColor || '#0F6CBD';
 }
 
 export async function listCalendars(token: string): Promise<WorkspaceCalendar[]> {
@@ -104,6 +171,7 @@ export interface CreateEventPayload {
   endDateTime: string;
   attendees?: string[];
   addMeetLink?: boolean;
+  colorOption?: CalendarEventColorOption | null;
 }
 
 export async function createEvent(
@@ -122,6 +190,15 @@ export async function createEvent(
       .map((email) => ({ email: email.trim() })),
   };
 
+  if (payload.colorOption) {
+    body.colorId = payload.colorOption.googleColorId;
+    body.extendedProperties = {
+      private: {
+        zenoColor: payload.colorOption.hex,
+      },
+    };
+  }
+
   if (payload.addMeetLink) {
     body.conferenceData = {
       createRequest: {
@@ -137,6 +214,33 @@ export async function createEvent(
     `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events${query}`,
     {
       method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export async function updateEventColor(
+  token: string,
+  calendarId: string,
+  eventId: string,
+  colorOption: CalendarEventColorOption | null,
+  existingPrivateProps?: Record<string, string>
+): Promise<WorkspaceEvent> {
+  const nextPrivate: Record<string, string | null> = {
+    ...(existingPrivateProps || {}),
+    zenoColor: colorOption ? colorOption.hex : null,
+  };
+  const body: Record<string, unknown> = {
+    colorId: colorOption ? colorOption.googleColorId : null,
+    extendedProperties: {
+      private: nextPrivate,
+    },
+  };
+  return googleApiFetch<WorkspaceEvent>(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+    {
+      method: 'PATCH',
       body: JSON.stringify(body),
     }
   );
@@ -160,7 +264,10 @@ export async function deleteEvent(
 
 export interface WorkspaceContact {
   resourceName: string;
+  etag?: string;
   name: string;
+  givenName?: string;
+  familyName?: string;
   email: string;
   phone?: string;
   organization?: string;
@@ -171,7 +278,8 @@ export interface WorkspaceContact {
 
 interface RawPerson {
   resourceName: string;
-  names?: { displayName?: string }[];
+  etag?: string;
+  names?: { displayName?: string; givenName?: string; familyName?: string }[];
   emailAddresses?: { value?: string }[];
   phoneNumbers?: { value?: string }[];
   organizations?: { name?: string; title?: string }[];
@@ -180,11 +288,18 @@ interface RawPerson {
 
 function mapRawPerson(p: RawPerson, source: 'personal' | 'directory'): WorkspaceContact | null {
   const email = p.emailAddresses?.[0]?.value || '';
-  const name = p.names?.[0]?.displayName || email;
+  const nameObj = p.names?.[0];
+  const name =
+    nameObj?.displayName ||
+    [nameObj?.givenName, nameObj?.familyName].filter(Boolean).join(' ') ||
+    email;
   if (!name && !email) return null;
   return {
     resourceName: p.resourceName,
+    etag: p.etag,
     name: name || email,
+    givenName: nameObj?.givenName,
+    familyName: nameObj?.familyName,
     email,
     phone: p.phoneNumbers?.[0]?.value,
     organization: p.organizations?.[0]?.name,
@@ -220,9 +335,18 @@ export async function listDirectoryPeople(token: string, query = ''): Promise<Wo
   }
 }
 
+export interface ContactFormPayload {
+  givenName: string;
+  familyName: string;
+  email: string;
+  phone?: string;
+  organization?: string;
+  jobTitle?: string;
+}
+
 export async function createContact(
   token: string,
-  payload: { givenName: string; familyName: string; email: string; phone?: string; organization?: string; jobTitle?: string }
+  payload: ContactFormPayload
 ): Promise<WorkspaceContact> {
   const body = {
     names: [{ givenName: payload.givenName, familyName: payload.familyName }],
@@ -244,8 +368,68 @@ export async function createContact(
   return (
     mapRawPerson(created, 'personal') || {
       resourceName: created.resourceName,
-      name: `${payload.givenName} ${payload.familyName}`.trim(),
+      etag: created.etag,
+      name: `${payload.givenName} ${payload.familyName}`.trim() || payload.email,
+      givenName: payload.givenName,
+      familyName: payload.familyName,
       email: payload.email,
+      phone: payload.phone,
+      organization: payload.organization,
+      jobTitle: payload.jobTitle,
+      source: 'personal',
+    }
+  );
+}
+
+export async function updateContact(
+  token: string,
+  resourceName: string,
+  payload: ContactFormPayload,
+  knownEtag?: string
+): Promise<WorkspaceContact> {
+  let etag = knownEtag;
+  try {
+    const latest = await googleApiFetch<RawPerson>(
+      token,
+      `https://people.googleapis.com/v1/${resourceName}?personFields=names,emailAddresses,phoneNumbers,organizations,photos`
+    );
+    if (latest.etag) etag = latest.etag;
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    if (!etag) throw err;
+  }
+
+  const body = {
+    etag,
+    names: [{ givenName: payload.givenName, familyName: payload.familyName }],
+    emailAddresses: payload.email ? [{ value: payload.email }] : [],
+    phoneNumbers: payload.phone ? [{ value: payload.phone }] : [],
+    organizations:
+      payload.organization || payload.jobTitle
+        ? [{ name: payload.organization || '', title: payload.jobTitle || '' }]
+        : [],
+  };
+
+  const updated = await googleApiFetch<RawPerson>(
+    token,
+    `https://people.googleapis.com/v1/${resourceName}:updateContact?updatePersonFields=names,emailAddresses,phoneNumbers,organizations&personFields=names,emailAddresses,phoneNumbers,organizations,photos`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }
+  );
+
+  return (
+    mapRawPerson(updated, 'personal') || {
+      resourceName: updated.resourceName || resourceName,
+      etag: updated.etag,
+      name: `${payload.givenName} ${payload.familyName}`.trim() || payload.email,
+      givenName: payload.givenName,
+      familyName: payload.familyName,
+      email: payload.email,
+      phone: payload.phone,
+      organization: payload.organization,
+      jobTitle: payload.jobTitle,
       source: 'personal',
     }
   );

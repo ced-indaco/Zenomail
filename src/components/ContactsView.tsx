@@ -5,6 +5,7 @@ import {
   FileSpreadsheet,
   Loader2,
   Mail,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
 import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 
 interface ContactsViewProps {
   token: string;
@@ -48,6 +50,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<WorkspaceContact | null>(null);
   const [showNew, setShowNew] = useState(false);
+  const [editTarget, setEditTarget] = useState<ContactEditTarget | null>(null);
 
   const [givenName, setGivenName] = useState('');
   const [familyName, setFamilyName] = useState('');
@@ -345,40 +348,59 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   .join('')
                   .toUpperCase();
                 return (
-                  <button
+                  <div
                     key={`${c.source}-${c.resourceName}-${c.email}`}
-                    type="button"
-                    onClick={() => setSelected(c)}
-                    className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors ${
+                    className={`group flex w-full items-center gap-2 pr-2 transition-colors ${
                       isSelected
                         ? 'bg-sky-50/90 dark:bg-sky-950/50'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                     }`}
                   >
-                    {c.photoUrl ? (
-                      <img
-                        src={c.photoUrl}
-                        alt={c.name}
-                        referrerPolicy="no-referrer"
-                        className="h-9 w-9 shrink-0 rounded-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/10 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/15 dark:text-[#479EF5]">
-                        {initials || '?'}
+                    <button
+                      type="button"
+                      onClick={() => setSelected(c)}
+                      className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left"
+                    >
+                      {c.photoUrl ? (
+                        <img
+                          src={c.photoUrl}
+                          alt={c.name}
+                          referrerPolicy="no-referrer"
+                          className="h-9 w-9 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/10 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/15 dark:text-[#479EF5]">
+                          {initials || '?'}
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {c.name}
+                        </p>
+                        <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                          {c.email || c.phone || c.organization || 'Nessun recapito'}
+                        </p>
                       </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {c.name}
-                      </p>
-                      <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                        {c.email || c.phone || c.organization || 'Nessun recapito'}
-                      </p>
-                    </div>
-                    <span className="text-[11px] text-slate-400">
-                      {c.source === 'directory' ? 'Azienda' : 'Personale'}
-                    </span>
-                  </button>
+                      <span className="text-[11px] text-slate-400">
+                        {c.source === 'directory' ? 'Azienda' : 'Personale'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelected(c);
+                        setEditTarget({ contact: c });
+                      }}
+                      title={
+                        c.source === 'personal'
+                          ? 'Modifica contatto'
+                          : 'Modifica / salva nei personali'
+                      }
+                      className="shrink-0 rounded-lg p-1.5 text-slate-400 opacity-70 hover:bg-white hover:text-[#0F6CBD] group-hover:opacity-100 dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -413,16 +435,26 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     </p>
                   </div>
                 </div>
-                {selected.email && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onComposeTo(selected.email, selected.name)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                    onClick={() => setEditTarget({ contact: selected })}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
-                    <Mail className="h-3.5 w-3.5" />
-                    Invia email
+                    <Pencil className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    {selected.source === 'personal' ? 'Modifica' : 'Modifica / Copia'}
                   </button>
-                )}
+                  {selected.email && (
+                    <button
+                      type="button"
+                      onClick={() => onComposeTo(selected.email, selected.name)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                    >
+                      <Mail className="h-3.5 w-3.5" />
+                      Invia email
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="mt-6 space-y-3 border-t border-slate-200 pt-5 text-sm dark:border-slate-800">
@@ -800,6 +832,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         loading={mutating}
         onConfirm={handleConfirm}
         onCancel={() => setPendingAction(null)}
+      />
+      <ContactEditModal
+        open={editTarget !== null}
+        token={token}
+        target={editTarget}
+        onClose={() => setEditTarget(null)}
+        onSaved={async (saved) => {
+          setSelected(saved);
+          await onRefresh();
+        }}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
       />
     </div>
   );

@@ -19,6 +19,7 @@ import {
   PanelBottom,
   PanelRight,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Type,
@@ -519,6 +520,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <option value="classic">Classica (Cartelle stile Outlook)</option>
                 <option value="gmail">Gmail (Principale, Promozioni, Social, Aggiornamenti, Forum)</option>
               </select>
+            </div>
+          </div>
+
+          {/* Logout automatico / Durata sessione (30 - 150 min) */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Logout automatico (durata sessione inattività)
+                </span>
+              </div>
+              <span className="rounded-md bg-white px-2.5 py-0.5 font-mono text-xs font-semibold text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]">
+                {preferences.sessionTimeoutMinutes} min
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Scegli dopo quanti minuti di inattività disconnettere automaticamente Zeno (tra 30 e 150 minuti). Oltre i 60 minuti Google può richiedere un semplice click di rinnovo del token senza chiudere le tue email o bozze aperte.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[30, 45, 60, 90, 120, 150].map((mins) => {
+                const active = preferences.sessionTimeoutMinutes === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => onUpdatePreferences({ sessionTimeoutMinutes: mins })}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                    }`}
+                  >
+                    {mins} min{mins === 60 ? ' (predefinito)' : ''}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-3 flex items-center gap-3">
+              <span className="font-mono text-[11px] text-slate-500">30m</span>
+              <input
+                type="range"
+                min={30}
+                max={150}
+                step={5}
+                value={preferences.sessionTimeoutMinutes}
+                onChange={(e) =>
+                  onUpdatePreferences({ sessionTimeoutMinutes: Number(e.target.value) })
+                }
+                aria-label="Logout automatico in minuti"
+                className="flex-1 accent-[#0F6CBD]"
+              />
+              <span className="font-mono text-[11px] text-slate-500">150m</span>
             </div>
           </div>
 

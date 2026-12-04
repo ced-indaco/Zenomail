@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calendar as CalendarIcon,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
   ExternalLink,
   MapPin,
+  Palette,
   Plus,
   RefreshCw,
   Trash2,
@@ -14,12 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CalendarEventColorOption,
   createEvent,
   deleteEvent,
   listCalendars,
   listEvents,
+  resolveEventAccentColor,
+  updateEventColor,
   WorkspaceCalendar,
   WorkspaceEvent,
+  ZENO_EVENT_COLORS,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -138,11 +144,118 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return toLocalDateInput(d);
   });
   const [addMeetLink, setAddMeetLink] = useState(true);
+  const [newEventColor, setNewEventColor] = useState<CalendarEventColorOption | null>(null);
+  const [localColorOverrides, setLocalColorOverrides] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem('zeno_cal_event_colors_v1');
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [quickColorTarget, setQuickColorTarget] = useState<WorkspaceEvent | null>(null);
+  const [savingColorId, setSavingColorId] = useState<string | null>(null);
 
   const [pendingAction, setPendingAction] = useState<
     { type: 'create' } | { type: 'delete'; event: WorkspaceEvent } | null
   >(null);
   const [mutating, setMutating] = useState(false);
+
+  const persistLocalColorOverride = useCallback(
+    (calendarId: string, eventId: string, hex: string | null) => {
+      const key = `${calendarId || 'primary'}:${eventId}`;
+      setLocalColorOverrides((prev) => {
+        const next = { ...prev };
+        if (hex) {
+          next[key] = hex;
+        } else {
+          delete next[key];
+        }
+        try {
+          localStorage.setItem('zeno_cal_event_colors_v1', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleChangeEventColor = async (
+    ev: WorkspaceEvent,
+    colorOption: CalendarEventColorOption | null
+  ) => {
+    const calId = ev.calendarId || 'primary';
+    const nextPrivate = {
+      ...(ev.extendedProperties?.private || {}),
+    };
+    if (colorOption) {
+      nextPrivate.zenoColor = colorOption.hex;
+    } else {
+      delete nextPrivate.zenoColor;
+    }
+
+    const optimisticPatch: WorkspaceEvent = {
+      ...ev,
+      colorId: colorOption ? colorOption.googleColorId : undefined,
+      extendedProperties: {
+        ...(ev.extendedProperties || {}),
+        private: nextPrivate,
+      },
+    };
+
+    // Instant optimistic update
+    persistLocalColorOverride(calId, ev.id, colorOption ? colorOption.hex : null);
+    setEvents((prev) =>
+      prev.map((item) => (item.id === ev.id && (item.calendarId || 'primary') === calId ? optimisticPatch : item))
+    );
+    setSelectedEvent((prev) =>
+      prev && prev.id === ev.id && (prev.calendarId || 'primary') === calId ? optimisticPatch : prev
+    );
+    setQuickColorTarget(null);
+    setSavingColorId(ev.id);
+
+    try {
+      const updated = await updateEventColor(
+        token,
+        calId,
+        ev.id,
+        colorOption,
+        ev.extendedProperties?.private
+      );
+      const merged: WorkspaceEvent = {
+        ...optimisticPatch,
+        ...updated,
+        calendarId: calId,
+        calendarColor: ev.calendarColor,
+      };
+      setEvents((prev) =>
+        prev.map((item) => (item.id === ev.id && (item.calendarId || 'primary') === calId ? merged : item))
+      );
+      setSelectedEvent((prev) =>
+        prev && prev.id === ev.id && (prev.calendarId || 'primary') === calId ? merged : prev
+      );
+      onNotify(
+        colorOption
+          ? `Colore evento impostato su "${colorOption.name}".`
+          : 'Colore predefinito del calendario ripristinato.',
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        // Keep local color override even if the calendar is read-only / shared
+        onNotify(
+          'Colore applicato in Zeno (questo calendario potrebbe essere in sola lettura su Google).',
+          'success'
+        );
+      }
+    } finally {
+      setSavingColorId(null);
+    }
+  };
 
   const handleChangeViewMode = (mode: CalendarViewMode) => {
     setViewMode(mode);
@@ -316,6 +429,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             .map((a) => a.trim())
             .filter(Boolean),
           addMeetLink,
+          colorOption: newEventColor,
         });
         onNotify('Evento creato in Google Calendar.', 'success');
         setShowNewModal(false);
@@ -323,6 +437,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         setLocation('');
         setDescription('');
         setAttendees('');
+        setNewEventColor(null);
       } else {
         await deleteEvent(
           token,
@@ -533,20 +648,38 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       )}
                     </div>
                     <div className="mt-1.5 space-y-1">
-                      {dayEvents.slice(0, 3).map((ev) => (
-                        <button
-                          key={`${ev.calendarId}-${ev.id}`}
-                          type="button"
-                          onClick={() => setSelectedEvent(ev)}
-                          className="flex w-full items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-left text-[11px] text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                        >
-                          <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
-                          />
-                          <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
-                        </button>
-                      ))}
+                      {dayEvents.slice(0, 3).map((ev) => {
+                        const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                        return (
+                          <button
+                            key={`${ev.calendarId}-${ev.id}`}
+                            type="button"
+                            onClick={() => setSelectedEvent(ev)}
+                            style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
+                            className="group/ev flex w-full items-center justify-between gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-left text-[11px] text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          >
+                            <span className="flex min-w-0 items-center gap-1">
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: evColor }}
+                              />
+                              <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
+                            </span>
+                            <span
+                              role="button"
+                              tabIndex={-1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setQuickColorTarget(ev);
+                              }}
+                              title="Cambia colore evento"
+                              className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700 group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-white"
+                            >
+                              <Palette className="h-2.5 w-2.5" />
+                            </span>
+                          </button>
+                        );
+                      })}
                       {dayEvents.length > 3 && (
                         <p className="px-1 text-[10px] font-medium text-slate-500">
                           +{dayEvents.length - 3} altri
@@ -600,17 +733,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 minute: '2-digit',
                               })
                             : 'Tutto il giorno';
+                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
                           return (
                             <button
                               key={`${ev.calendarId}-${ev.id}`}
                               type="button"
                               onClick={() => setSelectedEvent(ev)}
-                              className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-left hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950/60"
+                              style={{ borderLeftColor: evColor, borderLeftWidth: '4px' }}
+                              className="group/ev flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-left hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950/60"
                             >
                               <div className="flex min-w-0 items-center gap-3">
                                 <span
                                   className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                  style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
+                                  style={{ backgroundColor: evColor }}
                                 />
                                 <span className="w-20 shrink-0 font-mono text-xs font-medium text-slate-500 tabular-nums">
                                   {startStr}
@@ -619,11 +754,25 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   {ev.summary || '(Senza titolo)'}
                                 </span>
                               </div>
-                              {ev.hangoutLink && (
-                                <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
-                                  <Video className="h-3.5 w-3.5" /> Meet
+                              <div className="flex shrink-0 items-center gap-2">
+                                {ev.hangoutLink && (
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                                    <Video className="h-3.5 w-3.5" /> Meet
+                                  </span>
+                                )}
+                                <span
+                                  role="button"
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setQuickColorTarget(ev);
+                                  }}
+                                  title="Cambia colore evento"
+                                  className="rounded p-1 text-slate-400 opacity-70 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-800"
+                                >
+                                  <Palette className="h-3.5 w-3.5" />
                                 </span>
-                              )}
+                              </div>
                             </button>
                           );
                         })}
@@ -693,19 +842,35 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 minute: '2-digit',
                               })
                             : 'Tutto il giorno';
+                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
                           return (
                             <button
                               key={`${ev.calendarId}-${ev.id}`}
                               type="button"
                               onClick={() => setSelectedEvent(ev)}
-                              className="w-full rounded-lg border border-slate-200 bg-slate-50/80 p-2 text-left transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5] dark:hover:bg-slate-800"
+                              style={{ borderLeftColor: evColor, borderLeftWidth: '4px' }}
+                              className="group/ev w-full rounded-lg border border-slate-200 bg-slate-50/80 p-2 text-left transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5] dark:hover:bg-slate-800"
                             >
-                              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 tabular-nums dark:text-slate-400">
+                              <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 tabular-nums dark:text-slate-400">
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: evColor }}
+                                  />
+                                  <span>{startStr}</span>
+                                </div>
                                 <span
-                                  className="h-2 w-2 shrink-0 rounded-full"
-                                  style={{ backgroundColor: ev.calendarColor || '#0F6CBD' }}
-                                />
-                                <span>{startStr}</span>
+                                  role="button"
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setQuickColorTarget(ev);
+                                  }}
+                                  title="Cambia colore evento (1 click)"
+                                  className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
+                                >
+                                  <Palette className="h-3 w-3" />
+                                </span>
                               </div>
                               <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
                                 {ev.summary || '(Senza titolo)'}
@@ -729,99 +894,216 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       </div>
 
       {/* Selected Event Inspector Modal */}
-      {selectedEvent && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/40 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
-                  <CalendarIcon className="h-5 w-5" />
-                </div>
-                <div>
-                  <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                    {selectedEvent.summary || '(Senza titolo)'}
-                  </h3>
-                  <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                    <Clock className="h-3.5 w-3.5" />
-                    {selectedEvent.start.dateTime
-                      ? `${new Date(selectedEvent.start.dateTime).toLocaleString('it-IT', {
-                          weekday: 'short',
-                          day: 'numeric',
-                          month: 'short',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}`
-                      : selectedEvent.start.date}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedEvent(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
-              {selectedEvent.location && (
-                <div className="flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-slate-400" />
-                  <span>{selectedEvent.location}</span>
-                </div>
-              )}
-              {selectedEvent.hangoutLink && (
-                <a
-                  href={selectedEvent.hangoutLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-2 rounded-lg bg-sky-50 px-3 py-2 font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:bg-sky-950/60 dark:text-[#479EF5]"
-                >
-                  <Video className="h-4 w-4" />
-                  Partecipa con Google Meet
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              )}
-              {selectedEvent.attendees && selectedEvent.attendees.length > 0 && (
-                <div className="flex items-start gap-2 pt-1">
-                  <Users className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-                  <div className="space-y-0.5">
-                    {selectedEvent.attendees.map((a) => (
-                      <p key={a.email}>
-                        {a.displayName ? `${a.displayName} (${a.email})` : a.email}
-                      </p>
-                    ))}
+      {selectedEvent && (() => {
+        const activeColorHex = resolveEventAccentColor(selectedEvent, localColorOverrides);
+        return (
+          <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/40 p-4">
+            <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div
+                    className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-white shadow-xs"
+                    style={{ backgroundColor: activeColorHex }}
+                  >
+                    <CalendarIcon className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                      {selectedEvent.summary || '(Senza titolo)'}
+                    </h3>
+                    <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                      <Clock className="h-3.5 w-3.5" />
+                      {selectedEvent.start.dateTime
+                        ? `${new Date(selectedEvent.start.dateTime).toLocaleString('it-IT', {
+                            weekday: 'short',
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}`
+                        : selectedEvent.start.date}
+                    </p>
                   </div>
                 </div>
-              )}
-              {selectedEvent.description && (
-                <p className="whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
-                  {selectedEvent.description}
-                </p>
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedEvent(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
 
-            <div className="mt-6 flex items-center justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setPendingAction({ type: 'delete', event: selectedEvent })}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Elimina evento
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedEvent(null)}
-                className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                Chiudi
-              </button>
+              <div className="mt-4 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                {selectedEvent.location && (
+                  <div className="flex items-center gap-2">
+                    <MapPin className="h-4 w-4 text-slate-400" />
+                    <span>{selectedEvent.location}</span>
+                  </div>
+                )}
+                {selectedEvent.hangoutLink && (
+                  <a
+                    href={selectedEvent.hangoutLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 rounded-lg bg-sky-50 px-3 py-2 font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                  >
+                    <Video className="h-4 w-4" />
+                    Partecipa con Google Meet
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+                {selectedEvent.attendees && selectedEvent.attendees.length > 0 && (
+                  <div className="flex items-start gap-2 pt-1">
+                    <Users className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                    <div className="space-y-0.5">
+                      {selectedEvent.attendees.map((a) => (
+                        <p key={a.email}>
+                          {a.displayName ? `${a.displayName} (${a.email})` : a.email}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {selectedEvent.description && (
+                  <p className="whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
+                    {selectedEvent.description}
+                  </p>
+                )}
+              </div>
+
+              {/* 1-Click 24-Color Picker */}
+              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    <Palette className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    Colore evento (1 click)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingColorId === selectedEvent.id}
+                    onClick={() => void handleChangeEventColor(selectedEvent, null)}
+                    className="text-[11px] font-medium text-slate-500 hover:text-[#0F6CBD] dark:text-slate-400 dark:hover:text-[#479EF5]"
+                  >
+                    Predefinito
+                  </button>
+                </div>
+                <div className="mt-2.5 grid grid-cols-8 gap-2">
+                  {ZENO_EVENT_COLORS.map((c) => {
+                    const isSelected = activeColorHex.toLowerCase() === c.hex.toLowerCase();
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        disabled={savingColorId === selectedEvent.id}
+                        onClick={() => void handleChangeEventColor(selectedEvent, c)}
+                        title={c.name}
+                        aria-label={`Imposta colore ${c.name}`}
+                        style={{ backgroundColor: c.hex }}
+                        className={`flex h-7 w-7 items-center justify-center rounded-full border-2 transition-transform hover:scale-110 ${
+                          isSelected
+                            ? 'border-slate-900 ring-2 ring-slate-900/20 dark:border-white dark:ring-white/30'
+                            : 'border-white/90 dark:border-slate-900'
+                        }`}
+                      >
+                        {isSelected && <Check className="h-3.5 w-3.5 text-white drop-shadow-xs" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPendingAction({ type: 'delete', event: selectedEvent })}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Elimina evento
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedEvent(null)}
+                  className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Chiudi
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* Quick 1-Click Color Modal directly from Calendar Cards */}
+      {quickColorTarget && (() => {
+        const activeColorHex = resolveEventAccentColor(quickColorTarget, localColorOverrides);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setQuickColorTarget(null);
+            }}
+          >
+            <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Colore evento
+                  </p>
+                  <h4 className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                    {quickColorTarget.summary || '(Senza titolo)'}
+                  </h4>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickColorTarget(null)}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mt-3.5 grid grid-cols-6 gap-2.5">
+                {ZENO_EVENT_COLORS.map((c) => {
+                  const isSelected = activeColorHex.toLowerCase() === c.hex.toLowerCase();
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => void handleChangeEventColor(quickColorTarget, c)}
+                      title={c.name}
+                      style={{ backgroundColor: c.hex }}
+                      className={`flex h-8 w-8 items-center justify-center rounded-full border-2 transition-transform hover:scale-110 ${
+                        isSelected
+                          ? 'border-slate-900 ring-2 ring-slate-900/20 dark:border-white dark:ring-white/30'
+                          : 'border-white dark:border-slate-900'
+                      }`}
+                    >
+                      {isSelected && <Check className="h-4 w-4 text-white drop-shadow-xs" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-4 flex justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => void handleChangeEventColor(quickColorTarget, null)}
+                  className="text-xs font-medium text-slate-500 hover:text-[#0F6CBD] dark:text-slate-400"
+                >
+                  Ripristina predefinito
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickColorTarget(null)}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                >
+                  Chiudi
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* New Event Modal */}
       {showNewModal && (
@@ -914,6 +1196,44 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 />
                 Genera automaticamente link Google Meet
               </label>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Colore evento (opzionale)
+                  </label>
+                  {newEventColor && (
+                    <button
+                      type="button"
+                      onClick={() => setNewEventColor(null)}
+                      className="text-[11px] font-medium text-slate-500 hover:text-[#0F6CBD]"
+                    >
+                      Predefinito
+                    </button>
+                  )}
+                </div>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {ZENO_EVENT_COLORS.map((c) => {
+                    const active = newEventColor?.id === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setNewEventColor(active ? null : c)}
+                        title={c.name}
+                        style={{ backgroundColor: c.hex }}
+                        className={`flex h-6 w-6 items-center justify-center rounded-full border-2 transition-transform hover:scale-110 ${
+                          active
+                            ? 'border-slate-900 ring-2 ring-slate-900/20 dark:border-white'
+                            : 'border-white dark:border-slate-900'
+                        }`}
+                      >
+                        {active && <Check className="h-3 w-3 text-white" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">

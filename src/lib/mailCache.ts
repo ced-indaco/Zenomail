@@ -16,7 +16,7 @@ interface CachedThreadEntry {
   ts: number;
 }
 
-const DB_NAME = 'zeno_mail_cache_v1';
+const DB_NAME = 'zeno_mail_cache_v2';
 const DB_VERSION = 1;
 const STORE_FOLDERS = 'folders';
 const STORE_THREADS = 'threads';

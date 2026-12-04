@@ -26,6 +26,7 @@ export interface UserPreferences {
   autoMarkReadDelaySec: number; // default 5; -1 disables auto mark read
   signature: string; // rich HTML or legacy plain text
   pinnedGroupEmails: string[];
+  sessionTimeoutMinutes: number; // 30..150 (default 60)
   updatedAt: number;
 }
 
@@ -79,6 +80,7 @@ export function getDefaultPreferences(): UserPreferences {
     autoMarkReadDelaySec: 5,
     signature: legacySig,
     pinnedGroupEmails: [],
+    sessionTimeoutMinutes: 60,
     updatedAt: 0,
   };
 }
@@ -175,6 +177,7 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
     pinnedGroupEmails: Array.isArray(raw.pinnedGroupEmails)
       ? raw.pinnedGroupEmails.filter((e): e is string => typeof e === 'string' && e.includes('@'))
       : [],
+    sessionTimeoutMinutes: clamp(raw.sessionTimeoutMinutes, 30, 150, 60),
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
   };
 }

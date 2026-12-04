@@ -257,13 +257,43 @@ function encodeUtf8Header(text: string): string {
 
 export function parseEmailAddress(raw: string): { name: string; email: string } {
   if (!raw) return { name: 'Sconosciuto', email: '' };
-  const match = raw.match(/^(?:"?([^"]*)"?\s*)?<?([^\s<>]+@[^\s<>]+)>?$/);
-  if (match) {
-    const email = (match[2] || '').trim();
-    const name = (match[1] || '').trim().replace(/^["']|["']$/g, '') || email;
+  const trimmed = raw.trim();
+
+  // Case 1: Display Name <email@domain> or <email@domain>
+  const angleMatch = trimmed.match(/^(.*?)<\s*([^\s<>]+@[^\s<>]+)\s*>\s*$/);
+  if (angleMatch) {
+    const email = angleMatch[2].trim();
+    const name = angleMatch[1].trim().replace(/^["']+|["']+$/g, '').trim() || email;
     return { name, email };
   }
-  return { name: raw.trim(), email: raw.trim() };
+
+  // Case 2: Any embedded <email@domain> with trailing comment/note
+  const embeddedAngle = trimmed.match(/<\s*([^\s<>]+@[^\s<>]+)\s*>/);
+  if (embeddedAngle) {
+    const email = embeddedAngle[1].trim();
+    const before = trimmed
+      .slice(0, embeddedAngle.index)
+      .trim()
+      .replace(/^["']+|["']+$/g, '')
+      .trim();
+    return { name: before || email, email };
+  }
+
+  // Case 3: Bare email address (with or without surrounding quotes)
+  const unquoted = trimmed.replace(/^["']+|["']+$/g, '').trim();
+  if (/^[^\s<>]+@[^\s<>]+$/.test(unquoted)) {
+    return { name: unquoted, email: unquoted };
+  }
+
+  // Case 4: Whitespace-separated "Name email@domain"
+  const trailingEmailMatch = trimmed.match(/^(.*?)\s+([^\s<>]+@[^\s<>]+)$/);
+  if (trailingEmailMatch) {
+    const email = trailingEmailMatch[2].trim();
+    const name = trailingEmailMatch[1].trim().replace(/^["']+|["']+$/g, '').trim() || email;
+    return { name, email };
+  }
+
+  return { name: unquoted || 'Sconosciuto', email: unquoted };
 }
 
 interface RawGmailPart {

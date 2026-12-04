@@ -64,12 +64,39 @@ export const initAuth = (
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
+    provider.setCustomParameters({
+      prompt: 'select_account',
+    });
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Impossibile ottenere il token di accesso da Google.');
     }
 
+    cachedAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+};
+
+export const refreshAccessToken = async (
+  emailHint?: string
+): Promise<{ user: User; accessToken: string } | null> => {
+  try {
+    isSigningIn = true;
+    const refreshProvider = new GoogleAuthProvider();
+    SCOPES.forEach((scope) => refreshProvider.addScope(scope));
+    if (emailHint && emailHint.trim()) {
+      refreshProvider.setCustomParameters({
+        login_hint: emailHint.trim(),
+      });
+    }
+    const result = await signInWithPopup(auth, refreshProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Impossibile rinnovare il token di accesso Google.');
+    }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {

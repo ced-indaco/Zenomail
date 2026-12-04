@@ -33,16 +33,19 @@ import {
   PanelLeftOpen,
   PanelRight,
   Paperclip,
+  Pencil,
   PenSquare,
   Plus,
   RefreshCw,
   Reply,
   ReplyAll,
+  Search,
   Send,
   ShieldAlert,
   Sparkles,
   Star,
   Trash2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -118,6 +121,7 @@ import {
 } from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
 
 interface MailViewProps {
@@ -158,6 +162,7 @@ interface MailViewProps {
   scheduledRefreshTick?: number;
   onScheduledChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
+  onContactsChanged?: () => Promise<void> | void;
 }
 
 type SystemFolderKey =
@@ -261,6 +266,7 @@ export const MailView: React.FC<MailViewProps> = ({
   scheduledRefreshTick,
   onScheduledChanged,
   openThreadRequest,
+  onContactsChanged,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -280,9 +286,11 @@ export const MailView: React.FC<MailViewProps> = ({
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [folderFilter, setFolderFilter] = useState('');
   const [showAddGroupInput, setShowAddGroupInput] = useState(false);
   const [newGroupEmail, setNewGroupEmail] = useState('');
   const [discoveredGroupsMap, setDiscoveredGroupsMap] = useState<Record<string, DiscoveredGroup>>({});
+  const [contactEditTarget, setContactEditTarget] = useState<ContactEditTarget | null>(null);
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
@@ -1148,6 +1156,38 @@ export const MailView: React.FC<MailViewProps> = ({
   const userLabels = useMemo(
     () => labels.filter((l) => l.type === 'user').sort((a, b) => a.name.localeCompare(b.name)),
     [labels]
+  );
+
+  const filteredUserLabels = useMemo(() => {
+    const q = folderFilter.trim().toLowerCase();
+    if (!q) return userLabels;
+    return userLabels.filter((l) => l.name.toLowerCase().includes(q));
+  }, [userLabels, folderFilter]);
+
+  const contactByEmail = useMemo(() => {
+    const map = new Map<string, WorkspaceContact>();
+    for (const c of contacts) {
+      const key = (c.email || '').trim().toLowerCase();
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing || (existing.source !== 'personal' && c.source === 'personal')) {
+        map.set(key, c);
+      }
+    }
+    return map;
+  }, [contacts]);
+
+  const openQuickContactEdit = useCallback(
+    (email: string, name?: string) => {
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const match = cleanEmail ? contactByEmail.get(cleanEmail) || null : null;
+      setContactEditTarget({
+        contact: match,
+        email: (email || '').trim(),
+        name: (name || '').trim(),
+      });
+    },
+    [contactByEmail]
   );
 
   const labelById = useMemo(() => {
@@ -2069,10 +2109,10 @@ export const MailView: React.FC<MailViewProps> = ({
     <div
       ref={containerRef}
       style={layoutVars}
-      className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
     >
       {/* Outlook Contextual Ribbon */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -2168,7 +2208,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <ChevronDown className="h-3 w-3" />
             </button>
             {showMoveMenu && (
-              <div className="absolute left-0 top-9 z-30 w-52 rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-72 w-56 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
                 {userLabels.length === 0 ? (
                   <p className="px-3 py-2 text-xs text-slate-500">Nessuna cartella personalizzata</p>
                 ) : (
@@ -2335,7 +2375,7 @@ export const MailView: React.FC<MailViewProps> = ({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Pane 1: Folders Tree + Gruppi */}
         {!isFoldersCollapsed && (
-        <aside className="zeno-scroll hidden shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80 md:flex md:w-[var(--zeno-mail-folders-w)]">
+        <aside className="zeno-scroll hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]">
           <div className="mb-3">
             <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Preferiti
@@ -2564,33 +2604,64 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             )}
 
-            <div className="mt-0.5 space-y-0.5">
-              {userLabels.map((lbl) => {
-                const active = activeFolder === lbl.id;
-                const unread = lbl.threadsUnread || 0;
-                return (
+            {userLabels.length > 6 && (
+              <div className="relative mb-1.5 mt-1 px-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={folderFilter}
+                  onChange={(e) => setFolderFilter(e.target.value)}
+                  placeholder="Filtra cartelle..."
+                  aria-label="Filtra cartelle"
+                  className="w-full rounded-md border border-slate-200 bg-white py-1 pl-7 pr-6 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                {folderFilter && (
                   <button
-                    key={lbl.id}
                     type="button"
-                    onClick={() => setActiveFolder(lbl.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
+                    onClick={() => setFolderFilter('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    title="Pulisci filtro"
                   >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate">{lbl.name}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
-                      </span>
-                    )}
+                    <X className="h-3 w-3" />
                   </button>
-                );
-              })}
+                )}
+              </div>
+            )}
+
+            <div className="mt-0.5 space-y-0.5">
+              {filteredUserLabels.length === 0 && folderFilter.trim() ? (
+                <p className="px-2.5 py-2 text-[11px] text-slate-400">
+                  Nessuna cartella per "{folderFilter.trim()}"
+                </p>
+              ) : (
+                filteredUserLabels.map((lbl) => {
+                  const active = activeFolder === lbl.id;
+                  const unread = lbl.threadsUnread || 0;
+                  return (
+                    <button
+                      key={lbl.id}
+                      type="button"
+                      onClick={() => setActiveFolder(lbl.id)}
+                      title={lbl.name}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                          : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <span className="truncate">{lbl.name}</span>
+                      </span>
+                      {unread > 0 && (
+                        <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
+                          {unread}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         </aside>
@@ -3025,10 +3096,35 @@ export const MailView: React.FC<MailViewProps> = ({
                           <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                             {openedMsgEmail.subject}
                           </h1>
-                          <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-                            <strong>{openedMsgEmail.senderName}</strong>{' '}
-                            {openedMsgEmail.senderEmail ? `<${openedMsgEmail.senderEmail}>` : ''}
-                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                            <span>
+                              <strong>{openedMsgEmail.senderName}</strong>{' '}
+                              {openedMsgEmail.senderEmail &&
+                              openedMsgEmail.senderEmail.toLowerCase() !==
+                                openedMsgEmail.senderName.toLowerCase()
+                                ? `<${openedMsgEmail.senderEmail}>`
+                                : ''}
+                            </span>
+                            {openedMsgEmail.senderEmail && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openQuickContactEdit(
+                                    openedMsgEmail.senderEmail,
+                                    openedMsgEmail.senderName
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                                title="Modifica o salva questo contatto in Google Contacts"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                {contactByEmail.get(openedMsgEmail.senderEmail.toLowerCase())?.source ===
+                                'personal'
+                                  ? 'Modifica contatto'
+                                  : 'Salva contatto'}
+                              </button>
+                            )}
+                          </div>
                           <p className="mt-0.5 text-xs text-slate-500">
                             A: {openedMsgEmail.displayTo || '—'} ·{' '}
                             {new Date(openedMsgEmail.deliveryTime).toLocaleString('it-IT')}
@@ -3474,9 +3570,40 @@ export const MailView: React.FC<MailViewProps> = ({
                                     <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                                       {msg.fromName}
                                     </span>
-                                    <span className="truncate text-xs text-slate-500 dark:text-slate-400">
-                                      &lt;{msg.fromEmail}&gt;
-                                    </span>
+                                    {msg.fromEmail &&
+                                      msg.fromEmail.toLowerCase() !== msg.fromName.toLowerCase() && (
+                                        <span className="truncate text-xs text-slate-500 dark:text-slate-400">
+                                          &lt;{msg.fromEmail}&gt;
+                                        </span>
+                                      )}
+                                    {msg.fromEmail && (() => {
+                                      const matched = contactByEmail.get(
+                                        msg.fromEmail.trim().toLowerCase()
+                                      );
+                                      const isPersonal = matched?.source === 'personal';
+                                      return (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openQuickContactEdit(msg.fromEmail, msg.fromName);
+                                          }}
+                                          title={
+                                            isPersonal
+                                              ? 'Modifica scheda contatto in 1 click'
+                                              : 'Salva o modifica contatto in Google Contacts'
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                                        >
+                                          {isPersonal ? (
+                                            <Pencil className="h-3 w-3" />
+                                          ) : (
+                                            <UserPlus className="h-3 w-3" />
+                                          )}
+                                          <span>{isPersonal ? 'Modifica contatto' : 'Salva contatto'}</span>
+                                        </button>
+                                      );
+                                    })()}
                                   </div>
                                   <p className="truncate text-xs text-slate-500 dark:text-slate-400">
                                     A: {msg.to || 'me'}
@@ -3756,6 +3883,17 @@ export const MailView: React.FC<MailViewProps> = ({
           </div>
         </div>
       )}
+      <ContactEditModal
+        open={contactEditTarget !== null}
+        token={token}
+        target={contactEditTarget}
+        onClose={() => setContactEditTarget(null)}
+        onSaved={async () => {
+          await onContactsChanged?.();
+        }}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

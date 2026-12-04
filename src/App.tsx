@@ -4,11 +4,14 @@ import {
   Bell,
   BellOff,
   Check,
+  Clock,
   Eye,
   LogOut,
   Palette,
+  RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Type,
@@ -25,6 +28,7 @@ import {
   googleSignIn,
   initAuth,
   logout,
+  refreshAccessToken,
 } from './lib/workspaceAuth';
 import {
   ChatAppNotConfiguredError,
@@ -168,6 +172,10 @@ export default function App() {
   const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
   const chatUnavailableRef = useRef(false);
   const sendingScheduledIdsRef = useRef<Set<string>>(new Set());
+  const [sessionRefreshNeeded, setSessionRefreshNeeded] = useState(false);
+  const [refreshingSession, setRefreshingSession] = useState(false);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const sessionTimeoutMinutesRef = useRef<number>(preferences.sessionTimeoutMinutes);
 
   useEffect(() => {
     tokenRef.current = token;
@@ -216,6 +224,10 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    sessionTimeoutMinutesRef.current = preferences.sessionTimeoutMinutes;
+  }, [preferences.sessionTimeoutMinutes]);
+
   const notify = useCallback((message: string, type: 'success' | 'error' = 'success') => {
     const id = Date.now();
     setToast({ id, message, type });
@@ -225,8 +237,19 @@ export default function App() {
   }, []);
 
   const handleAuthExpired = useCallback(() => {
+    const timeoutMs = (sessionTimeoutMinutesRef.current || 60) * 60_000;
+    const idleMs = Date.now() - lastActivityAtRef.current;
     clearCachedToken();
+
+    // If user is still within their configured session timeout window (e.g. 90-150 min),
+    // keep the active workspace intact and prompt a 1-click Google OAuth token renewal.
+    if (userEmailRef.current && idleMs < timeoutMs) {
+      setSessionRefreshNeeded(true);
+      return;
+    }
+
     setToken(null);
+    setSessionRefreshNeeded(false);
     setNeedsAuth(true);
     loadedEmailRef.current = '';
     setAuthError('La sessione Google Workspace è scaduta. Accedi nuovamente per continuare.');
@@ -342,7 +365,7 @@ export default function App() {
       ]);
       const seen = new Set<string>();
       const merged: WorkspaceContact[] = [];
-      for (const c of [...directory, ...personal]) {
+      for (const c of [...personal, ...directory]) {
         const key = (c.email || c.resourceName).toLowerCase();
         if (!seen.has(key)) {
           seen.add(key);
@@ -497,14 +520,16 @@ export default function App() {
   }, [token, needsAuth, user?.displayName, user?.email, handleAuthExpired, triggerChatAlert]);
 
   useEffect(() => {
-    if (!token || needsAuth) {
-      prevUnreadCountRef.current = null;
-      setUnreadCount(0);
-      setChatUnreadBySpace({});
-      chatLastSeenMsgRef.current = {};
-      chatNotifiedMsgNamesRef.current.clear();
-      chatUnavailableRef.current = false;
-      updateAppBadge(0);
+    if (!token || needsAuth || sessionRefreshNeeded) {
+      if (!token || needsAuth) {
+        prevUnreadCountRef.current = null;
+        setUnreadCount(0);
+        setChatUnreadBySpace({});
+        chatLastSeenMsgRef.current = {};
+        chatNotifiedMsgNamesRef.current.clear();
+        chatUnavailableRef.current = false;
+        updateAppBadge(0);
+      }
       return;
     }
     void pollInboxUnread();
@@ -521,7 +546,53 @@ export default function App() {
       window.clearInterval(mailTimer);
       window.clearInterval(chatTimer);
     };
-  }, [token, needsAuth, refreshTrigger, pollInboxUnread, pollChatNotifications]);
+  }, [token, needsAuth, sessionRefreshNeeded, refreshTrigger, pollInboxUnread, pollChatNotifications]);
+
+  // Configurable inactivity auto-logout monitor (30..150 minutes)
+  useEffect(() => {
+    if (!token || needsAuth) return;
+
+    lastActivityAtRef.current = Date.now();
+    let lastTouch = Date.now();
+
+    const markActivity = () => {
+      const now = Date.now();
+      if (now - lastTouch > 4000) {
+        lastTouch = now;
+        lastActivityAtRef.current = now;
+      }
+    };
+
+    const events: (keyof WindowEventMap)[] = ['mousedown', 'keydown', 'touchstart', 'scroll'];
+    for (const evName of events) {
+      window.addEventListener(evName, markActivity, { passive: true });
+    }
+
+    const timeoutCheck = window.setInterval(async () => {
+      const limitMins = preferences.sessionTimeoutMinutes || 60;
+      const elapsed = Date.now() - lastActivityAtRef.current;
+      if (elapsed >= limitMins * 60_000) {
+        window.clearInterval(timeoutCheck);
+        setSessionRefreshNeeded(false);
+        await logout();
+        loadedEmailRef.current = '';
+        drivePrefsFileIdRef.current = null;
+        setToken(null);
+        setUser(null);
+        setNeedsAuth(true);
+        setAuthError(
+          `Disconnessione automatica dopo ${limitMins} minuti di inattività. Accedi nuovamente per continuare.`
+        );
+      }
+    }, 15_000);
+
+    return () => {
+      for (const evName of events) {
+        window.removeEventListener(evName, markActivity);
+      }
+      window.clearInterval(timeoutCheck);
+    };
+  }, [token, needsAuth, preferences.sessionTimeoutMinutes]);
 
   useEffect(() => {
     const cleanEmail = (user?.email || '').trim().toLowerCase();
@@ -622,8 +693,10 @@ export default function App() {
     try {
       const result = await googleSignIn();
       if (result) {
+        lastActivityAtRef.current = Date.now();
         setUser(result.user);
         setToken(result.accessToken);
+        setSessionRefreshNeeded(false);
         setNeedsAuth(false);
       }
     } catch (err) {
@@ -637,8 +710,33 @@ export default function App() {
     }
   };
 
+  const handleRefreshGoogleSession = async () => {
+    setRefreshingSession(true);
+    try {
+      const result = await refreshAccessToken(user?.email || undefined);
+      if (result) {
+        lastActivityAtRef.current = Date.now();
+        setUser(result.user);
+        setToken(result.accessToken);
+        setSessionRefreshNeeded(false);
+        setRefreshTrigger((n) => n + 1);
+        notify('Sessione Google Workspace rinnovata.', 'success');
+      }
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Impossibile rinnovare la sessione. Riprova.',
+        'error'
+      );
+    } finally {
+      setRefreshingSession(false);
+    }
+  };
+
   const handleLogout = async () => {
     setProfileMenuOpen(false);
+    setSessionRefreshNeeded(false);
     await logout();
     loadedEmailRef.current = '';
     drivePrefsFileIdRef.current = null;
@@ -1134,8 +1232,8 @@ export default function App() {
         />
 
         {/* Active Module Viewport */}
-        <main className="min-w-0 flex-1 overflow-hidden">
-          <div className={activeModule === 'mail' ? 'h-full w-full' : 'hidden'}>
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <div className={activeModule === 'mail' ? 'flex-1 min-h-0 w-full' : 'hidden'}>
             <MailView
               isActive={activeModule === 'mail'}
               token={token}
@@ -1192,6 +1290,7 @@ export default function App() {
               scheduledRefreshTick={scheduledRefreshTick}
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
               openThreadRequest={openThreadRequest}
+              onContactsChanged={loadWorkspaceContacts}
             />
           </div>
 
@@ -1388,6 +1487,57 @@ export default function App() {
         preferences={preferences}
         onUpdatePreferences={updatePreferences}
       />
+
+      {/* Mid-session Google OAuth 1-Click Renewal Modal (keeps open work intact up to 150 min) */}
+      {sessionRefreshNeeded && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Rinnova collegamento Google Workspace
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  La tua sessione Zeno (impostata a{' '}
+                  <strong>{preferences.sessionTimeoutMinutes} minuti</strong>) è ancora attiva e il tuo lavoro è stato mantenuto. Google richiede solo di confermare il token dopo 60 minuti.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+              <Clock className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span className="truncate">Account: {userEmail}</span>
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={refreshingSession}
+                onClick={handleLogout}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Disconnetti
+              </button>
+              <button
+                type="button"
+                disabled={refreshingSession}
+                onClick={handleRefreshGoogleSession}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshingSession ? 'animate-spin' : ''}`} />
+                {refreshingSession ? 'Rinnovo in corso...' : 'Continua con 1 click'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (
