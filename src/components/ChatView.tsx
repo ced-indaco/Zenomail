@@ -37,7 +37,6 @@ import {
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
 import { CHAT_EMOJI_GROUPS, CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/chatMedia';
-import { ConfirmDialog } from './ConfirmDialog';
 import { UserAvatar } from './UserAvatar';
 
 interface ChatViewProps {
@@ -53,14 +52,6 @@ interface ChatViewProps {
   onIncomingMessage?: (sender: string, text: string, spaceName: string) => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
-}
-
-interface PendingChatAction {
-  title: string;
-  description: string;
-  details: string[];
-  confirmLabel: string;
-  execute: () => Promise<void>;
 }
 
 interface PendingLocalAttachment {
@@ -224,7 +215,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [pickerMode, setPickerMode] = useState<'none' | 'emoji' | 'sticker'>('none');
   const [sendingStickerId, setSendingStickerId] = useState<string | null>(null);
 
-  const [pendingAction, setPendingAction] = useState<PendingChatAction | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [localSidebarWidth, setLocalSidebarWidth] = useState(sidebarWidthPx);
@@ -531,76 +521,72 @@ export const ChatView: React.FC<ChatViewProps> = ({
         return;
       }
 
-      setStartingChatEmail(null);
-      setPendingAction({
-        title: `Avviare nuova chat con ${displayName || email}?`,
-        description:
-          'Verrà creata una conversazione diretta su Google Chat con questo contatto aziendale.',
-        details: [`Contatto: ${displayName ? `${displayName} <${email}>` : email}`],
-        confirmLabel: 'Avvia chat',
-        execute: async () => {
-          const created = await setupDirectMessageSpace(token, email);
-          const enriched: ChatSpace = {
-            ...created,
-            resolvedDisplayName: displayName || email,
-            partnerEmail: email,
-          };
-          setSpaceLabelMap((prev) => ({
-            ...prev,
-            [created.name]: displayName || email,
-          }));
-          setSpaceEmailMap((prev) => ({
-            ...prev,
-            [created.name]: email,
-          }));
-          setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
-          setActiveSpace(enriched);
-          onNotify(`Chat avviata con ${displayName || email}.`, 'success');
-        },
-      });
+      const created = await setupDirectMessageSpace(token, email);
+      const enriched: ChatSpace = {
+        ...created,
+        resolvedDisplayName: displayName || email,
+        partnerEmail: email,
+      };
+      setSpaceLabelMap((prev) => ({
+        ...prev,
+        [created.name]: displayName || email,
+      }));
+      setSpaceEmailMap((prev) => ({
+        ...prev,
+        [created.name]: email,
+      }));
+      setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
+      setActiveSpace(enriched);
+      onNotify(`Chat avviata con ${displayName || email}.`, 'success');
     } catch (err) {
-      setStartingChatEmail(null);
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else if (err instanceof ChatAppNotConfiguredError) {
         setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
       } else {
-        onNotify(
-          err instanceof Error ? err.message : 'Impossibile avviare la conversazione.',
-          'error'
-        );
+        const rawMsg = err instanceof Error ? err.message : 'Impossibile avviare la conversazione.';
+        const friendly = rawMsg.toLowerCase().includes('permission denied')
+          ? `${rawMsg} — Verifica in Google Cloud Console (Google Chat API > Configurazione > Visibilità) che l'app sia abilitata per tutto il dominio.`
+          : rawMsg;
+        onNotify(friendly, 'error');
       }
+    } finally {
+      setStartingChatEmail(null);
     }
   };
 
-  const requestCreateGroupSpace = () => {
+  const requestCreateGroupSpace = async () => {
     const cleanName = newSpaceName.trim();
-    if (!cleanName) return;
+    if (!cleanName || submitting) return;
     const memberEmails = newSpaceMembers
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.includes('@'));
 
-    setPendingAction({
-      title: `Creare il nuovo spazio "${cleanName}"?`,
-      description: 'Verrà creato un nuovo spazio Google Chat per collaborare con il team.',
-      details: [
-        `Nome spazio: ${cleanName}`,
-        memberEmails.length > 0
-          ? `Partecipanti invitati: ${memberEmails.join(', ')}`
-          : 'Solo te inizialmente',
-      ],
-      confirmLabel: 'Crea spazio',
-      execute: async () => {
-        const created = await setupGroupChatSpace(token, cleanName, memberEmails);
-        setSpaces((prev) => [created, ...prev]);
-        setActiveSpace(created);
-        setNewSpaceName('');
-        setNewSpaceMembers('');
-        setNewSpaceOpen(false);
-        onNotify(`Spazio "${cleanName}" creato in Google Chat.`, 'success');
-      },
-    });
+    setSubmitting(true);
+    try {
+      const created = await setupGroupChatSpace(token, cleanName, memberEmails);
+      setSpaces((prev) => [created, ...prev]);
+      setActiveSpace(created);
+      setNewSpaceName('');
+      setNewSpaceMembers('');
+      setNewSpaceOpen(false);
+      onNotify(`Spazio "${cleanName}" creato in Google Chat.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else if (err instanceof ChatAppNotConfiguredError) {
+        setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
+      } else {
+        const rawMsg = err instanceof Error ? err.message : 'Operazione non riuscita.';
+        const friendly = rawMsg.toLowerCase().includes('permission denied')
+          ? `${rawMsg} — Verifica in Google Cloud Console (Google Chat API > Configurazione > Visibilità) che l'app sia abilitata per tutto il dominio.`
+          : rawMsg;
+        onNotify(friendly, 'error');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleSendMessageDirect = async () => {
@@ -701,32 +687,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     } else {
       setDraftMsg((prev) => `${prev}${emoji}`);
       focusComposer();
-    }
-  };
-
-  const handleConfirmPending = async () => {
-    if (!pendingAction) return;
-    setSubmitting(true);
-    try {
-      await pendingAction.execute();
-      setPendingAction(null);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        setPendingAction(null);
-        onAuthExpired();
-      } else if (err instanceof ChatAppNotConfiguredError) {
-        setPendingAction(null);
-        setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
-      } else {
-        const rawMsg = err instanceof Error ? err.message : 'Operazione non riuscita.';
-        const friendly = rawMsg.toLowerCase().includes('permission denied')
-          ? `${rawMsg} — Verifica in Google Cloud Console (Google Chat API > Configurazione > Visibilità) che l'app sia abilitata per tutto il dominio.`
-          : rawMsg;
-        onNotify(friendly, 'error');
-        setPendingAction(null);
-      }
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -887,8 +847,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   />
                   <button
                     type="button"
-                    disabled={!newSpaceName.trim()}
-                    onClick={requestCreateGroupSpace}
+                    disabled={!newSpaceName.trim() || submitting}
+                    onClick={() => void requestCreateGroupSpace()}
                     className="w-full rounded-lg bg-[#0F6CBD] py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-40"
                   >
                     Crea spazio
@@ -1459,17 +1419,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={pendingAction !== null}
-        title={pendingAction?.title || ''}
-        description={pendingAction?.description || ''}
-        details={pendingAction?.details}
-        confirmLabel={pendingAction?.confirmLabel || 'Conferma'}
-        loading={submitting}
-        onConfirm={handleConfirmPending}
-        onCancel={() => setPendingAction(null)}
-      />
     </div>
   );
 };

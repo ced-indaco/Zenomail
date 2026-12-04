@@ -38,7 +38,6 @@ import {
 } from '../lib/workspaceApis';
 import { askGeminiAssist } from '../lib/geminiClient';
 import { OutgoingAttachment, WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface DriveViewProps {
   token: string;
@@ -170,20 +169,7 @@ export const DriveView: React.FC<DriveViewProps> = ({
   const [newKind, setNewKind] = useState<'doc' | 'sheet' | 'slide' | 'text'>('doc');
   const [newBody, setNewBody] = useState('');
 
-  // Confirm Dialog for Create / Save / Save As Copy
-  const [confirmMutation, setConfirmMutation] = useState<{
-    title: string;
-    description: string;
-    details: string[];
-    confirmLabel: string;
-    execute: () => Promise<void>;
-  } | null>(null);
   const [mutating, setMutating] = useState(false);
-  const [scopeSaveAsCopyPrompt, setScopeSaveAsCopyPrompt] = useState<{
-    file: DriveFile;
-    content: string;
-    kind: 'doc' | 'sheet' | 'text';
-  } | null>(null);
 
   const cleanupViewerUrl = useCallback(() => {
     setViewerObjectUrl((prev) => {
@@ -386,8 +372,8 @@ export const DriveView: React.FC<DriveViewProps> = ({
     }
   };
 
-  const requestSaveEditedFile = () => {
-    if (!viewerFile || !viewerContent?.editable) return;
+  const handleSaveEditedFileNow = async () => {
+    if (!viewerFile || !viewerContent?.editable || mutating) return;
     let payloadContent = textDraft;
     let kind: 'doc' | 'sheet' | 'text' = 'text';
     if (viewerContent.kind === 'html') {
@@ -398,85 +384,66 @@ export const DriveView: React.FC<DriveViewProps> = ({
       kind = 'sheet';
     }
 
-    setConfirmMutation({
-      title: `Salvare le modifiche in "${viewerFile.name}"?`,
-      description: 'Il contenuto modificato verrà aggiornato sul tuo Google Drive.',
-      details: [`File: ${viewerFile.name}`],
-      confirmLabel: 'Salva su Drive',
-      execute: async () => {
-        try {
-          await updateDriveDocument(token, viewerFile, payloadContent);
-          onNotify(`"${viewerFile.name}" aggiornato su Google Drive.`, 'success');
-          await loadFiles();
-        } catch (err) {
-          if (err instanceof DriveEditScopeError) {
-            setScopeSaveAsCopyPrompt({
-              file: viewerFile,
-              content: payloadContent,
-              kind,
-            });
-          } else {
-            throw err;
-          }
-        }
-      },
-    });
-  };
-
-  const requestCreateDocument = () => {
-    const cleanName = newTitle.trim();
-    if (!cleanName) return;
-    const kindLabel =
-      newKind === 'doc'
-        ? 'Google Doc'
-        : newKind === 'sheet'
-        ? 'Foglio Google'
-        : newKind === 'slide'
-        ? 'Presentazione Google'
-        : 'Documento di testo';
-
-    setConfirmMutation({
-      title: `Creare nuovo ${kindLabel} su Google Drive?`,
-      description: 'Il documento verrà creato nel tuo Google Drive aziendale e potrà essere modificato subito anche da Zeno.',
-      details: [`Titolo: ${cleanName}`, `Tipo: ${kindLabel}`],
-      confirmLabel: 'Crea documento',
-      execute: async () => {
-        const formattedContent =
-          newKind === 'doc'
-            ? `<p>${(newBody || '').replace(/</g, '&lt;').replace(/\n/g, '<br>')}</p>`
-            : newKind === 'sheet'
-            ? newBody || 'Colonna 1,Colonna 2,Colonna 3\n,,'
-            : newBody;
-        const created = await createDriveDocument(token, {
-          name: cleanName,
-          kind: newKind,
-          content: formattedContent,
-        });
-        onNotify(`"${created.name}" creato su Google Drive.`, 'success');
-        setCreateOpen(false);
-        setNewTitle('');
-        setNewBody('');
-        await loadFiles();
-        if (newKind !== 'slide') {
-          await handleOpenInZeno(created);
-        }
-      },
-    });
-  };
-
-  const handleRunMutation = async () => {
-    if (!confirmMutation) return;
     setMutating(true);
     try {
-      await confirmMutation.execute();
-      setConfirmMutation(null);
+      try {
+        await updateDriveDocument(token, viewerFile, payloadContent);
+        onNotify(`"${viewerFile.name}" aggiornato su Google Drive.`, 'success');
+        await loadFiles();
+      } catch (err) {
+        if (err instanceof DriveEditScopeError) {
+          const copy = await createDriveDocument(token, {
+            name: `${viewerFile.name} (Modificato)`,
+            kind,
+            content: payloadContent,
+          });
+          onNotify(`Nuova copia "${copy.name}" salvata su Google Drive.`, 'success');
+          await loadFiles();
+        } else {
+          throw err;
+        }
+      }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setConfirmMutation(null);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Operazione Drive non riuscita.', 'error');
-        setConfirmMutation(null);
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleCreateDocumentNow = async () => {
+    const cleanName = newTitle.trim();
+    if (!cleanName || mutating) return;
+
+    setMutating(true);
+    try {
+      const formattedContent =
+        newKind === 'doc'
+          ? `<p>${(newBody || '').replace(/</g, '&lt;').replace(/\n/g, '<br>')}</p>`
+          : newKind === 'sheet'
+          ? newBody || 'Colonna 1,Colonna 2,Colonna 3\n,,'
+          : newBody;
+      const created = await createDriveDocument(token, {
+        name: cleanName,
+        kind: newKind,
+        content: formattedContent,
+      });
+      onNotify(`"${created.name}" creato su Google Drive.`, 'success');
+      setCreateOpen(false);
+      setNewTitle('');
+      setNewBody('');
+      await loadFiles();
+      if (newKind !== 'slide') {
+        await handleOpenInZeno(created);
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Operazione Drive non riuscita.', 'error');
       }
     } finally {
       setMutating(false);
@@ -802,8 +769,8 @@ export const DriveView: React.FC<DriveViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!newTitle.trim()}
-                onClick={requestCreateDocument}
+                disabled={!newTitle.trim() || mutating}
+                onClick={() => void handleCreateDocumentNow()}
                 className="rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
                 Crea su Google Drive
@@ -864,8 +831,9 @@ export const DriveView: React.FC<DriveViewProps> = ({
                 {viewerContent?.editable && (
                   <button
                     type="button"
-                    onClick={requestSaveEditedFile}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                    disabled={mutating}
+                    onClick={() => void handleSaveEditedFileNow()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
                   >
                     <Save className="h-3.5 w-3.5" />
                     Salva modifiche su Drive
@@ -1117,50 +1085,6 @@ export const DriveView: React.FC<DriveViewProps> = ({
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={confirmMutation !== null}
-        title={confirmMutation?.title || ''}
-        description={confirmMutation?.description || ''}
-        details={confirmMutation?.details}
-        confirmLabel={confirmMutation?.confirmLabel || 'Conferma'}
-        loading={mutating}
-        onConfirm={handleRunMutation}
-        onCancel={() => setConfirmMutation(null)}
-      />
-
-      <ConfirmDialog
-        open={scopeSaveAsCopyPrompt !== null}
-        title="Salvare una nuova copia modificata su Drive?"
-        description="Questo file è stato creato fuori da Zeno e Google consente la modifica diretta solo sui file creati da Zeno. Vuoi salvare le tue modifiche come nuovo documento su Google Drive?"
-        details={
-          scopeSaveAsCopyPrompt
-            ? [`Nuovo file: ${scopeSaveAsCopyPrompt.file.name} (Copia modificata)`]
-            : []
-        }
-        confirmLabel="Salva come nuovo su Drive"
-        loading={mutating}
-        onConfirm={async () => {
-          if (!scopeSaveAsCopyPrompt) return;
-          setMutating(true);
-          try {
-            const copy = await createDriveDocument(token, {
-              name: `${scopeSaveAsCopyPrompt.file.name} (Modificato)`,
-              kind: scopeSaveAsCopyPrompt.kind,
-              content: scopeSaveAsCopyPrompt.content,
-            });
-            onNotify(`Nuova copia "${copy.name}" salvata su Google Drive.`, 'success');
-            setScopeSaveAsCopyPrompt(null);
-            await loadFiles();
-          } catch (err) {
-            onNotify(err instanceof Error ? err.message : 'Salvataggio copia fallito.', 'error');
-            setScopeSaveAsCopyPrompt(null);
-          } finally {
-            setMutating(false);
-          }
-        }}
-        onCancel={() => setScopeSaveAsCopyPrompt(null)}
-      />
     </div>
   );
 };

@@ -11,7 +11,6 @@ import {
   User,
 } from 'lucide-react';
 import { WorkspaceContact } from '../lib/workspaceApis';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface WhatsAppViewProps {
   contacts: WorkspaceContact[];
@@ -68,7 +67,6 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const [selectedContact, setSelectedContact] = useState<WorkspaceContact | null>(null);
   const [phoneInput, setPhoneInput] = useState(initialDraft?.phone || '');
   const [messageText, setMessageText] = useState(initialDraft?.text || '');
-  const [confirmOpen, setConfirmOpen] = useState(false);
 
   React.useEffect(() => {
     if (initialDraft) {
@@ -312,7 +310,17 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                   <button
                     type="button"
                     disabled={!targetPhone || !messageText.trim()}
-                    onClick={() => setConfirmOpen(true)}
+                    onClick={() => {
+                      if (waUrl) {
+                        const a = document.createElement('a');
+                        a.href = waUrl;
+                        a.target = '_blank';
+                        a.rel = 'noopener noreferrer';
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                      }
+                    }}
                     className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
                   >
                     <Send className="h-3.5 w-3.5" />
@@ -324,30 +332,6 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
           </div>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={confirmOpen}
-        title="Aprire conversazione su WhatsApp?"
-        description="Verrà aperta una nuova scheda con WhatsApp Desktop/Web precompilata con il messaggio."
-        details={[
-          `Numero: +${targetPhone}`,
-          `Messaggio: ${messageText.slice(0, 120)}${messageText.length > 120 ? '...' : ''}`,
-        ]}
-        confirmLabel="Apri WhatsApp"
-        onConfirm={() => {
-          setConfirmOpen(false);
-          if (waUrl) {
-            const a = document.createElement('a');
-            a.href = waUrl;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-          }
-        }}
-        onCancel={() => setConfirmOpen(false)}
-      />
     </div>
   );
 };

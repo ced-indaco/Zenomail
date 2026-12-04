@@ -10,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   Forward,
+  GripVertical,
   HardDriveUpload,
   Loader2,
   Mail,
@@ -51,7 +52,6 @@ import {
   PreviewAttachmentItem,
 } from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
-import { ConfirmDialog } from './ConfirmDialog';
 import { UserAvatar } from './UserAvatar';
 
 interface PstViewerProps {
@@ -145,7 +145,6 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   const [newGmailLabelName, setNewGmailLabelName] = useState('Archivio PST');
   const [preserveUnreadStatus, setPreserveUnreadStatus] = useState(false);
   const [includeImportAttachments, setIncludeImportAttachments] = useState(true);
-  const [confirmBulkImport, setConfirmBulkImport] = useState(false);
   const [importingBulk, setImportingBulk] = useState(false);
   const [importProgress, setImportProgress] = useState<{
     done: number;
@@ -156,11 +155,6 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   } | null>(null);
   const cancelImportRef = useRef(false);
 
-  const [pendingDriveUpload, setPendingDriveUpload] = useState<{
-    email: PstEmailItem;
-    att: PstAttachmentItem;
-  } | null>(null);
-  const [pendingDeleteArchive, setPendingDeleteArchive] = useState<SavedPstMeta | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [previewState, setPreviewState] = useState<{
     items: PreviewAttachmentItem[];
@@ -168,6 +162,20 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragExportUrlsRef = useRef<string[]>([]);
+  const dragExportCacheRef = useRef<
+    Map<
+      string,
+      {
+        emlUrl: string;
+        emlName: string;
+        msgUrl: string;
+        msgName: string;
+        withAttachments: boolean;
+      }
+    >
+  >(new Map());
+  const preferredDragFormatRef = useRef<'eml' | 'msg'>('eml');
 
   const applyParsedArchive = useCallback(
     (parsed: {
@@ -235,6 +243,109 @@ export const PstViewer: React.FC<PstViewerProps> = ({
       active = false;
     };
   }, [applyParsedArchive]);
+
+  useEffect(() => {
+    const urls = dragExportUrlsRef.current;
+    const cache = dragExportCacheRef.current;
+    return () => {
+      for (const url of urls) {
+        URL.revokeObjectURL(url);
+      }
+      urls.length = 0;
+      cache.clear();
+    };
+  }, []);
+
+  const ensurePstDragExport = useCallback(
+    (email: PstEmailItem, attPayload: { filename: string; mimeType?: string; bytes: Uint8Array }[] = []) => {
+      const emlBlob = buildEmlBlob({
+        subject: email.subject,
+        senderName: email.senderName,
+        senderEmail: email.senderEmail,
+        to: email.displayTo,
+        cc: email.displayCc,
+        deliveryTime: email.deliveryTime,
+        htmlBody: email.bodyHtml,
+        textBody: email.bodyText,
+        attachments: attPayload,
+      });
+      const msgBlob = buildMsgBlob({
+        subject: email.subject,
+        senderName: email.senderName,
+        senderEmail: email.senderEmail,
+        to: email.displayTo,
+        cc: email.displayCc,
+        deliveryTime: email.deliveryTime,
+        htmlBody: email.bodyHtml,
+        textBody: email.bodyText,
+        attachments: attPayload,
+      });
+      const emlUrl = URL.createObjectURL(emlBlob);
+      const msgUrl = URL.createObjectURL(msgBlob);
+      dragExportUrlsRef.current.push(emlUrl, msgUrl);
+      const entry = {
+        emlUrl,
+        emlName: sanitizeEmlFilename(email.subject),
+        msgUrl,
+        msgName: sanitizeMsgFilename(email.subject),
+        withAttachments: attPayload.length > 0 || email.attachments.length === 0,
+      };
+      dragExportCacheRef.current.set(email.id, entry);
+      return entry;
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!selectedEmail) return;
+    const existing = dragExportCacheRef.current.get(selectedEmail.id);
+    if (!existing) {
+      ensurePstDragExport(selectedEmail, []);
+    }
+    if (selectedEmail.attachments.length === 0 || existing?.withAttachments) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const attPayload: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+        for (const att of selectedEmail.attachments) {
+          const blob = att.readBlob();
+          if (!blob) continue;
+          const ab = await blob.arrayBuffer();
+          if (cancelled) return;
+          attPayload.push({
+            filename: att.filename,
+            mimeType: blob.type || 'application/octet-stream',
+            bytes: new Uint8Array(ab),
+          });
+        }
+        if (!cancelled) {
+          ensurePstDragExport(selectedEmail, attPayload);
+        }
+      } catch {
+        // keep fast no-attachment export if attachment extraction fails
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedEmail, ensurePstDragExport]);
+
+  const handleDragOutPstEmail = useCallback(
+    (e: React.DragEvent, email: PstEmailItem, formatOverride?: 'eml' | 'msg') => {
+      const fmt = formatOverride || preferredDragFormatRef.current;
+      const entry =
+        dragExportCacheRef.current.get(email.id) || ensurePstDragExport(email, []);
+      const url = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
+      const filename = fmt === 'msg' ? entry.msgName : entry.emlName;
+      const mime = fmt === 'msg' ? 'application/vnd.ms-outlook' : 'message/rfc822';
+      e.dataTransfer.effectAllowed = 'copy';
+      e.dataTransfer.setData('DownloadURL', `${mime}:${filename}:${url}`);
+      e.dataTransfer.setData('text/plain', `${email.subject} — ${email.senderName}`);
+    },
+    [ensurePstDragExport]
+  );
 
   const handleFiles = async (fileList: File[]) => {
     if (fileList.length === 0) return;
@@ -425,13 +536,12 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     }
   };
 
-  const handleConfirmDeleteSaved = async () => {
-    if (!pendingDeleteArchive) return;
+  const handleDeleteSavedArchive = async (meta: SavedPstMeta) => {
     try {
-      await deleteSavedPstArchive(pendingDeleteArchive.id);
+      await deleteSavedPstArchive(meta.id);
       const updated = await listSavedPstArchives();
       setSavedArchives(updated);
-      if (activeSavedId === pendingDeleteArchive.id) {
+      if (activeSavedId === meta.id) {
         if (updated.length > 0) {
           await openSavedById(updated[0].id);
         } else {
@@ -441,11 +551,9 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           setSelectedEmail(null);
         }
       }
-      onNotify(`Archivio "${pendingDeleteArchive.filename}" rimosso dalla cache locale.`, 'success');
+      onNotify(`Archivio "${meta.filename}" rimosso dalla cache locale.`, 'success');
     } catch {
       onNotify('Impossibile rimuovere l’archivio salvato.', 'error');
-    } finally {
-      setPendingDeleteArchive(null);
     }
   };
 
@@ -577,8 +685,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   }, [nonEmptyFolders, selectedImportFolderIds]);
 
   const runBulkImportToGmail = async () => {
-    setConfirmBulkImport(false);
-    if (selectedImportEmails.length === 0) return;
+    if (importingBulk || selectedImportEmails.length === 0) return;
 
     setImportingBulk(true);
     cancelImportRef.current = false;
@@ -787,27 +894,24 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     setPreviewState({ items, initialIndex: idx });
   };
 
-  const handleConfirmUploadToDrive = async () => {
-    if (!pendingDriveUpload) return;
+  const handleUploadAttachmentToDrive = async (att: PstAttachmentItem) => {
+    if (uploadingDrive) return;
     setUploadingDrive(true);
     try {
-      const blob = pendingDriveUpload.att.readBlob();
+      const blob = att.readBlob();
       if (!blob) throw new Error('Impossibile leggere i dati dell’allegato PST.');
       await uploadFileToDrive(
         token,
-        pendingDriveUpload.att.filename,
+        att.filename,
         blob.type || 'application/octet-stream',
         blob
       );
-      onNotify(`"${pendingDriveUpload.att.filename}" salvato su Google Drive.`, 'success');
-      setPendingDriveUpload(null);
+      onNotify(`"${att.filename}" salvato su Google Drive.`, 'success');
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setPendingDriveUpload(null);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Upload su Drive fallito.', 'error');
-        setPendingDriveUpload(null);
       }
     } finally {
       setUploadingDrive(false);
@@ -888,7 +992,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               {activeArchiveMeta && (
                 <button
                   type="button"
-                  onClick={() => setPendingDeleteArchive(activeArchiveMeta)}
+                  onClick={() => void handleDeleteSavedArchive(activeArchiveMeta)}
                   className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-300 hover:text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                   title="Rimuovi questo archivio dalla memoria locale"
                 >
@@ -1137,16 +1241,20 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     <button
                       key={m.id}
                       type="button"
+                      draggable
+                      onDragStart={(e) => handleDragOutPstEmail(e, m)}
                       onClick={() => setSelectedEmail(m)}
-                      className={`w-full px-3.5 py-3 text-left transition-colors ${
+                      title="Fai clic per leggere · Trascina fuori sul Desktop per esportare"
+                      className={`group w-full px-3.5 py-3 text-left transition-colors ${
                         active
                           ? 'bg-sky-50/90 dark:bg-sky-950/50'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                          {m.senderName}
+                        <span className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-slate-900 dark:text-white">
+                          <GripVertical className="h-3 w-3 shrink-0 text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 dark:text-slate-600" />
+                          <span className="truncate">{m.senderName}</span>
                         </span>
                         <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
                           {new Date(m.deliveryTime).toLocaleDateString('it-IT', {
@@ -1213,7 +1321,16 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleSaveAsMsg(selectedEmail)}
+                      draggable
+                      onDragStart={(e) => {
+                        preferredDragFormatRef.current = 'msg';
+                        handleDragOutPstEmail(e, selectedEmail, 'msg');
+                      }}
+                      onClick={() => {
+                        preferredDragFormatRef.current = 'msg';
+                        void handleSaveAsMsg(selectedEmail);
+                      }}
+                      title="Clicca o trascina fuori dall'app per salvare come .MSG"
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
                       <Download className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -1221,7 +1338,16 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSaveAsEml(selectedEmail)}
+                      draggable
+                      onDragStart={(e) => {
+                        preferredDragFormatRef.current = 'eml';
+                        handleDragOutPstEmail(e, selectedEmail, 'eml');
+                      }}
+                      onClick={() => {
+                        preferredDragFormatRef.current = 'eml';
+                        void handleSaveAsEml(selectedEmail);
+                      }}
+                      title="Clicca o trascina fuori dall'app per salvare come .EML"
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
                       <Download className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -1282,8 +1408,9 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setPendingDriveUpload({ email: selectedEmail, att })}
-                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                            disabled={uploadingDrive}
+                            onClick={() => void handleUploadAttachmentToDrive(att)}
+                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 disabled:opacity-50 dark:text-emerald-400"
                             title="Salva su Google Drive"
                           >
                             <HardDriveUpload className="h-3.5 w-3.5" />
@@ -1538,7 +1665,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                         (labelMode === 'new' && !newGmailLabelName.trim()) ||
                         (labelMode === 'existing' && !targetExistingLabelId)
                       }
-                      onClick={() => setConfirmBulkImport(true)}
+                      onClick={() => void runBulkImportToGmail()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-45"
                     >
                       <MailCheck className="h-3.5 w-3.5" />
@@ -1551,45 +1678,6 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={confirmBulkImport}
-        title="Importare le email selezionate in Gmail?"
-        description="I messaggi delle cartelle .PST scelte verranno importati nel tuo account Gmail conservando mittente, data originale e contenuti sotto l’etichetta indicata."
-        details={[
-          `Totale messaggi: ${selectedImportEmails.length}`,
-          `Etichetta destinazione: ${
-            labelMode === 'new'
-              ? newGmailLabelName.trim()
-              : gmailLabels.find((l) => l.id === targetExistingLabelId)?.name || ''
-          }`,
-        ]}
-        confirmLabel="Importa in Gmail"
-        onConfirm={runBulkImportToGmail}
-        onCancel={() => setConfirmBulkImport(false)}
-      />
-
-      <ConfirmDialog
-        open={pendingDriveUpload !== null}
-        title="Salvare allegato PST su Google Drive?"
-        description="Il file estratto dall’archivio Outlook verrà caricato nel tuo Google Drive."
-        details={pendingDriveUpload ? [pendingDriveUpload.att.filename] : []}
-        confirmLabel="Salva su Drive"
-        loading={uploadingDrive}
-        onConfirm={handleConfirmUploadToDrive}
-        onCancel={() => setPendingDriveUpload(null)}
-      />
-
-      <ConfirmDialog
-        open={pendingDeleteArchive !== null}
-        title="Rimuovere l’archivio PST dalla memoria locale?"
-        description="Il file originale sul tuo PC non viene toccato, verrà eliminata solo la copia salvata dentro Zeno su questo browser."
-        details={pendingDeleteArchive ? [pendingDeleteArchive.filename] : []}
-        confirmLabel="Rimuovi dalla cache"
-        variant="danger"
-        onConfirm={handleConfirmDeleteSaved}
-        onCancel={() => setPendingDeleteArchive(null)}
-      />
 
       {previewState && (
         <AttachmentPreviewModal

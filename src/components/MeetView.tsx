@@ -18,7 +18,6 @@ import {
   WorkspaceEvent,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface MeetViewProps {
   token: string;
@@ -37,7 +36,6 @@ export const MeetView: React.FC<MeetViewProps> = ({
   const [upcomingMeetEvents, setUpcomingMeetEvents] = useState<WorkspaceEvent[]>([]);
   const [records, setRecords] = useState<MeetConferenceRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [confirmCreate, setConfirmCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -65,20 +63,18 @@ export const MeetView: React.FC<MeetViewProps> = ({
     loadMeetData();
   }, [loadMeetData]);
 
-  const handleConfirmCreate = async () => {
+  const handleCreateMeetNow = async () => {
+    if (creating) return;
     setCreating(true);
     try {
       const space = await createMeetSpace(token);
       setCreatedSpace(space);
-      setConfirmCreate(false);
       onNotify('Stanza Google Meet creata.', 'success');
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setConfirmCreate(false);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Errore creazione stanza Meet.', 'error');
-        setConfirmCreate(false);
       }
     } finally {
       setCreating(false);
@@ -103,8 +99,9 @@ export const MeetView: React.FC<MeetViewProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setConfirmCreate(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+            disabled={creating}
+            onClick={() => void handleCreateMeetNow()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
             Nuova riunione istantanea
@@ -257,16 +254,6 @@ export const MeetView: React.FC<MeetViewProps> = ({
           </div>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={confirmCreate}
-        title="Creare una nuova stanza Google Meet?"
-        description="Verrà generato un nuovo spazio di videoconferenza istantaneo tramite il tuo account Google Workspace."
-        confirmLabel="Crea stanza Meet"
-        loading={creating}
-        onConfirm={handleConfirmCreate}
-        onCancel={() => setConfirmCreate(false)}
-      />
     </div>
   );
 };

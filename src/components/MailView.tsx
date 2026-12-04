@@ -19,6 +19,7 @@ import {
   FolderOpen,
   FolderPlus,
   Forward,
+  GripVertical,
   HardDriveUpload,
   Inbox,
   Keyboard,
@@ -76,6 +77,7 @@ import {
 } from '../lib/gmailApi';
 import {
   clearMailCacheForUser,
+  deleteCachedFolderPrefix,
   getCachedFolder,
   getCachedThread,
   removeThreadFromCachedFolders,
@@ -120,7 +122,6 @@ import {
   PreviewAttachmentItem,
 } from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
-import { ConfirmDialog } from './ConfirmDialog';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
 
@@ -160,6 +161,7 @@ interface MailViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
   scheduledRefreshTick?: number;
+  draftDirtyTick?: number;
   onScheduledChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
   onContactsChanged?: () => Promise<void> | void;
@@ -173,15 +175,6 @@ type SystemFolderKey =
   | 'SPAM'
   | 'TRASH'
   | 'STARRED';
-
-interface PendingMailMutation {
-  title: string;
-  description: string;
-  details: string[];
-  confirmLabel: string;
-  variant: 'primary' | 'danger';
-  execute: () => Promise<void>;
-}
 
 const SYSTEM_FOLDERS: {
   id: SystemFolderKey;
@@ -264,6 +257,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onNotify,
   refreshTrigger,
   scheduledRefreshTick,
+  draftDirtyTick = 0,
   onScheduledChanged,
   openThreadRequest,
   onContactsChanged,
@@ -313,8 +307,8 @@ export const MailView: React.FC<MailViewProps> = ({
   const [extractingEvent, setExtractingEvent] = useState(false);
   const [summaryCopied, setSummaryCopied] = useState(false);
 
-  const [pendingMutation, setPendingMutation] = useState<PendingMailMutation | null>(null);
-  const [mutating, setMutating] = useState(false);
+  const [draggingThreadIds, setDraggingThreadIds] = useState<string[]>([]);
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
   // Live draggable pane widths state synced with user preferences
   const [foldersW, setFoldersW] = useState(paneWidths.mailFoldersWidthPx);
@@ -356,6 +350,48 @@ export const MailView: React.FC<MailViewProps> = ({
   const folderAbortRef = useRef<AbortController | null>(null);
   const allGroupsRef = useRef<DiscoveredGroup[]>([]);
   const [cidMapsByMsgId, setCidMapsByMsgId] = useState<Record<string, Record<string, string>>>({});
+  const dragExportUrlsRef = useRef<Set<string>>(new Set());
+  const dragExportCacheRef = useRef<
+    Map<
+      string,
+      {
+        emlUrl: string;
+        emlName: string;
+        msgUrl: string;
+        msgName: string;
+        withAttachments: boolean;
+      }
+    >
+  >(new Map());
+  const localDragExportRef = useRef<{
+    id: string;
+    emlUrl: string;
+    emlName: string;
+    msgUrl: string;
+    msgName: string;
+  } | null>(null);
+  const preferredDragFormatRef = useRef<'eml' | 'msg'>('eml');
+
+  const registerDragBlobUrl = useCallback((blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    dragExportUrlsRef.current.add(url);
+    window.setTimeout(() => {
+      if (dragExportUrlsRef.current.has(url)) {
+        dragExportUrlsRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    }, 120_000);
+    return url;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const url of dragExportUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      dragExportUrlsRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     selectedThreadIdRef.current = selectedThreadId;
@@ -738,6 +774,20 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, [loadFolderThreads, refreshTrigger]);
 
+  // Invalidate Bozze cache whenever Compose auto-saves or discards a draft
+  useEffect(() => {
+    if (!draftDirtyTick) return;
+    for (const key of Array.from(folderCacheRef.current.keys())) {
+      if (key.startsWith('DRAFT|')) {
+        folderCacheRef.current.delete(key);
+      }
+    }
+    void deleteCachedFolderPrefix(userEmail || 'default', 'DRAFT|');
+    if (activeFolder === 'DRAFT') {
+      void loadFolderThreads(undefined, true);
+    }
+  }, [draftDirtyTick, activeFolder, userEmail, loadFolderThreads]);
+
   // Prefetch top 3 visible thread bodies & key sibling folders in background
   useEffect(() => {
     if (!token || !isActive || loadingList || threads.length === 0) return;
@@ -1048,6 +1098,201 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const getOrCreateSyncExportEntry = useCallback(
+    (
+      msg: ParsedMessage,
+      atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [],
+      withAttachments = false
+    ) => {
+      const existing = dragExportCacheRef.current.get(msg.id);
+      if (existing && (!withAttachments || existing.withAttachments)) {
+        return existing;
+      }
+
+      const emlName = sanitizeEmlFilename(msg.subject);
+      const msgName = sanitizeMsgFilename(msg.subject);
+      const emlBlob = buildEmlBlob({
+        subject: msg.subject,
+        senderName: msg.fromName,
+        senderEmail: msg.fromEmail,
+        to: msg.to,
+        cc: msg.cc,
+        deliveryTime: msg.internalDate,
+        htmlBody: msg.htmlBody,
+        textBody: msg.textBody,
+        messageId: msg.messageIdHeader,
+        references: msg.referencesHeader,
+        attachments: atts,
+      });
+      const msgBlob = buildMsgBlob({
+        subject: msg.subject,
+        senderName: msg.fromName,
+        senderEmail: msg.fromEmail,
+        to: msg.to,
+        cc: msg.cc,
+        deliveryTime: msg.internalDate,
+        htmlBody: msg.htmlBody,
+        textBody: msg.textBody,
+        attachments: atts,
+      });
+
+      const entry = {
+        emlUrl: registerDragBlobUrl(emlBlob),
+        emlName,
+        msgUrl: registerDragBlobUrl(msgBlob),
+        msgName,
+        withAttachments,
+      };
+      dragExportCacheRef.current.set(msg.id, entry);
+      return entry;
+    },
+    [registerDragBlobUrl]
+  );
+
+  // Pre-build downloadable .EML / .MSG blobs for activeThread so dragging out to Desktop/folder works synchronously
+  useEffect(() => {
+    if (!activeThread || activeThread.messages.length === 0) return;
+    let cancelled = false;
+
+    for (const msg of activeThread.messages) {
+      getOrCreateSyncExportEntry(msg);
+    }
+
+    if (!token) return;
+    void (async () => {
+      for (const msg of activeThread.messages) {
+        if (cancelled) break;
+        const existing = dragExportCacheRef.current.get(msg.id);
+        if (existing?.withAttachments) continue;
+        const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+        for (const att of msg.attachments) {
+          if (cancelled) break;
+          if (att.size > 12 * 1024 * 1024) continue;
+          try {
+            const bytes = await downloadAttachmentBytes(token, msg.id, att);
+            atts.push({ filename: att.filename, mimeType: att.mimeType, bytes });
+          } catch {
+            // skip unreadable attachment
+          }
+        }
+        if (cancelled) break;
+        getOrCreateSyncExportEntry(msg, atts, true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThread, token, getOrCreateSyncExportEntry]);
+
+  // Pre-build downloadable .EML / .MSG blobs when a local .msg / .eml file is open
+  useEffect(() => {
+    if (!openedMsgEmail) {
+      localDragExportRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    const basePayload = {
+      subject: openedMsgEmail.subject,
+      senderName: openedMsgEmail.senderName,
+      senderEmail: openedMsgEmail.senderEmail,
+      to: openedMsgEmail.displayTo,
+      cc: openedMsgEmail.displayCc,
+      deliveryTime: openedMsgEmail.deliveryTime,
+      htmlBody: openedMsgEmail.bodyHtml,
+      textBody: openedMsgEmail.bodyText,
+    };
+    const emlName = sanitizeEmlFilename(openedMsgEmail.subject);
+    const msgName = sanitizeMsgFilename(openedMsgEmail.subject);
+
+    localDragExportRef.current = {
+      id: openedMsgEmail.id,
+      emlUrl: registerDragBlobUrl(buildEmlBlob(basePayload)),
+      emlName,
+      msgUrl: registerDragBlobUrl(buildMsgBlob(basePayload)),
+      msgName,
+    };
+
+    if (openedMsgEmail.attachments.length > 0) {
+      void (async () => {
+        const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+        for (const att of openedMsgEmail.attachments) {
+          if (cancelled) break;
+          try {
+            const blob = att.readBlob();
+            const ab = await blob.arrayBuffer();
+            atts.push({
+              filename: att.filename,
+              mimeType: att.mimeType || blob.type || 'application/octet-stream',
+              bytes: new Uint8Array(ab),
+            });
+          } catch {
+            // skip unreadable attachment
+          }
+        }
+        if (cancelled) return;
+        const fullPayload = { ...basePayload, attachments: atts };
+        localDragExportRef.current = {
+          id: openedMsgEmail.id,
+          emlUrl: registerDragBlobUrl(buildEmlBlob(fullPayload)),
+          emlName,
+          msgUrl: registerDragBlobUrl(buildMsgBlob(fullPayload)),
+          msgName,
+        };
+      })();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [openedMsgEmail, registerDragBlobUrl]);
+
+  const startDragGmailExport = (
+    e: React.DragEvent,
+    msg: ParsedMessage,
+    format: 'msg' | 'eml'
+  ) => {
+    preferredDragFormatRef.current = format;
+    const entry = getOrCreateSyncExportEntry(msg);
+    const url = format === 'msg' ? entry.msgUrl : entry.emlUrl;
+    const name = format === 'msg' ? entry.msgName : entry.emlName;
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
+  };
+
+  const startDragLocalExport = (
+    e: React.DragEvent,
+    localEmail: ParsedMsgEmail,
+    format: 'msg' | 'eml'
+  ) => {
+    preferredDragFormatRef.current = format;
+    let cached = localDragExportRef.current;
+    if (!cached || cached.id !== localEmail.id) {
+      const payload = {
+        subject: localEmail.subject,
+        senderName: localEmail.senderName,
+        senderEmail: localEmail.senderEmail,
+        to: localEmail.displayTo,
+        cc: localEmail.displayCc,
+        deliveryTime: localEmail.deliveryTime,
+        htmlBody: localEmail.bodyHtml,
+        textBody: localEmail.bodyText,
+      };
+      cached = {
+        id: localEmail.id,
+        emlUrl: registerDragBlobUrl(buildEmlBlob(payload)),
+        emlName: sanitizeEmlFilename(localEmail.subject),
+        msgUrl: registerDragBlobUrl(buildMsgBlob(payload)),
+        msgName: sanitizeMsgFilename(localEmail.subject),
+      };
+      localDragExportRef.current = cached;
+    }
+    const url = format === 'msg' ? cached.msgUrl : cached.emlUrl;
+    const name = format === 'msg' ? cached.msgName : cached.emlName;
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
+  };
+
   const triggerBlobDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1061,6 +1306,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const handleSaveGmailMessageAs = async (msg: ParsedMessage, format: 'msg' | 'eml') => {
     if (savingMsgId) return;
+    preferredDragFormatRef.current = format;
     setSavingMsgId(`${msg.id}:${format}`);
     try {
       const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
@@ -1115,6 +1361,7 @@ export const MailView: React.FC<MailViewProps> = ({
     localEmail: ParsedMsgEmail,
     format: 'msg' | 'eml'
   ) => {
+    preferredDragFormatRef.current = format;
     try {
       const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
       for (const att of localEmail.attachments) {
@@ -1284,41 +1531,54 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   };
 
+  const invalidateTargetFolderCaches = useCallback(
+    (targetFolderId: string) => {
+      const prefix = `${targetFolderId}|`;
+      for (const key of Array.from(folderCacheRef.current.keys())) {
+        if (key.startsWith(prefix)) {
+          folderCacheRef.current.delete(key);
+        }
+      }
+      void deleteCachedFolderPrefix(userEmail || 'default', prefix);
+    },
+    [userEmail]
+  );
+
   const requestTrash = (ids: string[]) => {
     if (ids.length === 0) return;
-    setPendingMutation({
-      title: `Spostare ${ids.length} conversazione/i nel Cestino?`,
-      description: 'I messaggi selezionati verranno spostati nella cartella Posta eliminata di Gmail.',
-      details: ids.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: 'Sposta nel Cestino',
-      variant: 'danger',
-      execute: async () => {
-        const rollback = applyOptimisticRemoveThreads(ids);
-        setPendingMutation(null);
-        try {
-          await Promise.all(ids.map((id) => trashThread(token, id)));
-          onNotify(`${ids.length} conversazione/i spostata/e nel Cestino.`, 'success');
-          onThreadMarkedRead?.();
-        } catch (err) {
-          rollback();
-          throw err;
-        }
-      },
-    });
+    const rollback = applyOptimisticRemoveThreads(ids);
+    invalidateTargetFolderCaches('TRASH');
+    onNotify(
+      ids.length === 1
+        ? 'Conversazione spostata nel Cestino.'
+        : `${ids.length} conversazioni spostate nel Cestino.`,
+      'success'
+    );
+    void (async () => {
+      try {
+        await Promise.all(ids.map((id) => trashThread(token, id)));
+        onThreadMarkedRead?.();
+      } catch (err) {
+        rollback();
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify('Impossibile spostare nel Cestino. Ripristinato.', 'error');
+      }
+    })();
   };
 
   const requestArchive = (ids: string[]) => {
     if (ids.length === 0) return;
+    const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
+    const removeLabels = ['INBOX', ...(activeIsUserLabel ? [activeFolder] : [])];
     const rollback = applyOptimisticRemoveThreads(ids);
+    invalidateTargetFolderCaches('ARCHIVE');
     onNotify(
       ids.length === 1 ? 'Conversazione archiviata.' : `${ids.length} conversazioni archiviate.`,
       'success'
     );
     void (async () => {
       try {
-        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, [], ['INBOX'])));
+        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, [], removeLabels)));
         onThreadMarkedRead?.();
       } catch (err) {
         rollback();
@@ -1330,27 +1590,19 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const requestSpam = (ids: string[]) => {
     if (ids.length === 0) return;
-    setPendingMutation({
-      title: `Segnalare ${ids.length} conversazione/i come Posta indesiderata?`,
-      description: 'I messaggi verranno spostati nella cartella Spam di Gmail.',
-      details: ids.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: 'Segna come Spam',
-      variant: 'danger',
-      execute: async () => {
-        const rollback = applyOptimisticRemoveThreads(ids);
-        setPendingMutation(null);
-        try {
-          await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['SPAM'], ['INBOX'])));
-          onNotify('Segnalazione Spam completata.', 'success');
-          onThreadMarkedRead?.();
-        } catch (err) {
-          rollback();
-          throw err;
-        }
-      },
-    });
+    const rollback = applyOptimisticRemoveThreads(ids);
+    invalidateTargetFolderCaches('SPAM');
+    onNotify('Segnalato come posta indesiderata.', 'success');
+    void (async () => {
+      try {
+        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['SPAM'], ['INBOX'])));
+        onThreadMarkedRead?.();
+      } catch (err) {
+        rollback();
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify('Impossibile segnalare come Spam. Ripristinato.', 'error');
+      }
+    })();
   };
 
   const requestToggleRead = (ids: string[], markAsRead: boolean) => {
@@ -1415,89 +1667,179 @@ export const MailView: React.FC<MailViewProps> = ({
     })();
   };
 
-  const requestMoveToLabel = (targetLabel: GmailLabel) => {
+  const moveThreadsToLabel = (targetLabel: GmailLabel, idsOverride?: string[]) => {
     setShowMoveMenu(false);
-    if (targetThreadIds.length === 0) return;
-    const idsToMove = [...targetThreadIds];
-    setPendingMutation({
-      title: `Spostare in "${targetLabel.name}"?`,
-      description: `${idsToMove.length} conversazione/i verranno spostate nella cartella "${targetLabel.name}".`,
-      details: idsToMove.map(
-        (id) => threads.find((t) => t.id === id)?.lastMessage.subject || `Thread ${id}`
-      ),
-      confirmLabel: 'Sposta',
-      variant: 'primary',
-      execute: async () => {
-        const rollback = activeFolder === 'INBOX' ? applyOptimisticRemoveThreads(idsToMove) : null;
-        setPendingMutation(null);
-        try {
-          await Promise.all(
-            idsToMove.map((id) => modifyThreadLabels(token, id, [targetLabel.id], ['INBOX']))
-          );
-          onNotify(`Spostato in "${targetLabel.name}".`, 'success');
-          onThreadMarkedRead?.();
-        } catch (err) {
-          rollback?.();
-          throw err;
-        }
-      },
-    });
+    const idsToMove =
+      idsOverride && idsOverride.length > 0 ? [...idsOverride] : [...targetThreadIds];
+    if (idsToMove.length === 0) return;
+
+    const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
+    const shouldRemoveFromCurrent =
+      activeFolder === 'INBOX' ||
+      activeFolder === 'SPAM' ||
+      activeFolder === 'TRASH' ||
+      activeIsUserLabel;
+
+    const removeLabels: string[] = [];
+    if (activeFolder === 'INBOX') removeLabels.push('INBOX');
+    else if (activeFolder === 'SPAM') removeLabels.push('SPAM');
+    else if (activeFolder === 'TRASH') removeLabels.push('TRASH');
+    else if (activeIsUserLabel) removeLabels.push(activeFolder);
+
+    const rollback = shouldRemoveFromCurrent ? applyOptimisticRemoveThreads(idsToMove) : null;
+    invalidateTargetFolderCaches(targetLabel.id);
+    onNotify(`Spostato in "${targetLabel.name}".`, 'success');
+
+    void (async () => {
+      try {
+        await Promise.all(
+          idsToMove.map((id) => modifyThreadLabels(token, id, [targetLabel.id], removeLabels))
+        );
+        onThreadMarkedRead?.();
+      } catch (err) {
+        rollback?.();
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify(`Impossibile spostare in "${targetLabel.name}". Ripristinato.`, 'error');
+      }
+    })();
   };
 
-  const requestCreateFolder = () => {
+  const handleMoveThreadsToInbox = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
+    const shouldRemove =
+      activeFolder === 'SPAM' || activeFolder === 'TRASH' || activeIsUserLabel;
+    const removeLabels = [
+      'SPAM',
+      'TRASH',
+      ...(activeIsUserLabel ? [activeFolder] : []),
+    ];
+    const rollback = shouldRemove ? applyOptimisticRemoveThreads(ids) : null;
+    invalidateTargetFolderCaches('INBOX');
+    onNotify('Spostato in Posta in arrivo.', 'success');
+    void (async () => {
+      try {
+        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['INBOX'], removeLabels)));
+        onThreadMarkedRead?.();
+      } catch (err) {
+        rollback?.();
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify('Impossibile spostare in Posta in arrivo.', 'error');
+      }
+    })();
+  };
+
+  const handleDropThreadsToFolder = (targetFolderId: string, ids: string[]) => {
+    if (ids.length === 0 || targetFolderId === activeFolder) return;
+    if (targetFolderId === 'TRASH') {
+      requestTrash(ids);
+      return;
+    }
+    if (targetFolderId === 'SPAM') {
+      requestSpam(ids);
+      return;
+    }
+    if (targetFolderId === 'ARCHIVE') {
+      requestArchive(ids);
+      return;
+    }
+    if (targetFolderId === 'INBOX') {
+      handleMoveThreadsToInbox(ids);
+      return;
+    }
+    if (targetFolderId === 'STARRED') {
+      patchThreadFlagsLocally(ids, { isStarred: true });
+      invalidateTargetFolderCaches('STARRED');
+      onNotify(
+        ids.length === 1 ? 'Messaggio contrassegnato.' : `${ids.length} messaggi contrassegnati.`,
+        'success'
+      );
+      void (async () => {
+        try {
+          await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['STARRED'], [])));
+        } catch (err) {
+          patchThreadFlagsLocally(ids, { isStarred: false });
+          if (err instanceof WorkspaceAuthError) onAuthExpired();
+          else onNotify('Impossibile contrassegnare i messaggi.', 'error');
+        }
+      })();
+      return;
+    }
+    const lbl = labelById.get(targetFolderId);
+    if (lbl) {
+      moveThreadsToLabel(lbl, ids);
+    }
+  };
+
+  const isDroppableFolder = (targetId: string) =>
+    targetId !== activeFolder &&
+    (targetId === 'INBOX' ||
+      targetId === 'STARRED' ||
+      targetId === 'ARCHIVE' ||
+      targetId === 'SPAM' ||
+      targetId === 'TRASH' ||
+      labelById.get(targetId)?.type === 'user');
+
+  const getFolderDropProps = (targetId: string) => {
+    const droppable = isDroppableFolder(targetId);
+    if (!droppable) return {};
+    return {
+      onDragOver: (e: React.DragEvent) => {
+        if (!e.dataTransfer.types.includes('application/x-zeno-thread-ids')) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dragOverFolderId !== targetId) setDragOverFolderId(targetId);
+      },
+      onDragLeave: (e: React.DragEvent<HTMLElement>) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragOverFolderId((curr) => (curr === targetId ? null : curr));
+      },
+      onDrop: (e: React.DragEvent) => {
+        if (!e.dataTransfer.types.includes('application/x-zeno-thread-ids')) return;
+        e.preventDefault();
+        setDragOverFolderId(null);
+        const raw = e.dataTransfer.getData('application/x-zeno-thread-ids');
+        let ids: string[] = [];
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) ids = parsed.filter((x) => typeof x === 'string');
+        } catch {
+          ids = draggingThreadIds;
+        }
+        if (ids.length === 0) ids = draggingThreadIds;
+        setDraggingThreadIds([]);
+        handleDropThreadsToFolder(targetId, ids);
+      },
+    };
+  };
+
+  const requestCreateFolder = async () => {
     const clean = newFolderName.trim();
     if (!clean) return;
-    setPendingMutation({
-      title: `Creare nuova cartella "${clean}"?`,
-      description: 'Verrà creata una nuova etichetta/cartella nel tuo account Gmail.',
-      details: [`Nome cartella: ${clean}`],
-      confirmLabel: 'Crea cartella',
-      variant: 'primary',
-      execute: async () => {
-        await createLabel(token, clean);
-        setNewFolderName('');
-        setShowNewFolderInput(false);
-        onNotify(`Cartella "${clean}" creata.`, 'success');
-        await loadLabelsAndFolders();
-      },
-    });
-  };
-
-  const requestCreateTaskFromEmail = (msg: ParsedMessage) => {
-    setPendingMutation({
-      title: 'Creare attività in Google Tasks da questa email?',
-      description: 'Verrà aggiunta una nuova attività collegata all’oggetto e al mittente.',
-      details: [`Titolo: ${msg.subject}`, `Da: ${msg.fromName} <${msg.fromEmail}>`],
-      confirmLabel: 'Crea attività',
-      variant: 'primary',
-      execute: async () => {
-        const lists = await listTaskLists(token);
-        const defaultListId = lists[0]?.id || '@default';
-        await createTask(token, defaultListId, {
-          title: msg.subject,
-          notes: `Da: ${msg.fromName} <${msg.fromEmail}>\n\n${msg.snippet}`,
-        });
-        onNotify('Attività creata in Google Tasks.', 'success');
-      },
-    });
-  };
-
-  const handleConfirmMutation = async () => {
-    if (!pendingMutation) return;
-    setMutating(true);
     try {
-      await pendingMutation.execute();
-      setPendingMutation(null);
+      await createLabel(token, clean);
+      setNewFolderName('');
+      setShowNewFolderInput(false);
+      onNotify(`Cartella "${clean}" creata.`, 'success');
+      await loadLabelsAndFolders();
     } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        setPendingMutation(null);
-        onAuthExpired();
-      } else {
-        onNotify(err instanceof Error ? err.message : 'Operazione non riuscita.', 'error');
-        setPendingMutation(null);
-      }
-    } finally {
-      setMutating(false);
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile creare la cartella.', 'error');
+    }
+  };
+
+  const requestCreateTaskFromEmail = async (msg: ParsedMessage) => {
+    try {
+      const lists = await listTaskLists(token);
+      const defaultListId = lists[0]?.id || '@default';
+      await createTask(token, defaultListId, {
+        title: msg.subject,
+        notes: `Da: ${msg.fromName} <${msg.fromEmail}>\n\n${msg.snippet}`,
+      });
+      onNotify('Attività creata in Google Tasks.', 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile creare attività.', 'error');
     }
   };
 
@@ -1524,19 +1866,15 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const requestSaveAttachmentToDrive = (messageId: string, att: EmailAttachment) => {
-    setPendingMutation({
-      title: `Salvare "${att.filename}" su Google Drive?`,
-      description: 'L’allegato verrà caricato nella cartella principale del tuo Google Drive.',
-      details: [`File: ${att.filename} (${formatBytes(att.size)})`],
-      confirmLabel: 'Salva su Drive',
-      variant: 'primary',
-      execute: async () => {
-        const blob = await downloadAttachment(token, messageId, att);
-        await uploadFileToDrive(token, att.filename, att.mimeType, blob);
-        onNotify(`"${att.filename}" salvato su Google Drive.`, 'success');
-      },
-    });
+  const requestSaveAttachmentToDrive = async (messageId: string, att: EmailAttachment) => {
+    try {
+      const blob = await downloadAttachment(token, messageId, att);
+      await uploadFileToDrive(token, att.filename, att.mimeType, blob);
+      onNotify(`"${att.filename}" salvato su Google Drive.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Salvataggio su Drive non riuscito.', 'error');
+    }
   };
 
   const openGmailAttachmentPreview = (msg: ParsedMessage, clickedAtt: EmailAttachment) => {
@@ -1745,102 +2083,91 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const handleSendDraftNow = (msg: ParsedMessage) => {
+  const handleSendDraftNow = async (msg: ParsedMessage) => {
+    if (draftActionKey) return;
     if (!msg.to || !msg.to.trim()) {
       onNotify('Aggiungi almeno un destinatario prima di inviare la bozza.', 'error');
       void handleEditDraft(msg);
       return;
     }
 
-    setPendingMutation({
-      title: 'Inviare questa bozza ora?',
-      description: 'La bozza verrà inviata immediatamente tramite il tuo account Google Workspace.',
-      details: [
-        `A: ${msg.to}`,
-        ...(msg.cc ? [`Cc: ${msg.cc}`] : []),
-        `Oggetto: ${msg.subject || '(Nessun oggetto)'}`,
-      ],
-      confirmLabel: 'Invia ora',
-      variant: 'primary',
-      execute: async () => {
-        const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
-        const rollback =
-          activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
-        setPendingMutation(null);
-        try {
-          if (draftId) {
-            await sendDraft(token, draftId);
-          } else {
-            const cidMap = await resolveMissingCidImages(token, msg).catch(
-              () => cidMapsByMsgId[msg.id] || {}
-            );
-            const htmlBody = msg.htmlBody
-              ? replaceCidUrlsInHtml(msg.htmlBody, cidMap, false)
-              : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
-            const nonInline = msg.attachments.filter(
-              (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
-            );
-            const attachments: OutgoingAttachment[] = [];
-            for (const att of nonInline) {
-              const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
-              attachments.push({
-                filename: att.filename,
-                mimeType: att.mimeType,
-                base64Content,
-              });
-            }
-            await sendEmail(token, {
-              to: msg.to,
-              cc: msg.cc,
-              bcc: msg.bcc,
-              subject: msg.subject,
-              htmlBody,
-              threadId: msg.threadId,
-              inReplyTo: msg.messageIdHeader,
-              references: msg.referencesHeader,
-              attachments,
-            });
-            await trashThread(token, msg.threadId).catch(() => {});
-          }
-          folderCacheRef.current.clear();
-          threadCacheRef.current.delete(msg.threadId);
-          onNotify(`Bozza inviata a ${msg.to}.`, 'success');
-          await refreshAll();
-        } catch (err) {
-          rollback?.();
-          throw err;
+    setDraftActionKey(`${msg.id}:send`);
+    const rollback =
+      activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
+    try {
+      const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
+      if (draftId) {
+        await sendDraft(token, draftId);
+      } else {
+        const cidMap = await resolveMissingCidImages(token, msg).catch(
+          () => cidMapsByMsgId[msg.id] || {}
+        );
+        const htmlBody = msg.htmlBody
+          ? replaceCidUrlsInHtml(msg.htmlBody, cidMap, false)
+          : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
+        const nonInline = msg.attachments.filter(
+          (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+        );
+        const attachments: OutgoingAttachment[] = [];
+        for (const att of nonInline) {
+          const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+          attachments.push({
+            filename: att.filename,
+            mimeType: att.mimeType,
+            base64Content,
+          });
         }
-      },
-    });
+        await sendEmail(token, {
+          to: msg.to,
+          cc: msg.cc,
+          bcc: msg.bcc,
+          subject: msg.subject,
+          htmlBody,
+          threadId: msg.threadId,
+          inReplyTo: msg.messageIdHeader,
+          references: msg.referencesHeader,
+          attachments,
+        });
+        await trashThread(token, msg.threadId).catch(() => {});
+      }
+      folderCacheRef.current.clear();
+      threadCacheRef.current.delete(msg.threadId);
+      invalidateTargetFolderCaches('DRAFT');
+      invalidateTargetFolderCaches('SENT');
+      onNotify(`Bozza inviata a ${msg.to}.`, 'success');
+      await refreshAll();
+    } catch (err) {
+      rollback?.();
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Invio bozza non riuscito.', 'error');
+    } finally {
+      setDraftActionKey(null);
+    }
   };
 
-  const handleDeleteDraftNow = (msg: ParsedMessage) => {
-    setPendingMutation({
-      title: 'Eliminare questa bozza?',
-      description: 'La bozza verrà rimossa definitivamente dalle Bozze di Gmail.',
-      details: [`Oggetto: ${msg.subject || '(Nessun oggetto)'}`],
-      confirmLabel: 'Elimina bozza',
-      variant: 'danger',
-      execute: async () => {
-        const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
-        const rollback =
-          activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
-        setPendingMutation(null);
-        try {
-          if (draftId) {
-            await deleteDraft(token, draftId);
-          } else {
-            await trashThread(token, msg.threadId);
-          }
-          folderCacheRef.current.clear();
-          threadCacheRef.current.delete(msg.threadId);
-          onNotify('Bozza eliminata.', 'success');
-        } catch (err) {
-          rollback?.();
-          throw err;
-        }
-      },
-    });
+  const handleDeleteDraftNow = async (msg: ParsedMessage) => {
+    if (draftActionKey) return;
+    setDraftActionKey(`${msg.id}:delete`);
+    const rollback =
+      activeFolder === 'DRAFT' ? applyOptimisticRemoveThreads([msg.threadId]) : null;
+    try {
+      const draftId = await findDraftIdByMessageId(token, msg.id, msg.threadId);
+      if (draftId) {
+        await deleteDraft(token, draftId);
+      } else {
+        await trashThread(token, msg.threadId);
+      }
+      folderCacheRef.current.clear();
+      threadCacheRef.current.delete(msg.threadId);
+      invalidateTargetFolderCaches('DRAFT');
+      onNotify('Bozza eliminata.', 'success');
+    } catch (err) {
+      rollback?.();
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile eliminare la bozza.', 'error');
+    } finally {
+      setDraftActionKey(null);
+    }
   };
 
   const serializeThreadForGemini = (thread: ThreadSummary): string => {
@@ -2018,7 +2345,7 @@ export const MailView: React.FC<MailViewProps> = ({
     }
 
     if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (pendingMutation !== null || previewState !== null) return;
+    if (previewState !== null) return;
 
     const key = e.key.toLowerCase();
 
@@ -2216,7 +2543,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <button
                       key={lbl.id}
                       type="button"
-                      onClick={() => requestMoveToLabel(lbl)}
+                      onClick={() => moveThreadsToLabel(lbl)}
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
                       <Folder className="h-3.5 w-3.5 text-slate-400" />
@@ -2387,14 +2714,21 @@ export const MailView: React.FC<MailViewProps> = ({
                 const unread =
                   labelById.get(f.id)?.threadsUnread || labelById.get(f.id)?.messagesUnread || 0;
                 const active = activeFolder === f.id;
+                const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(f.id);
+                const isDropHover = dragOverFolderId === f.id;
                 return (
                   <button
                     key={`fav-${f.id}`}
                     type="button"
                     onClick={() => setActiveFolder(f.id)}
+                    {...getFolderDropProps(f.id)}
                     className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
+                      isDropHover
+                        ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                        : active
                         ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                        : isDropTarget
+                        ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
                         : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
                     }`}
                   >
@@ -2422,14 +2756,21 @@ export const MailView: React.FC<MailViewProps> = ({
                 const Icon = f.icon;
                 const unread = labelById.get(f.id)?.threadsUnread || 0;
                 const active = activeFolder === f.id;
+                const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(f.id);
+                const isDropHover = dragOverFolderId === f.id;
                 return (
                   <button
                     key={f.id}
                     type="button"
                     onClick={() => setActiveFolder(f.id)}
+                    {...getFolderDropProps(f.id)}
                     className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      active
+                      isDropHover
+                        ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                        : active
                         ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                        : isDropTarget
+                        ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
                         : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
                     }`}
                   >
@@ -2637,15 +2978,22 @@ export const MailView: React.FC<MailViewProps> = ({
                 filteredUserLabels.map((lbl) => {
                   const active = activeFolder === lbl.id;
                   const unread = lbl.threadsUnread || 0;
+                  const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(lbl.id);
+                  const isDropHover = dragOverFolderId === lbl.id;
                   return (
                     <button
                       key={lbl.id}
                       type="button"
                       onClick={() => setActiveFolder(lbl.id)}
-                      title={lbl.name}
+                      {...getFolderDropProps(lbl.id)}
+                      title={`${lbl.name} — trascina un'email qui per spostarla`}
                       className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                        active
+                        isDropHover
+                          ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                          : active
                           ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                          : isDropTarget
+                          ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
                           : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
                       }`}
                     >
@@ -2891,10 +3239,35 @@ export const MailView: React.FC<MailViewProps> = ({
                     const last = t.lastMessage;
                     const isSelected = selectedThreadId === t.id && !openedMsgEmail;
                     const isChecked = checkedIds.includes(t.id);
+                    const isDraggingRow = draggingThreadIds.includes(t.id);
 
                     return (
                       <div
                         key={t.id}
+                        draggable
+                        onDragStart={(e) => {
+                          const dragIds = checkedIds.includes(t.id) ? [...checkedIds] : [t.id];
+                          setDraggingThreadIds(dragIds);
+                          e.dataTransfer.effectAllowed = 'copyMove';
+                          e.dataTransfer.setData(
+                            'application/x-zeno-thread-ids',
+                            JSON.stringify(dragIds)
+                          );
+                          const fullThread = threadCacheRef.current.get(t.id);
+                          const exportMsg = fullThread?.lastMessage || t.lastMessage;
+                          const entry = getOrCreateSyncExportEntry(exportMsg);
+                          const fmt = preferredDragFormatRef.current;
+                          const exportUrl = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
+                          const exportName = fmt === 'msg' ? entry.msgName : entry.emlName;
+                          e.dataTransfer.setData(
+                            'DownloadURL',
+                            `application/octet-stream:${exportName}:${exportUrl}`
+                          );
+                        }}
+                        onDragEnd={() => {
+                          setDraggingThreadIds([]);
+                          setDragOverFolderId(null);
+                        }}
                         onClick={() => handleSelectThread(t)}
                         onMouseEnter={() => {
                           if (hoverPrefetchTimerRef.current) {
@@ -2910,7 +3283,10 @@ export const MailView: React.FC<MailViewProps> = ({
                             hoverPrefetchTimerRef.current = null;
                           }
                         }}
+                        title="Trascina su una cartella per spostare, oppure fuori su Desktop/cartella per salvare il file email"
                         className={`group relative flex cursor-pointer items-start gap-2.5 px-3.5 py-3 transition-colors ${
+                          isDraggingRow ? 'opacity-60 ' : ''
+                        }${
                           isSelected
                             ? 'bg-sky-50/90 dark:bg-sky-950/45'
                             : t.isUnread
@@ -3134,19 +3510,25 @@ export const MailView: React.FC<MailViewProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
+                          draggable
+                          onDragStart={(e) => startDragLocalExport(e, openedMsgEmail, 'msg')}
                           onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'msg')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Salva o converti in formato Outlook (.msg)"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
                         >
+                          <GripVertical className="h-3 w-3 opacity-45" />
                           <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Salva .MSG
                         </button>
                         <button
                           type="button"
+                          draggable
+                          onDragStart={(e) => startDragLocalExport(e, openedMsgEmail, 'eml')}
                           onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'eml')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Salva o converti in formato standard (.eml)"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
                         >
+                          <GripVertical className="h-3 w-3 opacity-45" />
                           <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Salva .EML
                         </button>
@@ -3374,11 +3756,16 @@ export const MailView: React.FC<MailViewProps> = ({
                         )}
                         <button
                           type="button"
+                          draggable
                           disabled={savingMsgId !== null}
+                          onDragStart={(e) =>
+                            startDragGmailExport(e, activeThread.lastMessage, 'msg')
+                          }
                           onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'msg')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Scarica questa email in formato Outlook (.msg)"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .MSG"
                         >
+                          <GripVertical className="h-3 w-3 opacity-45" />
                           {savingMsgId === `${activeThread.lastMessage.id}:msg` ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
                           ) : (
@@ -3388,11 +3775,16 @@ export const MailView: React.FC<MailViewProps> = ({
                         </button>
                         <button
                           type="button"
+                          draggable
                           disabled={savingMsgId !== null}
+                          onDragStart={(e) =>
+                            startDragGmailExport(e, activeThread.lastMessage, 'eml')
+                          }
                           onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'eml')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Scarica questa email in formato standard (.eml)"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .EML"
                         >
+                          <GripVertical className="h-3 w-3 opacity-45" />
                           {savingMsgId === `${activeThread.lastMessage.id}:eml` ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
                           ) : (
@@ -3781,19 +4173,27 @@ export const MailView: React.FC<MailViewProps> = ({
                                   </button>
                                   <button
                                     type="button"
+                                    draggable
                                     disabled={savingMsgId !== null}
+                                    onDragStart={(e) => startDragGmailExport(e, msg, 'msg')}
                                     onClick={() => handleSaveGmailMessageAs(msg, 'msg')}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
+                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
+                                    <GripVertical className="h-3 w-3 opacity-45" />
                                     <FileDown className="h-3.5 w-3.5" />
                                     Salva .MSG
                                   </button>
                                   <button
                                     type="button"
+                                    draggable
                                     disabled={savingMsgId !== null}
+                                    onDragStart={(e) => startDragGmailExport(e, msg, 'eml')}
                                     onClick={() => handleSaveGmailMessageAs(msg, 'eml')}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
+                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
+                                    <GripVertical className="h-3 w-3 opacity-45" />
                                     <FileDown className="h-3.5 w-3.5" />
                                     Salva .EML
                                   </button>
@@ -3811,18 +4211,6 @@ export const MailView: React.FC<MailViewProps> = ({
           )}
         </div>
       </div>
-
-      <ConfirmDialog
-        open={pendingMutation !== null}
-        title={pendingMutation?.title || ''}
-        description={pendingMutation?.description || ''}
-        details={pendingMutation?.details}
-        confirmLabel={pendingMutation?.confirmLabel || 'Conferma'}
-        variant={pendingMutation?.variant || 'primary'}
-        loading={mutating}
-        onConfirm={handleConfirmMutation}
-        onCancel={() => setPendingMutation(null)}
-      />
 
       {previewState && (
         <AttachmentPreviewModal

@@ -24,7 +24,6 @@ import {
 } from '../lib/contactImporter';
 import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 
 interface ContactsViewProps {
@@ -65,7 +64,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [selectedImportIds, setSelectedImportIds] = useState<string[]>([]);
   const [skippedDuplicateCount, setSkippedDuplicateCount] = useState(0);
   const [scanningSource, setScanningSource] = useState(false);
-  const [confirmBulkImport, setConfirmBulkImport] = useState(false);
   const [bulkProgress, setBulkProgress] = useState<{
     done: number;
     total: number;
@@ -73,9 +71,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   } | null>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
 
-  const [pendingAction, setPendingAction] = useState<
-    { type: 'create' } | { type: 'delete'; contact: WorkspaceContact } | null
-  >(null);
   const [mutating, setMutating] = useState(false);
 
   const existingEmailSet = useMemo(() => {
@@ -159,7 +154,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   };
 
   const handleRunBulkImport = async () => {
-    setConfirmBulkImport(false);
+    if (mutating) return;
     const chosen = importCandidates.filter((c) => selectedImportIds.includes(c.id));
     if (chosen.length === 0) return;
 
@@ -203,41 +198,51 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   };
 
-  const handleConfirm = async () => {
-    if (!pendingAction) return;
+  const handleCreateContactNow = async () => {
+    if (mutating || (!givenName.trim() && !email.trim())) return;
     setMutating(true);
     try {
-      if (pendingAction.type === 'create') {
-        await createContact(token, {
-          givenName: givenName.trim(),
-          familyName: familyName.trim(),
-          email: email.trim(),
-          phone: phone.trim(),
-          organization: organization.trim(),
-          jobTitle: jobTitle.trim(),
-        });
-        onNotify('Contatto aggiunto a Google Contacts.', 'success');
-        setShowNew(false);
-        setGivenName('');
-        setFamilyName('');
-        setEmail('');
-        setPhone('');
-        setOrganization('');
-        setJobTitle('');
-      } else {
-        await deleteContact(token, pendingAction.contact.resourceName);
-        onNotify('Contatto eliminato da Google Contacts.', 'success');
-        setSelected(null);
-      }
-      setPendingAction(null);
+      await createContact(token, {
+        givenName: givenName.trim(),
+        familyName: familyName.trim(),
+        email: email.trim(),
+        phone: phone.trim(),
+        organization: organization.trim(),
+        jobTitle: jobTitle.trim(),
+      });
+      onNotify('Contatto aggiunto a Google Contacts.', 'success');
+      setShowNew(false);
+      setGivenName('');
+      setFamilyName('');
+      setEmail('');
+      setPhone('');
+      setOrganization('');
+      setJobTitle('');
       await onRefresh();
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setPendingAction(null);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Operazione contatti non riuscita.', 'error');
-        setPendingAction(null);
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleDeleteContactNow = async (contact: WorkspaceContact) => {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      await deleteContact(token, contact.resourceName);
+      onNotify('Contatto eliminato da Google Contacts.', 'success');
+      setSelected(null);
+      await onRefresh();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Operazione contatti non riuscita.', 'error');
       }
     } finally {
       setMutating(false);
@@ -486,8 +491,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800">
                   <button
                     type="button"
-                    onClick={() => setPendingAction({ type: 'delete', contact: selected })}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                    disabled={mutating}
+                    onClick={() => void handleDeleteContactNow(selected)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Elimina contatto
@@ -702,7 +708,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 <button
                   type="button"
                   disabled={mutating || selectedImportIds.length === 0}
-                  onClick={() => setConfirmBulkImport(true)}
+                  onClick={() => void handleRunBulkImport()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-45"
                 >
                   <UserPlus className="h-3.5 w-3.5" />
@@ -788,8 +794,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!givenName.trim() && !email.trim()}
-                onClick={() => setPendingAction({ type: 'create' })}
+                disabled={mutating || (!givenName.trim() && !email.trim())}
+                onClick={() => void handleCreateContactNow()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -800,39 +806,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         </div>
       )}
 
-      <ConfirmDialog
-        open={confirmBulkImport}
-        title={`Importare ${selectedImportIds.length} contatti in Google Contacts?`}
-        description="I contatti selezionati verranno aggiunti alla tua rubrica personale Google Contacts."
-        details={[`Contatti selezionati: ${selectedImportIds.length}`]}
-        confirmLabel="Importa contatti"
-        onConfirm={handleRunBulkImport}
-        onCancel={() => setConfirmBulkImport(false)}
-      />
-
-      <ConfirmDialog
-        open={pendingAction !== null}
-        variant={pendingAction?.type === 'delete' ? 'danger' : 'primary'}
-        title={
-          pendingAction?.type === 'delete'
-            ? 'Eliminare il contatto?'
-            : 'Salvare il nuovo contatto?'
-        }
-        description={
-          pendingAction?.type === 'delete'
-            ? 'Il contatto verrà rimosso definitivamente dalla tua rubrica Google.'
-            : 'Il contatto verrà aggiunto alla tua rubrica Google Contacts.'
-        }
-        details={
-          pendingAction?.type === 'delete'
-            ? [pendingAction.contact.name, pendingAction.contact.email].filter(Boolean)
-            : [`${givenName} ${familyName}`.trim(), email].filter(Boolean)
-        }
-        confirmLabel={pendingAction?.type === 'delete' ? 'Elimina' : 'Salva'}
-        loading={mutating}
-        onConfirm={handleConfirm}
-        onCancel={() => setPendingAction(null)}
-      />
       <ContactEditModal
         open={editTarget !== null}
         token={token}

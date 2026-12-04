@@ -116,6 +116,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
+  const [draftDirtyTick, setDraftDirtyTick] = useState(0);
   const [openThreadRequest, setOpenThreadRequest] = useState<{
     threadId: string;
     nonce: number;
@@ -1288,6 +1289,7 @@ export default function App() {
               onNotify={notify}
               refreshTrigger={refreshTrigger}
               scheduledRefreshTick={scheduledRefreshTick}
+              draftDirtyTick={draftDirtyTick}
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
               openThreadRequest={openThreadRequest}
               onContactsChanged={loadWorkspaceContacts}
@@ -1474,6 +1476,7 @@ export default function App() {
         contacts={contacts}
         onClose={() => setComposeOpen(false)}
         onSent={() => setRefreshTrigger((n) => n + 1)}
+        onDraftChanged={() => setDraftDirtyTick((n) => n + 1)}
         onScheduled={() => setScheduledRefreshTick((n) => n + 1)}
         onAuthExpired={handleAuthExpired}
         onNotify={notify}

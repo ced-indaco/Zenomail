@@ -28,7 +28,6 @@ import {
   ZENO_EVENT_COLORS,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 
 type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
 
@@ -156,9 +155,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [quickColorTarget, setQuickColorTarget] = useState<WorkspaceEvent | null>(null);
   const [savingColorId, setSavingColorId] = useState<string | null>(null);
 
-  const [pendingAction, setPendingAction] = useState<
-    { type: 'create' } | { type: 'delete'; event: WorkspaceEvent } | null
-  >(null);
   const [mutating, setMutating] = useState(false);
 
   const persistLocalColorOverride = useCallback(
@@ -412,50 +408,56 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
   }, [viewMode, cursorDate, visibleDays]);
 
-  const handleConfirmMutation = async () => {
-    if (!pendingAction) return;
+  const handleCreateEventNow = async () => {
+    if (mutating) return;
     setMutating(true);
     try {
-      if (pendingAction.type === 'create') {
-        const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
-        await createEvent(token, targetCal, {
-          summary: summary.trim() || 'Nuova riunione',
-          location: location.trim(),
-          description: description.trim(),
-          startDateTime: startDt,
-          endDateTime: endDt,
-          attendees: attendees
-            .split(',')
-            .map((a) => a.trim())
-            .filter(Boolean),
-          addMeetLink,
-          colorOption: newEventColor,
-        });
-        onNotify('Evento creato in Google Calendar.', 'success');
-        setShowNewModal(false);
-        setSummary('');
-        setLocation('');
-        setDescription('');
-        setAttendees('');
-        setNewEventColor(null);
-      } else {
-        await deleteEvent(
-          token,
-          pendingAction.event.calendarId || 'primary',
-          pendingAction.event.id
-        );
-        onNotify('Evento eliminato da Google Calendar.', 'success');
-        setSelectedEvent(null);
-      }
-      setPendingAction(null);
+      const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
+      await createEvent(token, targetCal, {
+        summary: summary.trim() || 'Nuova riunione',
+        location: location.trim(),
+        description: description.trim(),
+        startDateTime: startDt,
+        endDateTime: endDt,
+        attendees: attendees
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean),
+        addMeetLink,
+        colorOption: newEventColor,
+      });
+      onNotify('Evento creato in Google Calendar.', 'success');
+      setShowNewModal(false);
+      setSummary('');
+      setLocation('');
+      setDescription('');
+      setAttendees('');
+      setNewEventColor(null);
       await loadCalendarData();
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setPendingAction(null);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Operazione calendario fallita.', 'error');
-        setPendingAction(null);
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleDeleteEventNow = async (ev: WorkspaceEvent) => {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      await deleteEvent(token, ev.calendarId || 'primary', ev.id);
+      onNotify('Evento eliminato da Google Calendar.', 'success');
+      setSelectedEvent(null);
+      await loadCalendarData();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Operazione calendario fallita.', 'error');
       }
     } finally {
       setMutating(false);
@@ -1016,8 +1018,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               <div className="mt-5 flex items-center justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setPendingAction({ type: 'delete', event: selectedEvent })}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                  disabled={mutating}
+                  onClick={() => void handleDeleteEventNow(selectedEvent)}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Elimina evento
@@ -1258,8 +1261,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!summary.trim()}
-                onClick={() => setPendingAction({ type: 'create' })}
+                disabled={!summary.trim() || mutating}
+                onClick={() => void handleCreateEventNow()}
                 className="rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
                 Salva evento
@@ -1268,34 +1271,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={pendingAction !== null}
-        variant={pendingAction?.type === 'delete' ? 'danger' : 'primary'}
-        title={
-          pendingAction?.type === 'delete'
-            ? 'Eliminare questo evento?'
-            : 'Creare evento in Google Calendar?'
-        }
-        description={
-          pendingAction?.type === 'delete'
-            ? 'L’evento verrà rimosso dal tuo calendario Google Workspace.'
-            : 'L’evento verrà salvato nel tuo calendario e verranno inviati gli inviti agli eventuali partecipanti.'
-        }
-        details={
-          pendingAction?.type === 'delete'
-            ? [pendingAction.event.summary || '(Senza titolo)']
-            : [
-                `Titolo: ${summary || 'Nuova riunione'}`,
-                `Inizio: ${new Date(startDt).toLocaleString('it-IT')}`,
-                ...(attendees.trim() ? [`Invitati: ${attendees}`] : []),
-              ]
-        }
-        confirmLabel={pendingAction?.type === 'delete' ? 'Elimina' : 'Crea evento'}
-        loading={mutating}
-        onConfirm={handleConfirmMutation}
-        onCancel={() => setPendingAction(null)}
-      />
     </div>
   );
 };

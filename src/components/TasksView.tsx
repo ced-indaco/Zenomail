@@ -10,7 +10,6 @@ import {
   WorkspaceTaskList,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface TasksViewProps {
   token: string;
@@ -29,12 +28,6 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
   const [newDue, setNewDue] = useState('');
   const [newNotes, setNewNotes] = useState('');
 
-  const [pendingAction, setPendingAction] = useState<
-    | { type: 'create' }
-    | { type: 'toggle'; task: WorkspaceTask }
-    | { type: 'delete'; task: WorkspaceTask }
-    | null
-  >(null);
   const [mutating, setMutating] = useState(false);
 
   const loadTasks = useCallback(async () => {
@@ -69,42 +62,68 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
     });
   }, [tasks, filter]);
 
-  const handleConfirm = async () => {
-    if (!pendingAction) return;
+  const handleCreateTaskNow = async () => {
+    if (mutating || !newTitle.trim()) return;
     const listId = activeListId || '@default';
     setMutating(true);
     try {
-      if (pendingAction.type === 'create') {
-        await createTask(token, listId, {
-          title: newTitle.trim(),
-          notes: newNotes.trim() || undefined,
-          due: newDue || undefined,
-        });
-        onNotify('Attività creata in Google Tasks.', 'success');
-        setNewTitle('');
-        setNewDue('');
-        setNewNotes('');
-      } else if (pendingAction.type === 'toggle') {
-        const nextStatus =
-          pendingAction.task.status === 'completed' ? 'needsAction' : 'completed';
-        await updateTask(token, listId, pendingAction.task.id, { status: nextStatus });
-        onNotify(
-          nextStatus === 'completed' ? 'Attività completata.' : 'Attività riaperta.',
-          'success'
-        );
-      } else if (pendingAction.type === 'delete') {
-        await deleteTask(token, listId, pendingAction.task.id);
-        onNotify('Attività eliminata da Google Tasks.', 'success');
-      }
-      setPendingAction(null);
+      await createTask(token, listId, {
+        title: newTitle.trim(),
+        notes: newNotes.trim() || undefined,
+        due: newDue || undefined,
+      });
+      onNotify('Attività creata in Google Tasks.', 'success');
+      setNewTitle('');
+      setNewDue('');
+      setNewNotes('');
       await loadTasks();
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        setPendingAction(null);
         onAuthExpired();
       } else {
         onNotify(err instanceof Error ? err.message : 'Errore Google Tasks.', 'error');
-        setPendingAction(null);
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleToggleTaskNow = async (task: WorkspaceTask) => {
+    if (mutating) return;
+    const listId = activeListId || '@default';
+    setMutating(true);
+    try {
+      const nextStatus = task.status === 'completed' ? 'needsAction' : 'completed';
+      await updateTask(token, listId, task.id, { status: nextStatus });
+      onNotify(
+        nextStatus === 'completed' ? 'Attività completata.' : 'Attività riaperta.',
+        'success'
+      );
+      await loadTasks();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Errore Google Tasks.', 'error');
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleDeleteTaskNow = async (task: WorkspaceTask) => {
+    if (mutating) return;
+    const listId = activeListId || '@default';
+    setMutating(true);
+    try {
+      await deleteTask(token, listId, task.id);
+      onNotify('Attività eliminata da Google Tasks.', 'success');
+      await loadTasks();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Errore Google Tasks.', 'error');
       }
     } finally {
       setMutating(false);
@@ -200,8 +219,8 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                 />
                 <button
                   type="button"
-                  disabled={!newTitle.trim()}
-                  onClick={() => setPendingAction({ type: 'create' })}
+                  disabled={mutating || !newTitle.trim()}
+                  onClick={() => void handleCreateTaskNow()}
                   className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
                 >
                   <Plus className="h-4 w-4" />
@@ -247,8 +266,9 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                         <div className="flex min-w-0 items-start gap-3">
                           <button
                             type="button"
-                            onClick={() => setPendingAction({ type: 'toggle', task: t })}
-                            className="mt-0.5 text-slate-400 hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                            disabled={mutating}
+                            onClick={() => void handleToggleTaskNow(t)}
+                            className="mt-0.5 text-slate-400 hover:text-[#0F6CBD] disabled:opacity-50 dark:hover:text-[#479EF5]"
                             title={completed ? 'Segna come da completare' : 'Segna come completata'}
                           >
                             {completed ? (
@@ -282,8 +302,9 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                         </div>
                         <button
                           type="button"
-                          onClick={() => setPendingAction({ type: 'delete', task: t })}
-                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                          disabled={mutating}
+                          onClick={() => void handleDeleteTaskNow(t)}
+                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                           title="Elimina attività"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -297,38 +318,6 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
           </div>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={pendingAction !== null}
-        variant={pendingAction?.type === 'delete' ? 'danger' : 'primary'}
-        title={
-          pendingAction?.type === 'create'
-            ? 'Creare attività in Google Tasks?'
-            : pendingAction?.type === 'delete'
-            ? 'Eliminare questa attività?'
-            : 'Aggiornare lo stato dell’attività?'
-        }
-        description={
-          pendingAction?.type === 'create'
-            ? 'L’attività verrà aggiunta al tuo elenco su Google Tasks.'
-            : pendingAction?.type === 'delete'
-            ? 'L’attività verrà eliminata definitivamente da Google Tasks.'
-            : pendingAction?.task.status === 'completed'
-            ? 'L’attività verrà riaperta come da completare.'
-            : 'L’attività verrà contrassegnata come completata.'
-        }
-        details={
-          pendingAction?.type === 'create'
-            ? [newTitle]
-            : pendingAction
-            ? [pendingAction.task.title]
-            : []
-        }
-        confirmLabel={pendingAction?.type === 'delete' ? 'Elimina' : 'Conferma'}
-        loading={mutating}
-        onConfirm={handleConfirm}
-        onCancel={() => setPendingAction(null)}
-      />
     </div>
   );
 };

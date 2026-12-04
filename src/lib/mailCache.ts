@@ -301,6 +301,37 @@ export async function removeThreadFromCachedFolders(
   });
 }
 
+export async function deleteCachedFolderPrefix(
+  userEmail: string,
+  folderPrefix: string
+): Promise<void> {
+  const db = await openCacheDb();
+  if (!db || !folderPrefix) return;
+  const normalizedEmail = (userEmail || 'default').trim().toLowerCase();
+  const fullPrefix = makeFolderKey(normalizedEmail, folderPrefix);
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+      const store = tx.objectStore(STORE_FOLDERS);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) return;
+        const entry = cursor.value as CachedFolderEntry;
+        if (entry.userEmail === normalizedEmail && entry.cacheKey.startsWith(fullPrefix)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function clearMailCacheForUser(userEmail: string): Promise<void> {
   const db = await openCacheDb();
   if (!db) return;

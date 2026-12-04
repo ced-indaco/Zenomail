@@ -18,7 +18,6 @@ import {
   ZenoNote,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { ConfirmDialog } from './ConfirmDialog';
 
 interface NotesViewProps {
   token: string;
@@ -69,8 +68,6 @@ export const NotesView: React.FC<NotesViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [search, setSearch] = useState('');
-  const [pendingDelete, setPendingDelete] = useState<ZenoNote | null>(null);
-  const [deleting, setDeleting] = useState(false);
 
   const saveTimerRef = useRef<number | null>(null);
 
@@ -164,19 +161,12 @@ export const NotesView: React.FC<NotesViewProps> = ({
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!pendingDelete) return;
-    setDeleting(true);
-    try {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      const next = notes.filter((n) => n.id !== pendingDelete.id);
-      setNotes(next);
-      await persistNotes(next);
-      setPendingDelete(null);
-      onNotify('Nota eliminata.', 'success');
-    } finally {
-      setDeleting(false);
-    }
+  const handleDeleteNoteNow = async (noteId: string) => {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    const next = notes.filter((n) => n.id !== noteId);
+    setNotes(next);
+    await persistNotes(next);
+    onNotify('Nota eliminata.', 'success');
   };
 
   const visibleNotes = useMemo(() => {
@@ -326,7 +316,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setPendingDelete(note)}
+                        onClick={() => void handleDeleteNoteNow(note.id)}
                         className="rounded p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
                         title="Elimina nota"
                       >
@@ -392,18 +382,6 @@ export const NotesView: React.FC<NotesViewProps> = ({
           </div>
         )}
       </div>
-
-      <ConfirmDialog
-        open={pendingDelete !== null}
-        variant="danger"
-        title="Eliminare questa nota?"
-        description="La nota verrà rimossa dal file sincronizzato su Google Drive."
-        details={[pendingDelete?.title || '(Nota senza titolo)']}
-        confirmLabel="Elimina nota"
-        loading={deleting}
-        onConfirm={handleConfirmDelete}
-        onCancel={() => setPendingDelete(null)}
-      />
     </div>
   );
 };
