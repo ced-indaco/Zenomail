@@ -96,6 +96,22 @@ function formatWaTime(tsSec: number): string {
   return d.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' });
 }
 
+function normalizeGatewayBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (!isHttps && !isLocalHttp) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   token,
   contacts,
@@ -110,6 +126,16 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   );
 
   // Embedded WhatsApp Web gateway state
+  const [gatewayBase, setGatewayBase] = useState<string>(() => {
+    try {
+      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
+      const saved = normalizeGatewayBaseUrl(localStorage.getItem('zeno_wa_gateway_url') || '') || '';
+      return saved || envUrl || '';
+    } catch {
+      return '';
+    }
+  });
+  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(gatewayBase);
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(true);
   const [waState, setWaState] = useState<WaStatusSnapshot>({
     status: 'disconnected',
@@ -142,6 +168,12 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const [fallbackText, setFallbackText] = useState(initialDraft?.text || '');
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const autoConnectAttemptedRef = useRef(false);
+
+  const apiUrl = useCallback(
+    (path: string) => `${gatewayBase ? gatewayBase : ''}${path}`,
+    [gatewayBase]
+  );
 
   useEffect(() => {
     if (initialDraft) {
@@ -161,10 +193,58 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     }
   }, [initialDraft, onClearInitialDraft]);
 
+  const handleConnect = useCallback(
+    async (forceNewQr = false) => {
+      if (!token) return;
+      setConnecting(true);
+      try {
+        const res = await fetch(apiUrl('/api/whatsapp/connect'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ forceNewQr }),
+        });
+        if (res.status === 401) {
+          onAuthExpired();
+          return;
+        }
+        if (res.status === 404 || res.status === 405) {
+          setGatewaySupported(false);
+          return;
+        }
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          setGatewaySupported(false);
+          return;
+        }
+        const data = (await res.json()) as WaStatusSnapshot & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Impossibile avviare il collegamento WhatsApp Web.');
+        }
+        setGatewaySupported(true);
+        setWaState(data);
+      } catch (err) {
+        if (!forceNewQr && gatewayBase) {
+          setGatewaySupported(false);
+        } else {
+          onNotify(
+            err instanceof Error ? err.message : 'Errore connessione WhatsApp Web.',
+            'error'
+          );
+        }
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [token, apiUrl, gatewayBase, onAuthExpired, onNotify]
+  );
+
   const fetchStatus = useCallback(async () => {
     if (!token) return;
     try {
-      const res = await fetch('/api/whatsapp/status', {
+      const res = await fetch(apiUrl('/api/whatsapp/status'), {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.status === 401) {
@@ -187,19 +267,27 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         if (data.status === 'connected' && !activeJid && data.chats.length > 0) {
           setActiveJid(data.chats[0].jid);
           setActiveTitle(data.chats[0].name);
+        } else if (
+          data.status === 'disconnected' &&
+          !autoConnectAttemptedRef.current
+        ) {
+          autoConnectAttemptedRef.current = true;
+          void handleConnect(false);
         }
       }
     } catch {
-      // Keep polling gracefully on transient network hiccup
+      if (gatewayBase) {
+        setGatewaySupported(false);
+      }
     }
-  }, [token, activeJid, onAuthExpired]);
+  }, [token, apiUrl, gatewayBase, activeJid, onAuthExpired, handleConnect]);
 
   const fetchMessages = useCallback(
     async (jid: string, quiet = false) => {
       if (!token || !jid || !gatewaySupported) return;
       if (!quiet) setLoadingMsgs(true);
       try {
-        const res = await fetch(`/api/whatsapp/messages?jid=${encodeURIComponent(jid)}`, {
+        const res = await fetch(apiUrl(`/api/whatsapp/messages?jid=${encodeURIComponent(jid)}`), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.status === 401) {
@@ -216,7 +304,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         if (!quiet) setLoadingMsgs(false);
       }
     },
-    [token, gatewaySupported, onAuthExpired]
+    [token, apiUrl, gatewaySupported, onAuthExpired]
   );
 
   useEffect(() => {
@@ -254,44 +342,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, activeJid]);
 
-  const handleConnect = async (forceNewQr = false) => {
-    setConnecting(true);
-    try {
-      const res = await fetch('/api/whatsapp/connect', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ forceNewQr }),
-      });
-      if (res.status === 401) {
-        onAuthExpired();
-        return;
-      }
-      if (res.status === 404 || res.status === 405) {
-        setGatewaySupported(false);
-        return;
-      }
-      const data = (await res.json()) as WaStatusSnapshot & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Impossibile avviare il collegamento WhatsApp Web.');
-      }
-      setWaState(data);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Errore connessione WhatsApp Web.',
-        'error'
-      );
-    } finally {
-      setConnecting(false);
-    }
-  };
-
   const handleDisconnect = async () => {
     setDisconnecting(true);
+    autoConnectAttemptedRef.current = true;
     try {
-      const res = await fetch('/api/whatsapp/logout', {
+      const res = await fetch(apiUrl('/api/whatsapp/logout'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -321,12 +376,48 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     }
   };
 
+  const handleSaveGatewayUrl = () => {
+    const normalized = normalizeGatewayBaseUrl(gatewayUrlDraft);
+    if (normalized === null) {
+      onNotify(
+        'Inserisci un URL HTTPS valido del server Node Zeno (es. https://...run.app) oppure lascia vuoto.',
+        'error'
+      );
+      return;
+    }
+    try {
+      if (normalized) {
+        localStorage.setItem('zeno_wa_gateway_url', normalized);
+      } else {
+        localStorage.removeItem('zeno_wa_gateway_url');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    autoConnectAttemptedRef.current = false;
+    setGatewayUrlDraft(normalized);
+    setGatewayBase(normalized);
+    setGatewaySupported(true);
+    onNotify(
+      normalized
+        ? 'Indirizzo server WhatsApp salvato. Tentativo di connessione in corso...'
+        : 'Ripristinato il server locale integrato.',
+      'success'
+    );
+  };
+
+  const handleRetryGateway = () => {
+    autoConnectAttemptedRef.current = false;
+    setGatewaySupported(true);
+    void handleConnect(false);
+  };
+
   const handleSendEmbedded = async () => {
     const clean = composerText.trim();
     if (!activeJid || !clean || sending) return;
     setSending(true);
     try {
-      const res = await fetch('/api/whatsapp/send', {
+      const res = await fetch(apiUrl('/api/whatsapp/send'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -928,17 +1019,53 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-start gap-3">
-                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-                    <div className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      <p className="font-semibold text-slate-900 dark:text-white">
-                        Gateway WhatsApp QR non attivo su hosting statico
-                      </p>
-                      <p className="mt-1">
-                        L’integrazione WhatsApp Web con scansione QR funziona sul server Node.js
-                        integrato di Zeno. Puoi comunque usare qui sotto l’invio rapido verso
-                        WhatsApp Desktop o Web.
-                      </p>
+                  <div className="space-y-4">
+                    <div className="flex items-start gap-3">
+                      <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                      <div className="min-w-0 flex-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          Server WhatsApp QR non raggiungibile su questo indirizzo
+                        </p>
+                        <p className="mt-1">
+                          La scansione QR di WhatsApp Web richiede il server Node.js integrato di Zeno
+                          (attivo automaticamente su AI Studio / Cloud Run). Se stai aprendo Zeno da un
+                          dominio statico (es. Vercel), inserisci qui sotto l’URL HTTPS del server Zeno
+                          oppure premi Riprova.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:flex-row sm:items-center dark:border-slate-700 dark:bg-slate-950">
+                      <input
+                        type="url"
+                        value={gatewayUrlDraft}
+                        onChange={(e) => setGatewayUrlDraft(e.target.value)}
+                        placeholder="https://indirizzo-server-zeno.run.app (vuoto = stesso server)"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleSaveGatewayUrl}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          Collega Server QR
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRetryGateway}
+                          disabled={connecting}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          {connecting ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          Riprova
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}

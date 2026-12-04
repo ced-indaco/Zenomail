@@ -5,18 +5,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import {
-  GeminiAssistBody,
-  GeminiChatBody,
+  type GeminiAssistBody,
+  type GeminiChatBody,
   handleGeminiAssistRequest,
   handleGeminiChatRequest,
-} from './lib/geminiAssistHandler.js';
+} from './lib/geminiAssistHandler.ts';
 import {
   handleWaConnect,
   handleWaGetMessages,
   handleWaLogout,
   handleWaSendMessage,
   handleWaStatus,
-} from './lib/whatsappGateway.js';
+} from './lib/whatsappGateway.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,10 +24,46 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+const ALLOWED_WA_ORIGINS = new Set<string>([
+  'https://zenomail.it',
+  'https://www.zenomail.it',
+  ...(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
+]);
+
+function isAllowedWaOrigin(origin: string | undefined): string | null {
+  if (!origin) return null;
+  if (ALLOWED_WA_ORIGINS.has(origin)) return origin;
+  if (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(origin)) {
+    return origin;
+  }
+  if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)) {
+    return origin;
+  }
+  return null;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '10mb' }));
+
+  app.use('/api/whatsapp', (req, res, next) => {
+    const allowedOrigin = isAllowedWaOrigin(req.headers.origin);
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.post('/api/gemini', async (req, res) => {
     const result = await handleGeminiChatRequest(req.body as GeminiChatBody);

@@ -12,7 +12,7 @@ import makeWASocket, {
   type WASocket,
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
-import { verifyWorkspaceBearerToken } from './geminiAssistHandler.js';
+import { verifyWorkspaceBearerToken } from './geminiAssistHandler.ts';
 
 export type WaConnectionPhase =
   | 'disconnected'
