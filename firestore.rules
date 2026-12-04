@@ -1,0 +1,148 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 254;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPresenceId(id) {
+      return id is string
+        && id.size() == 64
+        && id.matches('^[a-f0-9]{64}$');
+    }
+
+    function userEmailParts() {
+      return request.auth.token.email.lower().split('@');
+    }
+
+    function userEmailDomain() {
+      return userEmailParts().size() == 2 ? userEmailParts()[1] : '';
+    }
+
+    function isPublicMailDomain(domain) {
+      return domain in [
+        'gmail.com',
+        'googlemail.com',
+        'outlook.com',
+        'hotmail.com',
+        'live.com',
+        'yahoo.com',
+        'icloud.com'
+      ];
+    }
+
+    function isValidPresence(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'emailHash',
+          'domain',
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'emailHash',
+          'domain',
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.emailHash is string
+        && isValidPresenceId(data.emailHash)
+        && data.domain is string
+        && data.domain.size() >= 3
+        && data.domain.size() <= 120
+        && data.domain == userEmailDomain()
+        && data.status is string
+        && data.status.size() >= 4
+        && data.status.size() <= 16
+        && data.status in ['online', 'busy', 'vacation', 'sick', 'offline']
+        && data.manualBusy is bool
+        && data.autoAbsenceType is string
+        && data.autoAbsenceType.size() >= 4
+        && data.autoAbsenceType.size() <= 16
+        && data.autoAbsenceType in ['none', 'ferie', 'malattia']
+        && data.autoAbsenceUntil is int
+        && data.autoAbsenceUntil >= 0
+        && data.inMeeting is bool
+        && data.lastSeenMs is int
+        && data.lastSeenMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_presence/{presenceId} {
+      // Only authenticated, email-verified Zeno Mail users can read presence records.
+      allow get: if isVerifiedUser() && isValidPresenceId(presenceId);
+
+      // List queries are strictly limited to the user's own organization domain (non-consumer).
+      allow list: if isVerifiedUser()
+        && existing().domain is string
+        && existing().domain == userEmailDomain()
+        && !isPublicMailDomain(existing().domain);
+
+      allow create: if isVerifiedUser()
+        && isValidPresenceId(presenceId)
+        && isValidPresence(incoming())
+        && incoming().emailHash == presenceId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidPresenceId(presenceId)
+        && isValidPresence(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().emailHash == existing().emailHash
+        && incoming().domain == existing().domain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

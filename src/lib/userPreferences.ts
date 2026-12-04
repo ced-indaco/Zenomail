@@ -27,6 +27,7 @@ export interface UserPreferences {
   signature: string; // rich HTML or legacy plain text
   pinnedGroupEmails: string[];
   sessionTimeoutMinutes: number; // 30..150 (default 60)
+  oooAbsenceType: 'ferie' | 'malattia' | 'other';
   updatedAt: number;
 }
 
@@ -81,6 +82,7 @@ export function getDefaultPreferences(): UserPreferences {
     signature: legacySig,
     pinnedGroupEmails: [],
     sessionTimeoutMinutes: 60,
+    oooAbsenceType: 'ferie',
     updatedAt: 0,
   };
 }
@@ -178,6 +180,10 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
       ? raw.pinnedGroupEmails.filter((e): e is string => typeof e === 'string' && e.includes('@'))
       : [],
     sessionTimeoutMinutes: clamp(raw.sessionTimeoutMinutes, 30, 150, 60),
+    oooAbsenceType:
+      raw.oooAbsenceType === 'malattia' || raw.oooAbsenceType === 'other'
+        ? raw.oooAbsenceType
+        : 'ferie',
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
   };
 }

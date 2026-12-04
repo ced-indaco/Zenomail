@@ -1,0 +1,89 @@
+{
+  "entities": {
+    "ZenoPresence": {
+      "title": "ZenoPresence",
+      "description": "Real-time presence state of an authenticated Zeno Mail user, keyed by SHA-256 hash of their normalized email.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the presence record owner."
+        },
+        "emailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of the owner's normalized lowercase email."
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Email domain used for same-organization workspace presence discovery."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "busy", "vacation", "sick", "offline"],
+          "maxLength": 16,
+          "description": "Effective resolved presence status visible inside Zeno Mail."
+        },
+        "manualBusy": {
+          "type": "boolean",
+          "description": "Whether the user manually set Busy; resets on logout."
+        },
+        "autoAbsenceType": {
+          "type": "string",
+          "enum": ["none", "ferie", "malattia"],
+          "maxLength": 16,
+          "description": "Active automatic absence category synced from Gmail vacation responder."
+        },
+        "autoAbsenceUntil": {
+          "type": "number",
+          "description": "Epoch milliseconds until automatic absence applies (0 if no end date or inactive)."
+        },
+        "inMeeting": {
+          "type": "boolean",
+          "description": "Whether the user is currently in a scheduled or active Google Meet session."
+        },
+        "lastSeenMs": {
+          "type": "number",
+          "description": "Epoch milliseconds of the last active Zeno client heartbeat."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the presence document was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest presence update."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "emailHash",
+        "domain",
+        "status",
+        "manualBusy",
+        "autoAbsenceType",
+        "autoAbsenceUntil",
+        "inMeeting",
+        "lastSeenMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/zeno_presence/{presenceId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoPresence"
+      },
+      "description": "Authenticated Zeno Mail user presence documents keyed by SHA-256 hex hash of normalized email."
+    }
+  }
+}

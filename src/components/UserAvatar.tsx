@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { WorkspaceContact } from '../lib/workspaceApis';
 
 interface UserAvatarProps {
@@ -8,6 +9,7 @@ interface UserAvatarProps {
   contacts?: WorkspaceContact[];
   selfEmail?: string;
   selfPhotoUrl?: string | null;
+  presenceStatus?: ZenoPresenceStatus;
   size?: 'xs' | 'sm' | 'md' | 'lg';
   className?: string;
 }
@@ -56,6 +58,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   contacts,
   selfEmail,
   selfPhotoUrl,
+  presenceStatus,
   size = 'sm',
   className = '',
 }) => {
@@ -89,31 +92,52 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       ? 'h-8 w-8 text-[11px]'
       : 'h-9 w-9 text-xs';
 
+  const dotSizeClass =
+    size === 'xs'
+      ? 'h-2 w-2 border'
+      : size === 'sm'
+      ? 'h-2.5 w-2.5 border-[1.5px]'
+      : size === 'md'
+      ? 'h-2.5 w-2.5 border-[1.5px]'
+      : 'h-3 w-3 border-2';
+
   const initials = useMemo(() => getInitials(name, email), [name, email]);
   const color = useMemo(() => {
     const seed = (email || name || 'zeno').trim().toLowerCase();
     return PALETTE[hashString(seed) % PALETTE.length];
   }, [email, name]);
 
-  if (resolvedPhoto && !imgFailed) {
-    return (
-      <img
-        src={resolvedPhoto}
-        alt={name || email || 'Utente'}
-        referrerPolicy="no-referrer"
-        onError={() => setImgFailed(true)}
-        className={`${sizeClass} shrink-0 rounded-full object-cover ring-1 ring-slate-200/80 dark:ring-slate-700 ${className}`}
-      />
-    );
-  }
+  const presenceMeta = presenceStatus ? PRESENCE_META[presenceStatus] : null;
+  const titleText = presenceMeta
+    ? `${name || email || 'Utente'} — Stato Zeno: ${presenceMeta.label}`
+    : name || email;
 
   return (
-    <div
-      className={`flex ${sizeClass} shrink-0 items-center justify-center rounded-full font-bold uppercase select-none ${className}`}
-      style={{ backgroundColor: color.bg, color: color.text }}
-      title={name || email}
-    >
-      {initials}
+    <div className={`relative inline-flex shrink-0 ${className}`} title={titleText}>
+      {resolvedPhoto && !imgFailed ? (
+        <img
+          src={resolvedPhoto}
+          alt={name || email || 'Utente'}
+          referrerPolicy="no-referrer"
+          onError={() => setImgFailed(true)}
+          className={`${sizeClass} shrink-0 rounded-full object-cover ring-1 ring-slate-200/80 dark:ring-slate-700`}
+        />
+      ) : (
+        <div
+          className={`flex ${sizeClass} shrink-0 items-center justify-center rounded-full font-bold uppercase select-none`}
+          style={{ backgroundColor: color.bg, color: color.text }}
+        >
+          {initials}
+        </div>
+      )}
+      {presenceMeta && (
+        <span
+          aria-label={`Stato Zeno: ${presenceMeta.label}`}
+          className={`absolute -right-0.5 -bottom-0.5 rounded-full border-white dark:border-slate-900 ${dotSizeClass}`}
+          style={{ backgroundColor: presenceMeta.dotColor }}
+        />
+      )}
     </div>
   );
 };
+

@@ -1323,3 +1323,184 @@ export async function listMeetConferenceRecords(token: string): Promise<MeetConf
     return [];
   }
 }
+
+// ==========================================
+// GOOGLE GROUPS (CLOUD IDENTITY API)
+// ==========================================
+
+export interface WorkspaceGroupMembership {
+  groupResourceName: string;
+  email: string;
+  displayName: string;
+  description?: string;
+  roles: string[];
+}
+
+export async function listMyWorkspaceGroups(
+  token: string,
+  userEmail: string
+): Promise<{ groups: WorkspaceGroupMembership[]; apiSupported: boolean; errorMessage?: string }> {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) {
+    return { groups: [], apiSupported: false };
+  }
+
+  const collected: WorkspaceGroupMembership[] = [];
+  let pageToken: string | undefined;
+
+  try {
+    for (let page = 0; page < 4; page++) {
+      const params = new URLSearchParams({
+        query: `member_key_id == '${cleanEmail}'`,
+        pageSize: '100',
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const res = await fetch(
+        `https://cloudidentity.googleapis.com/v1/groups/-/memberships:searchDirectGroups?${params.toString()}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+
+      if (res.status === 401) {
+        throw new WorkspaceAuthError();
+      }
+      if (!res.ok) {
+        let msg = `Cloud Identity (${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.error?.message) msg = errJson.error.message;
+        } catch {
+          // ignore
+        }
+        return { groups: [], apiSupported: false, errorMessage: msg };
+      }
+
+      const data = (await res.json()) as {
+        memberships?: Array<{
+          group?: string;
+          groupKey?: { id?: string };
+          displayName?: string;
+          description?: string;
+          roles?: Array<{ name?: string }>;
+        }>;
+        nextPageToken?: string;
+      };
+
+      for (const item of data.memberships || []) {
+        const email = (item.groupKey?.id || '').trim().toLowerCase();
+        if (!email) continue;
+        collected.push({
+          groupResourceName: item.group || email,
+          email,
+          displayName: item.displayName?.trim() || email.split('@')[0],
+          description: item.description?.trim(),
+          roles: (item.roles || [])
+            .map((r) => r.name || '')
+            .filter(Boolean),
+        });
+      }
+
+      if (!data.nextPageToken) break;
+      pageToken = data.nextPageToken;
+    }
+
+    collected.sort((a, b) => a.displayName.localeCompare(b.displayName, 'it'));
+    return { groups: collected, apiSupported: true };
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    return {
+      groups: [],
+      apiSupported: false,
+      errorMessage: err instanceof Error ? err.message : 'Cloud Identity non disponibile.',
+    };
+  }
+}
+
+// ==========================================
+// GOOGLE SHEETS API v4
+// ==========================================
+
+export interface GoogleSpreadsheetSummary {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  owners?: { displayName?: string; emailAddress?: string }[];
+  shared?: boolean;
+}
+
+export async function listGoogleSpreadsheets(
+  token: string,
+  searchQuery = '',
+  pageToken?: string
+): Promise<{ files: GoogleSpreadsheetSummary[]; nextPageToken?: string }> {
+  const res = await listDriveFiles(token, searchQuery, 'sheets', pageToken);
+  return {
+    files: res.files.map((f) => ({
+      id: f.id,
+      name: f.name,
+      modifiedTime: f.modifiedTime,
+      webViewLink: f.webViewLink || `https://docs.google.com/spreadsheets/d/${encodeURIComponent(f.id)}/edit`,
+      owners: f.owners,
+      shared: f.shared,
+    })),
+    nextPageToken: res.nextPageToken,
+  };
+}
+
+export async function createGoogleSpreadsheet(
+  token: string,
+  title: string
+): Promise<GoogleSpreadsheetSummary> {
+  const cleanTitle = title.trim() || `Foglio di lavoro ${new Date().toLocaleDateString('it-IT')}`;
+  const res = await googleApiFetch<{
+    spreadsheetId: string;
+    properties?: { title?: string };
+    spreadsheetUrl?: string;
+  }>(token, 'https://sheets.googleapis.com/v4/spreadsheets', {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: {
+        title: cleanTitle,
+        locale: 'it_IT',
+      },
+    }),
+  });
+
+  return {
+    id: res.spreadsheetId,
+    name: res.properties?.title || cleanTitle,
+    modifiedTime: new Date().toISOString(),
+    webViewLink:
+      res.spreadsheetUrl ||
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(res.spreadsheetId)}/edit`,
+  };
+}
+
+export async function getGoogleSpreadsheetMetadata(
+  token: string,
+  spreadsheetId: string
+): Promise<{ id: string; title: string; spreadsheetUrl: string; sheetTitles: string[] }> {
+  const res = await googleApiFetch<{
+    spreadsheetId: string;
+    properties?: { title?: string };
+    spreadsheetUrl?: string;
+    sheets?: Array<{ properties?: { title?: string } }>;
+  }>(
+    token,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}?fields=spreadsheetId,properties.title,spreadsheetUrl,sheets.properties.title`
+  );
+  return {
+    id: res.spreadsheetId,
+    title: res.properties?.title || 'Foglio senza titolo',
+    spreadsheetUrl:
+      res.spreadsheetUrl ||
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(res.spreadsheetId)}/edit`,
+    sheetTitles: (res.sheets || []).map((s) => s.properties?.title || '').filter(Boolean),
+  };
+}
+

@@ -22,6 +22,7 @@ import { WorkspaceAuthError } from '../lib/gmailApi';
 interface MeetViewProps {
   token: string;
   onShareMeetByEmail: (meetUri: string, code: string) => void;
+  onMeetCallStarted?: () => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -29,6 +30,7 @@ interface MeetViewProps {
 export const MeetView: React.FC<MeetViewProps> = ({
   token,
   onShareMeetByEmail,
+  onMeetCallStarted,
   onAuthExpired,
   onNotify,
 }) => {
@@ -159,6 +161,7 @@ export const MeetView: React.FC<MeetViewProps> = ({
                     href={createdSpace.meetingUri}
                     target="_blank"
                     rel="noreferrer"
+                    onClick={() => onMeetCallStarted?.()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                   >
                     Avvia chiamata
@@ -209,6 +212,7 @@ export const MeetView: React.FC<MeetViewProps> = ({
                         href={ev.hangoutLink}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={() => onMeetCallStarted?.()}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                       >
                         <Video className="h-3.5 w-3.5" />

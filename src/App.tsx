@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   Bell,
   BellOff,
+  CalendarOff,
   Check,
+  ChevronDown,
   Clock,
   Eye,
   LogOut,
@@ -36,10 +38,13 @@ import {
   listChatSpaces,
   listContacts,
   listDirectoryPeople,
+  listEvents,
   WorkspaceContact,
 } from './lib/workspaceApis';
 import {
+  detectActiveVacationStatus,
   getInboxStatus,
+  getVacationSettings,
   listThreads,
   sendDraft,
   sendEmail,
@@ -56,6 +61,22 @@ import {
   setLastSignedInEmail,
   UserPreferences,
 } from './lib/userPreferences';
+import {
+  AutoAbsenceType,
+  computeOwnEffectiveStatus,
+  emailToPresenceId,
+  extractEmailDomain,
+  fetchPresenceForEmails,
+  isPublicMailDomain,
+  normalizeEmailKey,
+  PRESENCE_META,
+  resolveEffectivePresence,
+  setOwnOfflineOnLogout,
+  subscribeDomainPresence,
+  upsertOwnPresence,
+  ZenoPresenceRecord,
+  ZenoPresenceStatus,
+} from './lib/presenceService';
 import {
   getDesktopNotificationsEnabled,
   getInAppAlertsEnabled,
@@ -78,6 +99,8 @@ import { DriveView } from './components/DriveView';
 import { ChatView } from './components/ChatView';
 import { MeetView } from './components/MeetView';
 import { NotesView } from './components/NotesView';
+import { GroupsView } from './components/GroupsView';
+import { SheetsView } from './components/SheetsView';
 import { PstViewer } from './components/PstViewer';
 import { WhatsAppView } from './components/WhatsAppView';
 import { ComposeInitialState, ComposeModal } from './components/ComposeModal';
@@ -90,8 +113,10 @@ type ActiveModule =
   | 'mail'
   | 'calendar'
   | 'contacts'
+  | 'groups'
   | 'tasks'
   | 'drive'
+  | 'sheets'
   | 'notes'
   | 'chat'
   | 'meet'
@@ -128,8 +153,23 @@ export default function App() {
   const [appearanceTab, setAppearanceTab] = useState<'theme' | 'font'>('theme');
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'general' | 'ooo'>('general');
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [presenceMenuOpen, setPresenceMenuOpen] = useState(false);
+
+  // Zeno Presence state ("manualBusy" always resets on logout)
+  const [manualBusy, setManualBusy] = useState(false);
+  const [inCalendarMeeting, setInCalendarMeeting] = useState(false);
+  const [manualMeetCallUntilMs, setManualMeetCallUntilMs] = useState(0);
+  const [autoAbsenceType, setAutoAbsenceType] = useState<AutoAbsenceType>('none');
+  const [autoAbsenceUntil, setAutoAbsenceUntil] = useState(0);
+  const [presenceRecordsByHash, setPresenceRecordsByHash] = useState<
+    Record<string, ZenoPresenceRecord>
+  >({});
+  const [emailToHashMap, setEmailToHashMap] = useState<Record<string, string>>({});
+  const [presenceTick, setPresenceTick] = useState(0);
+
   const [composeInitial, setComposeInitial] = useState<ComposeInitialState | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [draftEventFromMail, setDraftEventFromMail] = useState<{
@@ -173,6 +213,9 @@ export default function App() {
   const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
   const chatUnavailableRef = useRef(false);
   const sendingScheduledIdsRef = useRef<Set<string>>(new Set());
+  const autoAbsenceTypeRef = useRef<AutoAbsenceType>(autoAbsenceType);
+  const autoAbsenceUntilRef = useRef<number>(autoAbsenceUntil);
+  const oooAbsencePrefRef = useRef<'ferie' | 'malattia' | 'other'>(preferences.oooAbsenceType);
   const [sessionRefreshNeeded, setSessionRefreshNeeded] = useState(false);
   const [refreshingSession, setRefreshingSession] = useState(false);
   const lastActivityAtRef = useRef<number>(Date.now());
@@ -189,6 +232,15 @@ export default function App() {
   useEffect(() => {
     activeModuleRef.current = activeModule;
   }, [activeModule]);
+
+  useEffect(() => {
+    autoAbsenceTypeRef.current = autoAbsenceType;
+    autoAbsenceUntilRef.current = autoAbsenceUntil;
+  }, [autoAbsenceType, autoAbsenceUntil]);
+
+  useEffect(() => {
+    oooAbsencePrefRef.current = preferences.oooAbsenceType;
+  }, [preferences.oooAbsenceType]);
 
   useEffect(() => {
     const theme = getThemeById(preferences.themeId);
@@ -575,6 +627,16 @@ export default function App() {
       if (elapsed >= limitMins * 60_000) {
         window.clearInterval(timeoutCheck);
         setSessionRefreshNeeded(false);
+        setManualBusy(false);
+        setManualMeetCallUntilMs(0);
+        const currentEmail = userEmailRef.current;
+        if (currentEmail) {
+          await setOwnOfflineOnLogout({
+            email: currentEmail,
+            autoAbsenceType: autoAbsenceTypeRef.current,
+            autoAbsenceUntil: autoAbsenceUntilRef.current,
+          }).catch(() => {});
+        }
         await logout();
         loadedEmailRef.current = '';
         drivePrefsFileIdRef.current = null;
@@ -594,6 +656,241 @@ export default function App() {
       window.clearInterval(timeoutCheck);
     };
   }, [token, needsAuth, preferences.sessionTimeoutMinutes]);
+
+  // Poll Calendar for active Meet/meetings & Gmail vacation responder for Ferie/Malattia
+  useEffect(() => {
+    const cleanEmail = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || sessionRefreshNeeded || !cleanEmail) {
+      setInCalendarMeeting(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const pollMeetingAndVacation = async () => {
+      const now = Date.now();
+      try {
+        const [eventsRes, vacationRes] = await Promise.all([
+          listEvents(
+            token,
+            'primary',
+            new Date(now - 15 * 60_000).toISOString(),
+            new Date(now + 5 * 60_000).toISOString()
+          ).catch((err) => {
+            if (err instanceof WorkspaceAuthError) throw err;
+            return [];
+          }),
+          getVacationSettings(token).catch((err) => {
+            if (err instanceof WorkspaceAuthError) throw err;
+            return null;
+          }),
+        ]);
+
+        if (cancelled) return;
+
+        const hasActiveMeeting = eventsRes.some((ev) => {
+          if (ev.status === 'cancelled') return false;
+          if (!ev.start?.dateTime || !ev.end?.dateTime) return false;
+          const declinedBySelf = ev.attendees?.some(
+            (a) => a.email?.toLowerCase() === cleanEmail && a.responseStatus === 'declined'
+          );
+          if (declinedBySelf) return false;
+          const startMs = new Date(ev.start.dateTime).getTime();
+          const endMs = new Date(ev.end.dateTime).getTime();
+          if (Number.isNaN(startMs) || Number.isNaN(endMs)) return false;
+          if (now < startMs || now > endMs) return false;
+          return (
+            Boolean(ev.hangoutLink) ||
+            Boolean(ev.attendees && ev.attendees.length > 0) ||
+            /\b(meet|riunione|call|meeting|videocall|colloquio)\b/i.test(ev.summary || '')
+          );
+        });
+        setInCalendarMeeting(hasActiveMeeting);
+
+        if (vacationRes) {
+          const detected = detectActiveVacationStatus(
+            vacationRes,
+            oooAbsencePrefRef.current || 'ferie',
+            now
+          );
+          setAutoAbsenceType(detected.absenceType);
+          setAutoAbsenceUntil(detected.endMs);
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          handleAuthExpired();
+        }
+      }
+    };
+
+    void pollMeetingAndVacation();
+    const timer = window.setInterval(() => {
+      void pollMeetingAndVacation();
+    }, 60_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [token, needsAuth, sessionRefreshNeeded, user?.email, refreshTrigger, handleAuthExpired]);
+
+  // 30s tick for presence expiry & meeting call timer recomputation
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setPresenceTick((n) => n + 1);
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Compute own effective presence & sync to Firestore heartbeat
+  const inMeetingNow = inCalendarMeeting || Date.now() < manualMeetCallUntilMs;
+  const ownPresenceStatus: ZenoPresenceStatus = useMemo(
+    () =>
+      computeOwnEffectiveStatus({
+        isLoggedIn: Boolean(token && !needsAuth),
+        manualBusy,
+        inMeeting: inMeetingNow,
+        autoAbsenceType,
+        autoAbsenceUntil,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [token, needsAuth, manualBusy, inMeetingNow, autoAbsenceType, autoAbsenceUntil, presenceTick]
+  );
+
+  useEffect(() => {
+    const cleanEmail = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !cleanEmail) return;
+
+    let cancelled = false;
+    const syncOwn = async () => {
+      if (cancelled) return;
+      try {
+        await upsertOwnPresence({
+          email: cleanEmail,
+          isLoggedIn: true,
+          manualBusy,
+          inMeeting: inCalendarMeeting || Date.now() < manualMeetCallUntilMs,
+          autoAbsenceType,
+          autoAbsenceUntil,
+        });
+      } catch {
+        // Non-blocking heartbeat sync
+      }
+    };
+
+    void syncOwn();
+    const heartbeat = window.setInterval(() => {
+      void syncOwn();
+    }, 45_000);
+
+    const handlePageExit = () => {
+      void setOwnOfflineOnLogout({
+        email: cleanEmail,
+        autoAbsenceType: autoAbsenceTypeRef.current,
+        autoAbsenceUntil: autoAbsenceUntilRef.current,
+      }).catch(() => {});
+    };
+
+    window.addEventListener('pagehide', handlePageExit);
+    return () => {
+      cancelled = true;
+      window.clearInterval(heartbeat);
+      window.removeEventListener('pagehide', handlePageExit);
+    };
+  }, [
+    token,
+    needsAuth,
+    user?.email,
+    manualBusy,
+    inCalendarMeeting,
+    manualMeetCallUntilMs,
+    autoAbsenceType,
+    autoAbsenceUntil,
+  ]);
+
+  // Real-time same-domain Zeno presence subscription + contact presence hydration
+  useEffect(() => {
+    const cleanEmail = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !cleanEmail) {
+      setPresenceRecordsByHash({});
+      return;
+    }
+
+    const unsubscribe = subscribeDomainPresence(cleanEmail, (domainRecords) => {
+      setPresenceRecordsByHash((prev) => ({
+        ...prev,
+        ...domainRecords,
+      }));
+    });
+
+    return () => unsubscribe();
+  }, [token, needsAuth, user?.email]);
+
+  useEffect(() => {
+    const cleanSelf = normalizeEmailKey(user?.email || '');
+    const allEmails = Array.from(
+      new Set(
+        [cleanSelf, ...contacts.map((c) => normalizeEmailKey(c.email || ''))].filter(
+          (e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply')
+        )
+      )
+    );
+    if (allEmails.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      const nextMap: Record<string, string> = {};
+      await Promise.all(
+        allEmails.map(async (em) => {
+          const hash = await emailToPresenceId(em);
+          if (hash) nextMap[em] = hash;
+        })
+      );
+      if (!cancelled) {
+        setEmailToHashMap((prev) => ({ ...prev, ...nextMap }));
+      }
+
+      if (!token || needsAuth || !cleanSelf) return;
+      const ownDomain = extractEmailDomain(cleanSelf);
+      const targetsToFetch = isPublicMailDomain(ownDomain)
+        ? allEmails
+        : allEmails.filter((em) => extractEmailDomain(em) !== ownDomain);
+
+      if (targetsToFetch.length > 0) {
+        const fetched = await fetchPresenceForEmails(targetsToFetch).catch(() => ({}));
+        if (!cancelled && Object.keys(fetched).length > 0) {
+          setPresenceRecordsByHash((prev) => ({ ...prev, ...fetched }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, needsAuth, user?.email, contacts]);
+
+  const presenceByEmail: Record<string, ZenoPresenceStatus> = useMemo(() => {
+    const now = Date.now();
+    const map: Record<string, ZenoPresenceStatus> = {};
+    const cleanSelf = normalizeEmailKey(user?.email || '');
+    const ownDomain = extractEmailDomain(cleanSelf);
+    const sameOrgDomain = Boolean(ownDomain && !isPublicMailDomain(ownDomain));
+
+    for (const [emailKey, hash] of Object.entries(emailToHashMap)) {
+      const rec = presenceRecordsByHash[hash];
+      if (rec) {
+        map[emailKey] = resolveEffectivePresence(rec, now);
+      } else if (sameOrgDomain && extractEmailDomain(emailKey) === ownDomain) {
+        map[emailKey] = 'offline';
+      }
+    }
+
+    if (cleanSelf) {
+      map[cleanSelf] = ownPresenceStatus;
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emailToHashMap, presenceRecordsByHash, user?.email, ownPresenceStatus, presenceTick]);
 
   useEffect(() => {
     const cleanEmail = (user?.email || '').trim().toLowerCase();
@@ -695,6 +992,8 @@ export default function App() {
       const result = await googleSignIn();
       if (result) {
         lastActivityAtRef.current = Date.now();
+        setManualBusy(false);
+        setManualMeetCallUntilMs(0);
         setUser(result.user);
         setToken(result.accessToken);
         setSessionRefreshNeeded(false);
@@ -737,7 +1036,18 @@ export default function App() {
 
   const handleLogout = async () => {
     setProfileMenuOpen(false);
+    setPresenceMenuOpen(false);
     setSessionRefreshNeeded(false);
+    setManualBusy(false);
+    setManualMeetCallUntilMs(0);
+    const currentEmail = user?.email || userEmailRef.current;
+    if (currentEmail) {
+      await setOwnOfflineOnLogout({
+        email: currentEmail,
+        autoAbsenceType,
+        autoAbsenceUntil,
+      }).catch(() => {});
+    }
     await logout();
     loadedEmailRef.current = '';
     drivePrefsFileIdRef.current = null;
@@ -795,8 +1105,10 @@ export default function App() {
     { id: 'mail', label: 'Mail', title: 'Posta Gmail' },
     { id: 'calendar', label: 'Calendar', title: 'Google Calendar' },
     { id: 'contacts', label: 'Contatti', title: 'Contatti e Directory' },
+    { id: 'groups', label: 'Gruppi', title: 'Google Groups Workspace' },
     { id: 'tasks', label: 'Attività', title: 'Google Tasks' },
     { id: 'drive', label: 'Drive', title: 'Google Drive' },
+    { id: 'sheets', label: 'Fogli', title: 'Google Sheets (Editor)' },
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
@@ -813,6 +1125,7 @@ export default function App() {
 
   const userName = user?.displayName || user?.email || 'Utente Workspace';
   const userEmail = user?.email || '';
+  const ownPresenceMeta = PRESENCE_META[ownPresenceStatus];
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
@@ -943,16 +1256,140 @@ export default function App() {
 
           <PWAInstallButton compact />
 
+          {/* Live Zeno Presence Selector */}
           <div className="relative">
             <button
               type="button"
-              onClick={() => setProfileMenuOpen((v) => !v)}
+              onClick={() => {
+                setPresenceMenuOpen((v) => !v);
+                setProfileMenuOpen(false);
+              }}
+              title="Stato presenza visibile solo in Zeno Mail"
+              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors hover:opacity-90"
+              style={{
+                backgroundColor: ownPresenceMeta.bgColor,
+                color: ownPresenceMeta.textColor,
+                borderColor: ownPresenceMeta.borderColor,
+              }}
+            >
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: ownPresenceMeta.dotColor }}
+              />
+              <span className="hidden md:inline">{ownPresenceMeta.label}</span>
+              <ChevronDown className="h-3 w-3 opacity-75" />
+            </button>
+
+            {presenceMenuOpen && (
+              <div className="absolute right-0 top-10 z-50 w-72 rounded-xl border border-slate-200 bg-white p-2.5 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+                <div className="mb-2 border-b border-slate-100 px-1.5 pb-2 dark:border-slate-800">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                    Stato presenza Zeno Mail
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Visibile solo agli altri utenti collegati a Zeno Mail.
+                  </p>
+                </div>
+
+                {autoAbsenceType !== 'none' && (
+                  <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                    Risponditore automatico attivo → stato impostato su{' '}
+                    <strong>{ownPresenceMeta.label}</strong>.
+                  </div>
+                )}
+
+                {inMeetingNow && autoAbsenceType === 'none' && (
+                  <div className="mb-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                    Riunione Google Meet / Calendar in corso → stato <strong>Occupato</strong>.
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualBusy(false);
+                      setManualMeetCallUntilMs(0);
+                      setPresenceMenuOpen(false);
+                      notify('Stato Zeno impostato su Online.', 'success');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                      ownPresenceStatus === 'online'
+                        ? 'bg-emerald-50 font-semibold text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: PRESENCE_META.online.dotColor }}
+                      />
+                      <span>Online</span>
+                    </span>
+                    {ownPresenceStatus === 'online' && <Check className="h-3.5 w-3.5" />}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualBusy(true);
+                      setPresenceMenuOpen(false);
+                      notify('Stato Zeno impostato su Occupato (si azzera al logout).', 'success');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                      ownPresenceStatus === 'busy'
+                        ? 'bg-red-50 font-semibold text-red-800 dark:bg-red-950/40 dark:text-red-300'
+                        : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: PRESENCE_META.busy.dotColor }}
+                      />
+                      <span>
+                        <span className="block">Occupato</span>
+                        <span className="block text-[10px] font-normal text-slate-400">
+                          Si resetta al logout
+                        </span>
+                      </span>
+                    </span>
+                    {ownPresenceStatus === 'busy' && <Check className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+
+                <div className="mt-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPresenceMenuOpen(false);
+                      setSettingsFocusSection('ooo');
+                      setSettingsOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-sky-950/40"
+                  >
+                    <CalendarOff className="h-3.5 w-3.5 shrink-0" />
+                    <span>Imposta Ferie / Malattia...</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setProfileMenuOpen((v) => !v);
+                setPresenceMenuOpen(false);
+              }}
               className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <UserAvatar
                 name={userName}
                 email={userEmail}
                 photoUrl={user?.photoURL || undefined}
+                presenceStatus={ownPresenceStatus}
                 size="sm"
               />
               <span className="hidden max-w-[140px] truncate md:inline">{userName}</span>
@@ -967,6 +1404,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setProfileMenuOpen(false);
+                      setSettingsFocusSection('general');
                       setSettingsOpen(true);
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1215,7 +1653,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                setSettingsFocusSection('general');
+                setSettingsOpen(true);
+              }}
               title="Impostazioni"
               className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
@@ -1293,6 +1734,7 @@ export default function App() {
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
               openThreadRequest={openThreadRequest}
               onContactsChanged={loadWorkspaceContacts}
+              presenceByEmail={presenceByEmail}
             />
           </div>
 
@@ -1319,8 +1761,28 @@ export default function App() {
                   subject: '',
                 });
               }}
+              presenceByEmail={presenceByEmail}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'groups' && (
+            <GroupsView
+              token={token}
+              userEmail={userEmail}
+              selfPhotoUrl={user?.photoURL || null}
+              contacts={contacts}
+              searchQuery={searchQuery}
+              pinnedGroupEmails={preferences.pinnedGroupEmails}
+              onChangePinnedGroupEmails={(emails) =>
+                updatePreferences({ pinnedGroupEmails: emails })
+              }
+              onOpenCompose={handleOpenCompose}
+              presenceByEmail={presenceByEmail}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+              refreshTrigger={refreshTrigger}
             />
           )}
 
@@ -1346,6 +1808,16 @@ export default function App() {
               }}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'sheets' && (
+            <SheetsView
+              token={token}
+              searchQuery={searchQuery}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+              refreshTrigger={refreshTrigger}
             />
           )}
 
@@ -1395,6 +1867,7 @@ export default function App() {
                 }
                 triggerChatAlert(sender, text);
               }}
+              presenceByEmail={presenceByEmail}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -1411,6 +1884,7 @@ export default function App() {
                   quotedHtml: `<p>Partecipa alla videoconferenza Google Meet:</p><p><a href="${meetUri}">${meetUri}</a></p>`,
                 });
               }}
+              onMeetCallStarted={() => setManualMeetCallUntilMs(Date.now() + 45 * 60_000)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -1485,10 +1959,22 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsFocusSection('general');
+        }}
         userEmail={userEmail}
+        token={token}
         preferences={preferences}
         onUpdatePreferences={updatePreferences}
+        onAuthExpired={handleAuthExpired}
+        onNotify={notify}
+        focusSection={settingsFocusSection}
+        onVacationUpdated={(vacSettings, absenceType) => {
+          const detected = detectActiveVacationStatus(vacSettings, absenceType);
+          setAutoAbsenceType(detected.absenceType);
+          setAutoAbsenceUntil(detected.endMs);
+        }}
       />
 
       {/* Mid-session Google OAuth 1-Click Renewal Modal (keeps open work intact up to 150 min) */}

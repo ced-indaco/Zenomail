@@ -37,6 +37,7 @@ import {
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
 import { CHAT_EMOJI_GROUPS, CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/chatMedia';
+import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { UserAvatar } from './UserAvatar';
 
 interface ChatViewProps {
@@ -52,6 +53,7 @@ interface ChatViewProps {
   onIncomingMessage?: (sender: string, text: string, spaceName: string) => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  presenceByEmail?: Record<string, ZenoPresenceStatus>;
 }
 
 interface PendingLocalAttachment {
@@ -191,6 +193,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onIncomingMessage,
   onAuthExpired,
   onNotify,
+  presenceByEmail,
 }) => {
   const [spaces, setSpaces] = useState<ChatSpace[]>([]);
   const [spaceLabelMap, setSpaceLabelMap] = useState<Record<string, string>>({});
@@ -234,6 +237,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       composerInputRef.current?.focus();
     });
   }, []);
+
+  const resolvePresence = (email?: string): ZenoPresenceStatus | undefined => {
+    if (!email || !presenceByEmail) return undefined;
+    const key = normalizeEmailKey(email);
+    return key ? presenceByEmail[key] : undefined;
+  };
 
   const resolveDmSpaceNames = useCallback(
     async (rawSpaces: ChatSpace[]) => {
@@ -918,6 +927,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               contacts={contacts}
                               selfEmail={userEmail}
                               selfPhotoUrl={selfPhotoUrl}
+                              presenceStatus={resolvePresence(partnerMail)}
                               size="sm"
                             />
                           ) : (
@@ -977,6 +987,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             email={c.email}
                             photoUrl={c.photoUrl}
                             contacts={contacts}
+                            presenceStatus={resolvePresence(c.email)}
                             size="sm"
                           />
                           <div className="min-w-0 flex-1">
@@ -1023,6 +1034,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       contacts={contacts}
                       selfEmail={userEmail}
                       selfPhotoUrl={selfPhotoUrl}
+                      presenceStatus={resolvePresence(getSpaceEmail(activeSpace))}
                       size="md"
                     />
                   ) : (
@@ -1031,9 +1043,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
                   )}
                   <div className="min-w-0">
-                    <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
-                      {getSpaceTitle(activeSpace)}
-                    </h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
+                        {getSpaceTitle(activeSpace)}
+                      </h2>
+                      {activeSpace.spaceType === 'DIRECT_MESSAGE' && (() => {
+                        const st = resolvePresence(getSpaceEmail(activeSpace));
+                        if (!st) return null;
+                        const meta = PRESENCE_META[st];
+                        return (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: meta.bgColor,
+                              color: meta.textColor,
+                              borderColor: meta.borderColor,
+                            }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: meta.dotColor }}
+                            />
+                            {meta.label}
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                       {getSpaceEmail(activeSpace)
                         ? getSpaceEmail(activeSpace)
@@ -1109,6 +1144,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             contacts={contacts}
                             selfEmail={userEmail}
                             selfPhotoUrl={selfPhotoUrl}
+                            presenceStatus={resolvePresence(avatarEmail)}
                             size="sm"
                           />
                         )}
@@ -1165,6 +1201,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             contacts={contacts}
                             selfEmail={userEmail}
                             selfPhotoUrl={selfPhotoUrl}
+                            presenceStatus={resolvePresence(userEmail)}
                             size="sm"
                           />
                         )}

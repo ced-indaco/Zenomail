@@ -14,6 +14,7 @@ import {
   EyeOff,
   FileDown,
   FileEdit,
+  FileText,
   Folder,
   FolderInput,
   FolderOpen,
@@ -37,6 +38,7 @@ import {
   Pencil,
   PenSquare,
   Plus,
+  Printer,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -122,6 +124,13 @@ import {
   PreviewAttachmentItem,
 } from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
+import {
+  exportEmailToPdf,
+  PrintableEmailDocument,
+  printEmailDocument,
+  sanitizePdfFilename,
+} from '../lib/emailPrint';
+import { normalizeEmailKey, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
 
@@ -165,6 +174,7 @@ interface MailViewProps {
   onScheduledChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
   onContactsChanged?: () => Promise<void> | void;
+  presenceByEmail?: Record<string, ZenoPresenceStatus>;
 }
 
 type SystemFolderKey =
@@ -261,6 +271,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onScheduledChanged,
   openThreadRequest,
   onContactsChanged,
+  presenceByEmail,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -288,6 +299,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
+  const [exportingPdfKey, setExportingPdfKey] = useState<string | null>(null);
   const [draftActionKey, setDraftActionKey] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{
     items: PreviewAttachmentItem[];
@@ -2320,6 +2332,72 @@ export const MailView: React.FC<MailViewProps> = ({
     return map;
   }, [orderedMessages, cidMapsByMsgId]);
 
+  const resolvePresence = (email?: string): ZenoPresenceStatus | undefined => {
+    if (!email || !presenceByEmail) return undefined;
+    const key = normalizeEmailKey(email);
+    return key ? presenceByEmail[key] : undefined;
+  };
+
+  const toPrintableGmailMessage = (msg: ParsedMessage) => ({
+    subject: msg.subject,
+    fromName: msg.fromName,
+    fromEmail: msg.fromEmail,
+    to: msg.to,
+    cc: msg.cc,
+    dateMs: msg.internalDate,
+    htmlBody: sanitizedMessagesById[msg.id] || '',
+    textBody: msg.textBody || msg.snippet,
+    attachments: msg.attachments
+      .filter((att) => !isAttachmentReferencedInline(att, msg.htmlBody))
+      .map((att) => ({ filename: att.filename, size: att.size })),
+  });
+
+  const runPrintDoc = async (docData: PrintableEmailDocument) => {
+    try {
+      await printEmailDocument(docData);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile avviare la stampa.',
+        'error'
+      );
+    }
+  };
+
+  const runPdfExport = async (key: string, docData: PrintableEmailDocument) => {
+    if (exportingPdfKey) return;
+    setExportingPdfKey(key);
+    try {
+      const savedName = await exportEmailToPdf(
+        docData,
+        sanitizePdfFilename(docData.threadSubject)
+      );
+      onNotify(`PDF esportato: ${savedName}`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile generare il file PDF.',
+        'error'
+      );
+    } finally {
+      setExportingPdfKey(null);
+    }
+  };
+
+  const buildLocalPrintableDoc = (local: ParsedMsgEmail): PrintableEmailDocument => ({
+    threadSubject: local.subject,
+    messages: [
+      {
+        subject: local.subject,
+        fromName: local.senderName,
+        fromEmail: local.senderEmail,
+        to: local.displayTo,
+        dateMs: local.deliveryTime,
+        htmlBody: local.bodyHtml ? sanitizeEmailHtmlWithImages(local.bodyHtml) : '',
+        textBody: local.bodyText,
+        attachments: local.attachments.map((att) => ({ filename: att.filename })),
+      },
+    ],
+  });
+
   const activeAnyUnread =
     checkedIds.length > 0
       ? threads.some((t) => checkedIds.includes(t.id) && t.isUnread)
@@ -3322,6 +3400,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           contacts={contacts}
                           selfEmail={userEmail}
                           selfPhotoUrl={selfPhotoUrl}
+                          presenceStatus={resolvePresence(last.fromEmail)}
                           size="md"
                         />
 
@@ -3466,6 +3545,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           name={openedMsgEmail.senderName}
                           email={openedMsgEmail.senderEmail}
                           contacts={contacts}
+                          presenceStatus={resolvePresence(openedMsgEmail.senderEmail)}
                           size="lg"
                         />
                         <div className="min-w-0">
@@ -3508,6 +3588,31 @@ export const MailView: React.FC<MailViewProps> = ({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void runPrintDoc(buildLocalPrintableDoc(openedMsgEmail))}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Stampa questa email"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Stampa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exportingPdfKey !== null}
+                          onClick={() =>
+                            void runPdfExport('local-msg', buildLocalPrintableDoc(openedMsgEmail))
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Esporta e scarica questa email in formato PDF"
+                        >
+                          {exportingPdfKey === 'local-msg' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                          )}
+                          Stampa PDF
+                        </button>
                         <button
                           type="button"
                           draggable
@@ -3756,6 +3861,39 @@ export const MailView: React.FC<MailViewProps> = ({
                         )}
                         <button
                           type="button"
+                          onClick={() =>
+                            void runPrintDoc({
+                              threadSubject: activeThread.lastMessage.subject,
+                              messages: orderedMessages.map(toPrintableGmailMessage),
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Stampa questa conversazione email"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Stampa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exportingPdfKey !== null}
+                          onClick={() =>
+                            void runPdfExport(`thread:${activeThread.id}`, {
+                              threadSubject: activeThread.lastMessage.subject,
+                              messages: orderedMessages.map(toPrintableGmailMessage),
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Esporta e scarica questa email in formato PDF"
+                        >
+                          {exportingPdfKey === `thread:${activeThread.id}` ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                          )}
+                          Stampa PDF
+                        </button>
+                        <button
+                          type="button"
                           draggable
                           disabled={savingMsgId !== null}
                           onDragStart={(e) =>
@@ -3955,6 +4093,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                   contacts={contacts}
                                   selfEmail={userEmail}
                                   selfPhotoUrl={selfPhotoUrl}
+                                  presenceStatus={resolvePresence(msg.fromEmail)}
                                   size="lg"
                                 />
                                 <div className="min-w-0">
@@ -4170,6 +4309,39 @@ export const MailView: React.FC<MailViewProps> = ({
                                   >
                                     <Forward className="h-3.5 w-3.5" />
                                     Inoltra
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void runPrintDoc({
+                                        threadSubject: msg.subject,
+                                        messages: [toPrintableGmailMessage(msg)],
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    title="Stampa questo singolo messaggio"
+                                  >
+                                    <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                    Stampa
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={exportingPdfKey !== null}
+                                    onClick={() =>
+                                      void runPdfExport(`msg:${msg.id}`, {
+                                        threadSubject: msg.subject,
+                                        messages: [toPrintableGmailMessage(msg)],
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    title="Esporta questo messaggio in PDF"
+                                  >
+                                    {exportingPdfKey === `msg:${msg.id}` ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                                    ) : (
+                                      <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                                    )}
+                                    Stampa PDF
                                   </button>
                                   <button
                                     type="button"

@@ -6,6 +6,7 @@ import {
   Bell,
   BellOff,
   Bold,
+  CalendarOff,
   Check,
   Clock,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   LayoutGrid,
   Link2,
   List,
+  Loader2,
   Palette,
   PanelBottom,
   PanelRight,
@@ -27,6 +29,12 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import {
+  getVacationSettings,
+  GmailVacationSettings,
+  updateVacationSettings,
+  WorkspaceAuthError,
+} from '../lib/gmailApi';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
   getDesktopNotificationsEnabled,
@@ -52,8 +60,16 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   userEmail: string;
+  token?: string;
   preferences: UserPreferences;
   onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
+  onAuthExpired?: () => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
+  onVacationUpdated?: (
+    settings: GmailVacationSettings,
+    absenceType: 'ferie' | 'malattia' | 'other'
+  ) => void;
+  focusSection?: 'general' | 'ooo';
 }
 
 async function compressSignatureImage(file: File, maxWidth = 420): Promise<string> {
@@ -123,12 +139,39 @@ function sanitizeSignatureHtml(raw: string): string {
   });
 }
 
+function epochMsToDateInput(msStr?: string): string {
+  if (!msStr) return '';
+  const n = Number(msStr);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function dateInputToEpochMs(dateStr: string, endOfDay: boolean): string | undefined {
+  if (!dateStr) return undefined;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((p) => !Number.isFinite(p))) return undefined;
+  const [y, m, d] = parts;
+  const dt = endOfDay
+    ? new Date(y, m - 1, d, 23, 59, 59, 999)
+    : new Date(y, m - 1, d, 0, 0, 0, 0);
+  return String(dt.getTime());
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
   userEmail,
+  token,
   preferences,
   onUpdatePreferences,
+  onAuthExpired,
+  onNotify,
+  onVacationUpdated,
+  focusSection = 'general',
 }) => {
   const [savedNotice, setSavedNotice] = useState(false);
   const [imageUrlPromptOpen, setImageUrlPromptOpen] = useState(false);
@@ -143,8 +186,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
+  const [oooLoading, setOooLoading] = useState(false);
+  const [oooSaving, setOooSaving] = useState(false);
+  const [oooError, setOooError] = useState<string | null>(null);
+  const [oooEnabled, setOooEnabled] = useState(false);
+  const [oooAbsenceType, setOooAbsenceType] = useState<'ferie' | 'malattia' | 'other'>(
+    preferences.oooAbsenceType || 'ferie'
+  );
+  const [oooStartDate, setOooStartDate] = useState('');
+  const [oooEndDate, setOooEndDate] = useState('');
+  const [oooSubject, setOooSubject] = useState('Fuori ufficio — Risposta automatica');
+  const [oooBodyText, setOooBodyText] = useState(
+    'Gentile mittente,\nal momento sono assente dall’ufficio e avrò accesso limitato alla posta elettronica.\nRisponderò appena possibile al mio rientro.\n\nCordiali saluti'
+  );
+  const [oooRestrictContacts, setOooRestrictContacts] = useState(false);
+  const [oooRestrictDomain, setOooRestrictDomain] = useState(false);
+
   const sigEditorRef = useRef<HTMLDivElement>(null);
   const sigImageInputRef = useRef<HTMLInputElement>(null);
+  const oooSectionRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (open) {
@@ -155,11 +215,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       setImageUrlPromptOpen(false);
       setImageUrlDraft('');
+      setOooAbsenceType(preferences.oooAbsenceType || 'ferie');
       if (sigEditorRef.current) {
         sigEditorRef.current.innerHTML = sanitizeSignatureHtml(preferences.signature);
       }
+
+      if (token) {
+        setOooLoading(true);
+        setOooError(null);
+        void getVacationSettings(token)
+          .then((res) => {
+            setOooEnabled(Boolean(res.enableAutoReply));
+            setOooStartDate(epochMsToDateInput(res.startTime));
+            setOooEndDate(epochMsToDateInput(res.endTime));
+            if (res.responseSubject) setOooSubject(res.responseSubject);
+            const rawBody =
+              res.responseBodyPlainText ||
+              (res.responseBodyHtml
+                ? res.responseBodyHtml
+                    .replace(/<br\s*\/?>/gi, '\n')
+                    .replace(/<\/p>/gi, '\n')
+                    .replace(/<[^>]+>/g, '')
+                : '');
+            if (rawBody.trim()) setOooBodyText(rawBody.trim());
+            setOooRestrictContacts(Boolean(res.restrictToContacts));
+            setOooRestrictDomain(Boolean(res.restrictToDomain));
+          })
+          .catch((err) => {
+            if (err instanceof WorkspaceAuthError) {
+              onAuthExpired?.();
+            } else {
+              const msg =
+                err instanceof Error ? err.message : 'Impossibile leggere il risponditore Gmail.';
+              setOooError(
+                msg.toLowerCase().includes('insufficient') || msg.includes('403')
+                  ? 'Permesso impostazioni Gmail non ancora concesso: esci e riaccedi con Google per abilitarlo.'
+                  : msg
+              );
+            }
+          })
+          .finally(() => setOooLoading(false));
+      }
+
+      if (focusSection === 'ooo') {
+        window.setTimeout(() => {
+          oooSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 120);
+      }
     }
-  }, [open, preferences.signature]);
+  }, [open, preferences.signature, preferences.oooAbsenceType, token, focusSection, onAuthExpired]);
 
   if (!open) return null;
 
@@ -170,6 +274,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onUpdatePreferences({ signature: html });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleSaveVacationResponder = async () => {
+    if (!token || oooSaving) return;
+    if (oooStartDate && oooEndDate && oooEndDate < oooStartDate) {
+      setOooError('La data di fine assenza deve essere successiva o uguale alla data di inizio.');
+      return;
+    }
+
+    setOooSaving(true);
+    setOooError(null);
+    try {
+      const plain = oooBodyText.trim();
+      const html = plain
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\n/g, '<br>');
+
+      const payload: GmailVacationSettings = {
+        enableAutoReply: oooEnabled,
+        responseSubject: oooSubject.trim() || 'Fuori ufficio',
+        responseBodyPlainText: plain,
+        responseBodyHtml: html,
+        restrictToContacts: oooRestrictContacts,
+        restrictToDomain: oooRestrictDomain,
+        startTime: dateInputToEpochMs(oooStartDate, false),
+        endTime: dateInputToEpochMs(oooEndDate, true),
+      };
+
+      const saved = await updateVacationSettings(token, payload);
+      onUpdatePreferences({ oooAbsenceType });
+      onVacationUpdated?.(saved, oooAbsenceType);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2200);
+      onNotify?.(
+        oooEnabled
+          ? 'Risponditore automatico salvato e attivo su Gmail.'
+          : 'Risponditore automatico disattivato su Gmail.',
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired?.();
+      } else {
+        const msg =
+          err instanceof Error ? err.message : 'Impossibile salvare il risponditore automatico.';
+        const friendly =
+          msg.toLowerCase().includes('insufficient') || msg.includes('403')
+            ? 'Permesso Gmail mancante: esci e riaccedi con Google per abilitare il risponditore.'
+            : msg;
+        setOooError(friendly);
+        onNotify?.(friendly, 'error');
+      }
+    } finally {
+      setOooSaving(false);
+    }
+  };
+
+  const handleSelectAbsenceType = (nextType: 'ferie' | 'malattia' | 'other') => {
+    setOooAbsenceType(nextType);
+    if (
+      !oooSubject.trim() ||
+      oooSubject.startsWith('Fuori ufficio') ||
+      oooSubject.startsWith('In ferie') ||
+      oooSubject.startsWith('Assenza per malattia')
+    ) {
+      setOooSubject(
+        nextType === 'malattia'
+          ? 'Assenza per malattia — Risposta automatica'
+          : nextType === 'ferie'
+          ? 'Fuori ufficio (Ferie) — Risposta automatica'
+          : 'Fuori ufficio — Risposta automatica'
+      );
+    }
   };
 
   const execSigFormat = (cmd: string, value?: string) => {
@@ -1045,6 +1224,176 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* Risponditore automatico assenze, ferie e malattia */}
+          <div
+            ref={oooSectionRef}
+            className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <CalendarOff className="mt-0.5 h-5 w-5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Risponditore automatico (Assenze, Ferie e Malattia)
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                    Programma la risposta automatica su Gmail per i periodi di assenza. Quando attiva,
+                    il tuo stato in Zeno Mail passa automaticamente a{' '}
+                    <strong>Ferie</strong> o <strong>Malattia</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+                <input
+                  type="checkbox"
+                  checked={oooEnabled}
+                  disabled={oooLoading || !token}
+                  onChange={(e) => setOooEnabled(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                />
+                <span>{oooEnabled ? 'Attivo' : 'Disattivato'}</span>
+              </label>
+            </div>
+
+            {oooLoading ? (
+              <div className="mt-3 flex items-center gap-2 text-xs text-slate-500">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                Caricamento impostazioni risponditore Gmail...
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                {oooError && (
+                  <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                    {oooError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Motivo assenza (stato automatico Zeno)
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'ferie' as const, label: 'Ferie' },
+                      { id: 'malattia' as const, label: 'Malattia' },
+                      { id: 'other' as const, label: 'Altro (come Ferie)' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleSelectAbsenceType(opt.id)}
+                        className={`rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
+                          oooAbsenceType === opt.id
+                            ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Primo giorno di assenza
+                    </label>
+                    <input
+                      type="date"
+                      value={oooStartDate}
+                      onChange={(e) => setOooStartDate(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Ultimo giorno (opzionale)
+                      </label>
+                      {oooEndDate && (
+                        <button
+                          type="button"
+                          onClick={() => setOooEndDate('')}
+                          className="text-[11px] font-medium text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                        >
+                          Rimuovi fine
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="date"
+                      value={oooEndDate}
+                      min={oooStartDate || undefined}
+                      onChange={(e) => setOooEndDate(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Oggetto risposta automatica
+                  </label>
+                  <input
+                    type="text"
+                    value={oooSubject}
+                    onChange={(e) => setOooSubject(e.target.value)}
+                    placeholder="Es. Fuori ufficio fino al..."
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Messaggio inviato automaticamente
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={oooBodyText}
+                    onChange={(e) => setOooBodyText(e.target.value)}
+                    placeholder="Scrivi il messaggio automatico per chi ti scrive..."
+                    className="w-full rounded-lg border border-slate-200 bg-white p-2.5 text-xs leading-relaxed text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={oooRestrictContacts}
+                        onChange={(e) => setOooRestrictContacts(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                      />
+                      Solo ai miei contatti
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={oooRestrictDomain}
+                        onChange={(e) => setOooRestrictDomain(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                      />
+                      Solo al mio dominio aziendale
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!token || oooSaving}
+                    onClick={() => void handleSaveVacationResponder()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                  >
+                    {oooSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Salva risponditore
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* App Desktop PWA */}

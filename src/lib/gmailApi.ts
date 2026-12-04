@@ -1258,3 +1258,89 @@ export async function importEmailToGmail(
   );
 }
 
+// ==========================================
+// GMAIL VACATION / OUT-OF-OFFICE AUTO-RESPONDER
+// ==========================================
+
+export interface GmailVacationSettings {
+  enableAutoReply: boolean;
+  responseSubject?: string;
+  responseBodyPlainText?: string;
+  responseBodyHtml?: string;
+  restrictToContacts?: boolean;
+  restrictToDomain?: boolean;
+  startTime?: string; // epoch milliseconds as string
+  endTime?: string; // epoch milliseconds as string
+}
+
+export async function getVacationSettings(token: string): Promise<GmailVacationSettings> {
+  return gmailFetch<GmailVacationSettings>(token, '/settings/vacation');
+}
+
+export async function updateVacationSettings(
+  token: string,
+  settings: GmailVacationSettings
+): Promise<GmailVacationSettings> {
+  const payload: GmailVacationSettings = {
+    enableAutoReply: Boolean(settings.enableAutoReply),
+    responseSubject: settings.responseSubject || '',
+    responseBodyPlainText: settings.responseBodyPlainText || '',
+    responseBodyHtml: settings.responseBodyHtml || '',
+    restrictToContacts: Boolean(settings.restrictToContacts),
+    restrictToDomain: Boolean(settings.restrictToDomain),
+  };
+  if (settings.startTime && /^\d+$/.test(settings.startTime)) {
+    payload.startTime = settings.startTime;
+  }
+  if (settings.endTime && /^\d+$/.test(settings.endTime)) {
+    payload.endTime = settings.endTime;
+  }
+  return gmailFetch<GmailVacationSettings>(token, '/settings/vacation', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function detectActiveVacationStatus(
+  settings: GmailVacationSettings | null | undefined,
+  preferredType: 'ferie' | 'malattia' | 'other' = 'ferie',
+  nowMs = Date.now()
+): { active: boolean; absenceType: 'none' | 'ferie' | 'malattia'; endMs: number } {
+  if (!settings || !settings.enableAutoReply) {
+    return { active: false, absenceType: 'none', endMs: 0 };
+  }
+
+  const startMs = settings.startTime ? Number(settings.startTime) : 0;
+  const endMs = settings.endTime ? Number(settings.endTime) : 0;
+
+  if (startMs > 0 && nowMs < startMs) {
+    return { active: false, absenceType: 'none', endMs: 0 };
+  }
+  if (endMs > 0 && nowMs > endMs) {
+    return { active: false, absenceType: 'none', endMs: 0 };
+  }
+
+  const combinedText = `${settings.responseSubject || ''} ${
+    settings.responseBodyPlainText || ''
+  } ${settings.responseBodyHtml || ''}`.toLowerCase();
+
+  let absenceType: 'ferie' | 'malattia' = preferredType === 'malattia' ? 'malattia' : 'ferie';
+  if (
+    preferredType === 'other' &&
+    /\b(malatt|infortun|indispost|ospedal|medic|sick|illness|assenza per salute)\b/i.test(
+      combinedText
+    )
+  ) {
+    absenceType = 'malattia';
+  } else if (preferredType === 'malattia') {
+    absenceType = 'malattia';
+  }
+
+  return {
+    active: true,
+    absenceType,
+    endMs: endMs > 0 ? endMs : 0,
+  };
+}
+
+

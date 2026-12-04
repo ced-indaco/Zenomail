@@ -24,7 +24,9 @@ import {
 } from '../lib/contactImporter';
 import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
+import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
+import { UserAvatar } from './UserAvatar';
 
 interface ContactsViewProps {
   token: string;
@@ -34,6 +36,7 @@ interface ContactsViewProps {
   onComposeTo: (email: string, name?: string) => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  presenceByEmail?: Record<string, ZenoPresenceStatus>;
 }
 
 export const ContactsView: React.FC<ContactsViewProps> = ({
@@ -44,6 +47,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   onComposeTo,
   onAuthExpired,
   onNotify,
+  presenceByEmail,
 }) => {
   const [tab, setTab] = useState<'all' | 'personal' | 'directory'>('all');
   const [search, setSearch] = useState('');
@@ -366,18 +370,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       onClick={() => setSelected(c)}
                       className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left"
                     >
-                      {c.photoUrl ? (
-                        <img
-                          src={c.photoUrl}
-                          alt={c.name}
-                          referrerPolicy="no-referrer"
-                          className="h-9 w-9 shrink-0 rounded-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/10 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/15 dark:text-[#479EF5]">
-                          {initials || '?'}
-                        </div>
-                      )}
+                      <UserAvatar
+                        name={c.name}
+                        email={c.email}
+                        photoUrl={c.photoUrl}
+                        contacts={contacts}
+                        presenceStatus={
+                          c.email && presenceByEmail
+                            ? presenceByEmail[normalizeEmailKey(c.email)]
+                            : undefined
+                        }
+                        size="lg"
+                      />
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {c.name}
@@ -431,9 +435,31 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     </div>
                   )}
                   <div>
-                    <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-                      {selected.name}
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                        {selected.name}
+                      </h2>
+                      {selected.email && presenceByEmail?.[normalizeEmailKey(selected.email)] && (() => {
+                        const meta =
+                          PRESENCE_META[presenceByEmail[normalizeEmailKey(selected.email)]];
+                        return (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
+                            style={{
+                              backgroundColor: meta.bgColor,
+                              color: meta.textColor,
+                              borderColor: meta.borderColor,
+                            }}
+                          >
+                            <span
+                              className="h-2 w-2 rounded-full"
+                              style={{ backgroundColor: meta.dotColor }}
+                            />
+                            {meta.label}
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                       {[selected.jobTitle, selected.organization].filter(Boolean).join(' · ') ||
                         (selected.source === 'directory' ? 'Directory Workspace' : 'Contatto personale')}
