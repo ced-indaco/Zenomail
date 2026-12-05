@@ -236,3 +236,289 @@ html:not(.dark) .divide-slate-100 > :not(:last-child) {
   background-color: color-mix(in srgb, var(--zeno-accent) 18%, transparent);
 }
 
+/* ==========================================================================
+   Plastix Ceramix Theme — Nothing Phone / CMF Tactile Industrial Hardware
+   ========================================================================== */
+html[data-theme="plastix-ceramix"] {
+  color-scheme: light;
+}
+
+html[data-theme="plastix-ceramix"] body {
+  background-color: var(--zeno-canvas);
+  color: #111115;
+}
+
+/* Squared precision-milled hardware corners (keep tiny dots, swatches & avatars round) */
+html[data-theme="plastix-ceramix"] .rounded-2xl,
+html[data-theme="plastix-ceramix"] .rounded-xl {
+  border-radius: 4px;
+}
+
+html[data-theme="plastix-ceramix"] .rounded-lg,
+html[data-theme="plastix-ceramix"] .rounded-md,
+html[data-theme="plastix-ceramix"] .rounded {
+  border-radius: 3px;
+}
+
+html[data-theme="plastix-ceramix"] button.rounded-full:not([data-avatar="1"]):not(.h-2):not(.h-2\.5):not(.h-3):not(.h-3\.5):not(.h-4):not(.h-5):not(.h-6),
+html[data-theme="plastix-ceramix"] a.rounded-full {
+  border-radius: 3px;
+}
+
+/* Stronger architectural frame lines */
+html[data-theme="plastix-ceramix"] header {
+  border-bottom: 2px solid #18191e;
+  background-color: #f4f5f7;
+}
+
+html[data-theme="plastix-ceramix"] aside,
+html[data-theme="plastix-ceramix"] [role="dialog"] > div,
+html[data-theme="plastix-ceramix"] [role="dialog"].rounded-xl {
+  border-width: 1.5px;
+  border-color: #22242a;
+}
+
+html[data-theme="plastix-ceramix"] .border-slate-200,
+html[data-theme="plastix-ceramix"] .border-slate-300 {
+  border-color: #272930;
+}
+
+html[data-theme="plastix-ceramix"] .border-slate-100 {
+  border-color: #aeb3be;
+}
+
+html[data-theme="plastix-ceramix"] .divide-slate-200 > :not(:last-child),
+html[data-theme="plastix-ceramix"] .divide-slate-100 > :not(:last-child) {
+  border-color: #b5bac4;
+}
+
+/* Crisp hardware scrollbars */
+html[data-theme="plastix-ceramix"] .zeno-scroll {
+  scrollbar-color: #3f424d #d7dae0;
+}
+
+html[data-theme="plastix-ceramix"] .zeno-scroll::-webkit-scrollbar-thumb {
+  background: #4e525f;
+  border-radius: 2px;
+}
+
+html[data-theme="plastix-ceramix"] .zeno-scroll::-webkit-scrollbar-thumb:hover {
+  background: #18191e;
+}
+
+/* Deep Matte Black Left Navigation Rail (leaving floating popovers light ceramic) */
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] {
+  background-color: #111115;
+  border-right: 2px solid #050507;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] .bg-slate-300\/80 {
+  background-color: #2c2e38;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] .border-slate-300\/80 {
+  border-color: #2c2e38;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.015em;
+  border-radius: 3px;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button:not(.bg-white) {
+  color: #d4d7e0;
+  border: 1px solid transparent;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button:not(.bg-white):hover {
+  background-color: #1e2027;
+  border-color: #363945;
+  color: #ffffff;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button.bg-white {
+  background: linear-gradient(180deg, #ffffff 0%, #eaecef 100%);
+  color: #0b0b0e;
+  border: 1.5px solid #050507;
+  border-left: 3.5px solid #e11923;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1.5px 0 rgba(17, 17, 21, 0.1),
+    0 2px 0 #000000;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button span.text-\[\#0F6CBD\] {
+  color: #e11923;
+}
+
+html[data-theme="plastix-ceramix"] nav[aria-label="Moduli Workspace"] > div > button:not(.bg-white) span.text-\[\#0F6CBD\] {
+  color: #ff4750;
+}
+
+/* Primary Bright Red Tactile Ceramic Keycaps */
+html[data-theme="plastix-ceramix"] button.bg-\[\#0F6CBD\],
+html[data-theme="plastix-ceramix"] a.bg-\[\#0F6CBD\],
+html[data-theme="plastix-ceramix"] button.bg-red-600,
+html[data-theme="plastix-ceramix"] a.bg-red-600 {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.015em;
+  background: linear-gradient(180deg, #f52935 0%, #e11923 58%, #c6121b 100%);
+  color: #ffffff;
+  border: 1.5px solid #141418;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.36),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.28),
+    0 2px 0 #141418;
+  transition: background 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html[data-theme="plastix-ceramix"] button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html[data-theme="plastix-ceramix"] a.bg-\[\#0F6CBD\]:hover,
+html[data-theme="plastix-ceramix"] button.bg-red-600:hover:not(:disabled),
+html[data-theme="plastix-ceramix"] a.bg-red-600:hover {
+  background: linear-gradient(180deg, #ff3944 0%, #eb1d28 58%, #cf151e 100%);
+}
+
+html[data-theme="plastix-ceramix"] button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html[data-theme="plastix-ceramix"] a.bg-\[\#0F6CBD\]:active,
+html[data-theme="plastix-ceramix"] button.bg-red-600:active:not(:disabled),
+html[data-theme="plastix-ceramix"] a.bg-red-600:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.32),
+    0 1px 0 #141418;
+}
+
+/* Deep Matte Black High-Grade Plastic Buttons & Toasts */
+html[data-theme="plastix-ceramix"] button.bg-slate-900,
+html[data-theme="plastix-ceramix"] div[role="status"].bg-slate-900 {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.015em;
+  background: linear-gradient(180deg, #272932 0%, #111115 100%);
+  color: #f4f5f7;
+  border: 1.5px solid #050507;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.52),
+    0 2px 0 #050507;
+}
+
+html[data-theme="plastix-ceramix"] button.bg-slate-900:hover:not(:disabled) {
+  background: linear-gradient(180deg, #323541 0%, #191a20 100%);
+}
+
+html[data-theme="plastix-ceramix"] button.bg-slate-900:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.45),
+    0 1px 0 #050507;
+}
+
+/* Tactile Matte Ceramic Light/Gray Action Buttons (Toolbar, Header, Modal, Google Sign-In) */
+html[data-theme="plastix-ceramix"] .gsi-material-button,
+html[data-theme="plastix-ceramix"] header button[class*="border"]:not([style*="background"]),
+html[data-theme="plastix-ceramix"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="plastix-ceramix"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]) {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.01em;
+  background: linear-gradient(180deg, #ffffff 0%, #e7e9ef 100%);
+  color: #111115;
+  border: 1.5px solid #22242a;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1.5px 0 rgba(17, 17, 21, 0.08),
+    0 2px 0 #22242a;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html[data-theme="plastix-ceramix"] .gsi-material-button:hover:not(:disabled),
+html[data-theme="plastix-ceramix"] header button[class*="border"]:not([style*="background"]):hover:not(:disabled),
+html[data-theme="plastix-ceramix"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="plastix-ceramix"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffffff 0%, #f1f2f6 100%);
+  border-color: #111115;
+}
+
+html[data-theme="plastix-ceramix"] .gsi-material-button:active:not(:disabled),
+html[data-theme="plastix-ceramix"] header button[class*="border"]:active:not(:disabled),
+html[data-theme="plastix-ceramix"] button[class*="border-slate-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="plastix-ceramix"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 3px rgba(17, 17, 21, 0.14),
+    0 1px 0 #22242a;
+}
+
+/* Active ceramic toggle state in header */
+html[data-theme="plastix-ceramix"] header button.bg-sky-50 {
+  background: linear-gradient(180deg, #fff1f2 0%, #ffe0e3 100%);
+  border-color: #e11923;
+  color: #b01018;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.9),
+    0 2px 0 #b01018;
+}
+
+/* Tactile Emerald Keycap (WhatsApp primary CTA) */
+html[data-theme="plastix-ceramix"] button.bg-emerald-600 {
+  font-family: var(--zeno-display-font);
+  border: 1.5px solid #0b291e;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.3),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.25),
+    0 2px 0 #0b291e;
+}
+
+html[data-theme="plastix-ceramix"] button.bg-emerald-600:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.3), 0 1px 0 #0b291e;
+}
+
+/* Molded Recessed Inputs, Selects & Textareas */
+html[data-theme="plastix-ceramix"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html[data-theme="plastix-ceramix"] select,
+html[data-theme="plastix-ceramix"] textarea {
+  border-width: 1.5px;
+  border-color: #272930;
+  background-color: #fafbfd;
+  color: #111115;
+  box-shadow: inset 0 1.5px 2px rgba(17, 17, 21, 0.08);
+}
+
+html[data-theme="plastix-ceramix"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html[data-theme="plastix-ceramix"] select:focus,
+html[data-theme="plastix-ceramix"] textarea:focus {
+  border-color: #e11923;
+  background-color: #ffffff;
+  box-shadow:
+    inset 0 1px 2px rgba(17, 17, 21, 0.06),
+    0 0 0 2px rgba(225, 25, 35, 0.22);
+}
+
+/* Crisp hardware headers & typography */
+html[data-theme="plastix-ceramix"] h1,
+html[data-theme="plastix-ceramix"] h2,
+html[data-theme="plastix-ceramix"] h3,
+html[data-theme="plastix-ceramix"] h4,
+html[data-theme="plastix-ceramix"] .font-display {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.015em;
+}
+
+/* Keep rendered email HTML paper clean and readable */
+html[data-theme="plastix-ceramix"] [data-email-paper="1"] {
+  background-color: #ffffff;
+  border: 1.5px solid #272930;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="plastix-ceramix"] * {
+    transition-duration: 0.01ms !important;
+  }
+  html[data-theme="plastix-ceramix"] button:active,
+  html[data-theme="plastix-ceramix"] a:active {
+    transform: none !important;
+  }
+}

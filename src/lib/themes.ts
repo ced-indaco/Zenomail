@@ -1,5 +1,6 @@
 export type ThemeId =
   | 'outlook-classic'
+  | 'plastix-ceramix'
   | 'sap-fiori'
   | 'saas-minimal'
   | 'warm-neutral'
@@ -32,6 +33,8 @@ export interface ZenoTheme {
   swatchRail: string;
   swatchAccent: string;
   monoUI?: boolean;
+  uiFont?: string;
+  displayFont?: string;
 }
 
 export const ZENO_THEMES: ZenoTheme[] = [
@@ -50,6 +53,24 @@ export const ZENO_THEMES: ZenoTheme[] = [
     swatchBg: '#F5F7FA',
     swatchRail: '#EEF2F6',
     swatchAccent: '#0F6CBD',
+  },
+  {
+    id: 'plastix-ceramix',
+    name: 'Plastix Ceramix',
+    description: 'Ceramica opaca, nero profondo e rosso CMF/Nothing',
+    isDark: false,
+    accent: '#E11923',
+    accentHover: '#C2131C',
+    canvas: '#DFE1E6',
+    rail: '#D0D3D9',
+    surface: '#F4F5F7',
+    elevated: '#E6E8ED',
+    border: '#272930',
+    swatchBg: '#DFE1E6',
+    swatchRail: '#111115',
+    swatchAccent: '#E11923',
+    uiFont: "'Archivo', -apple-system, BlinkMacSystemFont, sans-serif",
+    displayFont: "'Chakra Petch', -apple-system, BlinkMacSystemFont, sans-serif",
   },
   {
     id: 'sap-fiori',
@@ -299,6 +320,8 @@ export const ZENO_THEMES: ZenoTheme[] = [
 export type FontId =
   | 'theme'
   | 'atkinson-hyperlegible'
+  | 'chakra-petch'
+  | 'archivo'
   | 'geist-sans'
   | 'plus-jakarta-sans'
   | 'inter'
@@ -328,6 +351,16 @@ export const ZENO_FONTS: ZenoFont[] = [
     name: 'Atkinson Hyperlegible',
     cssFamily: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
     badge: 'a11y',
+  },
+  {
+    id: 'chakra-petch',
+    name: 'Chakra Petch (Hardware)',
+    cssFamily: "'Chakra Petch', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'archivo',
+    name: 'Archivo (Industriale)',
+    cssFamily: "'Archivo', -apple-system, BlinkMacSystemFont, sans-serif",
   },
   {
     id: 'geist-sans',
@@ -468,11 +501,11 @@ export function applyThemeToDocument(
   if (selectedFont.id === 'theme' || !selectedFont.cssFamily) {
     root.style.setProperty(
       '--zeno-ui-font',
-      theme.monoUI ? 'var(--font-mono)' : 'var(--font-sans)'
+      theme.uiFont || (theme.monoUI ? 'var(--font-mono)' : 'var(--font-sans)')
     );
     root.style.setProperty(
       '--zeno-display-font',
-      theme.monoUI ? 'var(--font-mono)' : 'var(--font-display)'
+      theme.displayFont || (theme.monoUI ? 'var(--font-mono)' : 'var(--font-display)')
     );
   } else {
     root.style.setProperty('--zeno-ui-font', selectedFont.cssFamily);
