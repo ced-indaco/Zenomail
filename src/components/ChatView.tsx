@@ -290,6 +290,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const resizingRef = useRef(false);
   const contactsRef = useRef<WorkspaceContact[]>(contacts);
   const resolvedUserIdsRef = useRef<Set<string>>(new Set());
+  const resolvedDmSpacesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     contactsRef.current = contacts;
@@ -343,7 +344,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const resolveDmSpaceNames = useCallback(
     async (rawSpaces: ChatSpace[]) => {
       const dmSpaces = rawSpaces.filter(
-        (sp) => sp.spaceType === 'DIRECT_MESSAGE' && !sp.singleUserBotDm
+        (sp) =>
+          sp.spaceType === 'DIRECT_MESSAGE' &&
+          !sp.singleUserBotDm &&
+          !resolvedDmSpacesRef.current.has(sp.name)
       );
       if (dmSpaces.length === 0) return;
 
@@ -354,45 +358,52 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const selfIdUpdates: Record<string, string> = {};
       const userIdToResolve = new Map<string, { spName: string; displayName: string }>();
 
-      await Promise.all(
-        dmSpaces.slice(0, 30).map(async (sp) => {
-          const members = await listChatMembers(token, sp.name);
-          const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
-          const selfMember = humanMembers.find(
-            (m) =>
-              m.member?.displayName &&
-              userName &&
-              normalizePersonText(m.member.displayName) === normalizePersonText(userName)
-          );
-          if (selfMember?.member?.name) {
-            selfIdUpdates[sp.name] = selfMember.member.name;
-          }
-          const other =
-            humanMembers.find((m) => m.member?.name !== selfMember?.member?.name) ||
-            humanMembers[0];
-          const otherDisplayName = other?.member?.displayName || sp.displayName || '';
-          const otherUserId = other?.member?.name || '';
+      const toProcess = dmSpaces.slice(0, 24);
+      for (let i = 0; i < toProcess.length; i += 4) {
+        const chunk = toProcess.slice(i, i + 4);
+        await Promise.all(
+          chunk.map(async (sp) => {
+            const members = await listChatMembers(token, sp.name);
+            if (members.length > 0) {
+              resolvedDmSpacesRef.current.add(sp.name);
+            }
+            const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
+            const selfMember = humanMembers.find(
+              (m) =>
+                m.member?.displayName &&
+                userName &&
+                normalizePersonText(m.member.displayName) === normalizePersonText(userName)
+            );
+            if (selfMember?.member?.name) {
+              selfIdUpdates[sp.name] = selfMember.member.name;
+            }
+            const other =
+              humanMembers.find((m) => m.member?.name !== selfMember?.member?.name) ||
+              humanMembers[0];
+            const otherDisplayName = other?.member?.displayName || sp.displayName || '';
+            const otherUserId = other?.member?.name || '';
 
-          if (otherDisplayName) {
-            labelUpdates[sp.name] = otherDisplayName;
-          }
-          if (otherUserId) {
-            partnerIdUpdates[sp.name] = otherUserId;
-          }
+            if (otherDisplayName) {
+              labelUpdates[sp.name] = otherDisplayName;
+            }
+            if (otherUserId) {
+              partnerIdUpdates[sp.name] = otherUserId;
+            }
 
-          const matchedContact = otherDisplayName
-            ? findContactForChatName(otherDisplayName, currentContacts)
-            : undefined;
-          if (matchedContact?.email) {
-            emailUpdates[sp.name] = matchedContact.email;
-          } else if (otherUserId && !resolvedUserIdsRef.current.has(otherUserId)) {
-            userIdToResolve.set(otherUserId, {
-              spName: sp.name,
-              displayName: otherDisplayName,
-            });
-          }
-        })
-      );
+            const matchedContact = otherDisplayName
+              ? findContactForChatName(otherDisplayName, currentContacts)
+              : undefined;
+            if (matchedContact?.email) {
+              emailUpdates[sp.name] = matchedContact.email;
+            } else if (otherUserId && !resolvedUserIdsRef.current.has(otherUserId)) {
+              userIdToResolve.set(otherUserId, {
+                spName: sp.name,
+                displayName: otherDisplayName,
+              });
+            }
+          })
+        );
+      }
 
       // Resolve any remaining DM user IDs directly via Google People batchGet + directory fallback
       const discoveredEmails: string[] = [...Object.values(emailUpdates)];
@@ -630,12 +641,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (document.visibilityState === 'visible' && activeSpace) {
         loadMessages(activeSpace, true);
       }
-    }, 4500);
+    }, 6500);
     const spaceTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         loadSpaces(true);
       }
-    }, 15000);
+    }, 30000);
     return () => {
       window.clearInterval(msgTimer);
       window.clearInterval(spaceTimer);

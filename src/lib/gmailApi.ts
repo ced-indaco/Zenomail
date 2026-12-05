@@ -132,25 +132,66 @@ interface GmailFetchOptions {
   onRateLimitWait?: (waitMs: number, attempt: number) => void;
 }
 
+const MAX_CONCURRENT_GMAIL_REQUESTS = 6;
+let activeGmailRequests = 0;
+const gmailWaitQueue: Array<() => void> = [];
+
+async function acquireGmailSlot(signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('Operazione annullata', 'AbortError');
+  }
+  if (activeGmailRequests < MAX_CONCURRENT_GMAIL_REQUESTS) {
+    activeGmailRequests += 1;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onReady = () => {
+      signal?.removeEventListener('abort', onAbort);
+      activeGmailRequests += 1;
+      resolve();
+    };
+    const onAbort = () => {
+      const idx = gmailWaitQueue.indexOf(onReady);
+      if (idx >= 0) gmailWaitQueue.splice(idx, 1);
+      reject(new DOMException('Operazione annullata', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    gmailWaitQueue.push(onReady);
+  });
+}
+
+function releaseGmailSlot(): void {
+  activeGmailRequests = Math.max(0, activeGmailRequests - 1);
+  const next = gmailWaitQueue.shift();
+  if (next) next();
+}
+
 async function gmailFetch<T>(
   token: string,
   path: string,
   init: RequestInit = {},
   options: GmailFetchOptions = {}
 ): Promise<T> {
-  const maxRetries = options.maxRetries ?? 1;
+  const maxRetries = options.maxRetries ?? 3;
+  const sig = options.signal ?? init.signal;
   let attempt = 0;
 
   while (true) {
-    const res = await fetch(`${GMAIL_BASE}${path}`, {
-      ...init,
-      signal: options.signal ?? init.signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        ...(init.headers || {}),
-      },
-    });
+    await acquireGmailSlot(sig);
+    let res: Response;
+    try {
+      res = await fetch(`${GMAIL_BASE}${path}`, {
+        ...init,
+        signal: sig,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...(init.headers || {}),
+        },
+      });
+    } finally {
+      releaseGmailSlot();
+    }
 
     if (res.status === 401) {
       throw new WorkspaceAuthError();
@@ -169,14 +210,20 @@ async function gmailFetch<T>(
         // ignore json parse failure
       }
 
-      if (attempt < maxRetries && isQuotaRateLimitError(res.status, errReason, errMsg)) {
+      const isQuota = isQuotaRateLimitError(res.status, errReason, errMsg);
+      if (attempt < maxRetries && isQuota) {
         attempt++;
-        const waitMs = 1500 * attempt + Math.round(Math.random() * 250);
+        const waitMs = 1500 * Math.pow(2, attempt - 1) + Math.round(Math.random() * 400);
         options.onRateLimitWait?.(waitMs, attempt);
         await sleep(waitMs, options.signal ?? (init.signal ?? undefined));
         continue;
       }
 
+      if (isQuota) {
+        throw new Error(
+          'Limite temporaneo di richieste Google Gmail raggiunto. Riprova tra qualche secondo.'
+        );
+      }
       throw new Error(errMsg);
     }
 

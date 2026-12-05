@@ -1,37 +1,66 @@
 import { WorkspaceAuthError } from './gmailApi';
 
+function isWorkspaceRateLimit(status: number, message: string): boolean {
+  if (status === 429) return true;
+  if (status === 403) {
+    const lower = message.toLowerCase();
+    return (
+      lower.includes('quota') ||
+      lower.includes('rate limit') ||
+      lower.includes('ratelimit') ||
+      lower.includes('too many requests')
+    );
+  }
+  return false;
+}
+
 async function googleApiFetch<T>(
   token: string,
   url: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init.headers || {}),
-    },
-  });
+  const maxRetries = 2;
+  let attempt = 0;
 
-  if (res.status === 401) {
-    throw new WorkspaceAuthError();
-  }
+  while (true) {
+    const res = await fetch(url, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        ...(init.headers || {}),
+      },
+    });
 
-  if (!res.ok) {
-    let errMsg = `Errore Google Workspace (${res.status})`;
-    try {
-      const errBody = await res.json();
-      if (errBody?.error?.message) errMsg = errBody.error.message;
-    } catch {
-      // ignore
+    if (res.status === 401) {
+      throw new WorkspaceAuthError();
     }
-    throw new Error(errMsg);
-  }
 
-  if (res.status === 204) return {} as T;
-  const text = await res.text();
-  return (text ? JSON.parse(text) : {}) as T;
+    if (!res.ok) {
+      let errMsg = `Errore Google Workspace (${res.status})`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.error?.message) errMsg = errBody.error.message;
+      } catch {
+        // ignore
+      }
+      if (attempt < maxRetries && isWorkspaceRateLimit(res.status, errMsg)) {
+        attempt += 1;
+        await new Promise((r) => setTimeout(r, 1200 * attempt + Math.round(Math.random() * 300)));
+        continue;
+      }
+      if (isWorkspaceRateLimit(res.status, errMsg)) {
+        throw new Error(
+          'Limite temporaneo di richieste Google Workspace raggiunto. Riprova tra qualche secondo.'
+        );
+      }
+      throw new Error(errMsg);
+    }
+
+    if (res.status === 204) return {} as T;
+    const text = await res.text();
+    return (text ? JSON.parse(text) : {}) as T;
+  }
 }
 
 // ==========================================
@@ -1139,15 +1168,23 @@ function handleChatHttpError(status: number, errBodyText: string): never {
 }
 
 export async function listChatSpaces(token: string): Promise<ChatSpace[]> {
-  const res = await fetch('https://chat.googleapis.com/v1/spaces?pageSize=50', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401) throw new WorkspaceAuthError();
-  if (!res.ok) {
-    handleChatHttpError(res.status, await res.text());
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    const res = await fetch('https://chat.googleapis.com/v1/spaces?pageSize=50', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (res.ok) {
+      const data = (await res.json()) as { spaces?: ChatSpace[] };
+      return data.spaces || [];
+    }
+    const bodyText = await res.text();
+    if (attempt < 2 && isWorkspaceRateLimit(res.status, bodyText)) {
+      await new Promise((r) => setTimeout(r, 1400 * (attempt + 1)));
+      continue;
+    }
+    handleChatHttpError(res.status, bodyText);
   }
-  const data = (await res.json()) as { spaces?: ChatSpace[] };
-  return data.spaces || [];
+  return [];
 }
 
 export async function listChatMembers(
@@ -1269,18 +1306,26 @@ export async function listChatMessages(
   spaceName: string,
   pageSize = 60
 ): Promise<ChatMessage[]> {
-  const res = await fetch(
-    `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=${pageSize}&orderBy=createTime desc`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    const res = await fetch(
+      `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=${pageSize}&orderBy=createTime desc`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (res.status === 401) throw new WorkspaceAuthError();
+    if (res.ok) {
+      const data = (await res.json()) as { messages?: ChatMessage[] };
+      return (data.messages || []).reverse();
     }
-  );
-  if (res.status === 401) throw new WorkspaceAuthError();
-  if (!res.ok) {
-    handleChatHttpError(res.status, await res.text());
+    const bodyText = await res.text();
+    if (attempt < 2 && isWorkspaceRateLimit(res.status, bodyText)) {
+      await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      continue;
+    }
+    handleChatHttpError(res.status, bodyText);
   }
-  const data = (await res.json()) as { messages?: ChatMessage[] };
-  return (data.messages || []).reverse();
+  return [];
 }
 
 export async function uploadChatAttachment(

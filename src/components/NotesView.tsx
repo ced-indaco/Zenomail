@@ -249,9 +249,11 @@ export const NotesView: React.FC<NotesViewProps> = ({
   // Real-time Firestore subscription for shared notes (both incoming and collaborator edits on mine)
   useEffect(() => {
     if (!userEmail) return;
+    let notifiedSyncErr = false;
     const unsub = subscribeSharedNotes({
       userEmail,
       onUpdate: ({ sharedWithMe: incomingShared, ownedSharedById }) => {
+        notifiedSyncErr = false;
         setSharedWithMe(incomingShared);
 
         // Merge collaborator edits back into owned Drive notes if remote version is newer
@@ -287,6 +289,8 @@ export const NotesView: React.FC<NotesViewProps> = ({
         }
       },
       onError: (err) => {
+        if (notifiedSyncErr) return;
+        notifiedSyncErr = true;
         onNotify(`Sincronizzazione note condivise: ${err.message}`, 'error');
       },
     });

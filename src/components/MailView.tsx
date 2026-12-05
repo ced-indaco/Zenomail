@@ -981,14 +981,14 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   }, [draftDirtyTick, activeFolder, userEmail, loadFolderThreads]);
 
-  // Prefetch unread + top visible thread bodies & key sibling folders in background
+  // Prefetch top visible thread bodies & key sibling folders gently in background
   useEffect(() => {
     if (!token || !isActive || loadingList || threads.length === 0) return;
 
     let cancelled = false;
-    const unreadIds = threads.filter((t) => t.isUnread).slice(0, 5).map((t) => t.id);
-    const topIds = threads.slice(0, 5).map((t) => t.id);
-    const topTargets = Array.from(new Set([...unreadIds, ...topIds])).slice(0, 6);
+    const unreadIds = threads.filter((t) => t.isUnread).slice(0, 2).map((t) => t.id);
+    const topIds = threads.slice(0, 2).map((t) => t.id);
+    const topTargets = Array.from(new Set([...unreadIds, ...topIds])).slice(0, 3);
 
     const threadTimer = window.setTimeout(() => {
       if (cancelled) return;
@@ -998,7 +998,7 @@ export const MailView: React.FC<MailViewProps> = ({
           await prefetchThread(id);
         }
       })();
-    }, 100);
+    }, 450);
 
     const siblingTimer =
       activeFolder === 'INBOX' && !searchQuery.trim()
@@ -1009,20 +1009,18 @@ export const MailView: React.FC<MailViewProps> = ({
                 mailViewMode === 'gmail'
                   ? [
                       { folder: 'INBOX', category: 'promotions' },
-                      { folder: 'INBOX', category: 'updates' },
                       { folder: 'SENT', category: activeGmailCategory },
                     ]
                   : [
                       { folder: 'SENT', category: activeGmailCategory },
                       { folder: 'DRAFT', category: activeGmailCategory },
-                      { folder: 'STARRED', category: activeGmailCategory },
                     ];
 
               for (const sib of siblings) {
                 if (cancelled) break;
                 const sibKey = `${sib.folder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${sib.category}|`;
                 const mem = folderCacheRef.current.get(sibKey);
-                if (mem && Date.now() - mem.ts < 60_000) continue;
+                if (mem && Date.now() - mem.ts < 180_000) continue;
                 try {
                   const { labelIds, q } = buildFolderQueryParams(
                     sib.folder,
@@ -1049,7 +1047,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 }
               }
             })();
-          }, 550)
+          }, 1800)
         : null;
 
     return () => {

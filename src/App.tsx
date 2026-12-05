@@ -513,17 +513,18 @@ export default function App() {
 
   const pollChatNotifications = useCallback(async () => {
     if (!token || needsAuth || chatUnavailableRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     try {
       const spaces = await listChatSpaces(token);
       const topSpaces = [...spaces]
         .sort((a, b) => (b.lastActiveTime || '').localeCompare(a.lastActiveTime || ''))
-        .slice(0, 8);
+        .slice(0, 5);
 
       const selfEmail = (user?.email || '').trim().toLowerCase();
       const selfName = (user?.displayName || '').trim().toLowerCase();
 
-      for (let i = 0; i < topSpaces.length; i += 4) {
-        const chunk = topSpaces.slice(i, i + 4);
+      for (let i = 0; i < topSpaces.length; i += 2) {
+        const chunk = topSpaces.slice(i, i + 2);
         await Promise.all(
           chunk.map(async (sp) => {
             try {
@@ -588,13 +589,17 @@ export default function App() {
     }
     void pollInboxUnread();
     const mailTimer = window.setInterval(() => {
-      void pollInboxUnread();
-    }, 30_000);
+      if (document.visibilityState === 'visible') {
+        void pollInboxUnread();
+      }
+    }, 45_000);
 
     void pollChatNotifications();
     const chatTimer = window.setInterval(() => {
-      void pollChatNotifications();
-    }, 15_000);
+      if (document.visibilityState === 'visible') {
+        void pollChatNotifications();
+      }
+    }, 30_000);
 
     return () => {
       window.clearInterval(mailTimer);
@@ -726,8 +731,10 @@ export default function App() {
 
     void pollMeetingAndVacation();
     const timer = window.setInterval(() => {
-      void pollMeetingAndVacation();
-    }, 60_000);
+      if (document.visibilityState === 'visible') {
+        void pollMeetingAndVacation();
+      }
+    }, 120_000);
 
     return () => {
       cancelled = true;
@@ -781,8 +788,10 @@ export default function App() {
 
     void syncOwn();
     const heartbeat = window.setInterval(() => {
-      void syncOwn();
-    }, 45_000);
+      if (document.visibilityState === 'visible') {
+        void syncOwn();
+      }
+    }, 120_000);
 
     const handlePageExit = () => {
       void setOwnOfflineOnLogout({
@@ -881,9 +890,12 @@ export default function App() {
 
       if (!token || needsAuth || !cleanSelf) return;
       const ownDomain = extractEmailDomain(cleanSelf);
+      // Org colleagues are already streamed via subscribeDomainPresence; only fetch non-org/discovered targets.
       const targetsToFetch = isPublicMailDomain(ownDomain)
         ? allEmails
-        : allEmails.filter((em) => extractEmailDomain(em) !== ownDomain);
+        : allEmails.filter(
+            (em) => extractEmailDomain(em) !== ownDomain && discoveredPresenceEmails.includes(em)
+          );
 
       if (targetsToFetch.length > 0) {
         const fetched = await fetchPresenceForEmails(targetsToFetch).catch(() => ({}));
@@ -895,8 +907,10 @@ export default function App() {
 
     void syncHashesAndTargets();
     const timer = window.setInterval(() => {
-      void syncHashesAndTargets();
-    }, 45_000);
+      if (document.visibilityState === 'visible') {
+        void syncHashesAndTargets();
+      }
+    }, 180_000);
 
     return () => {
       cancelled = true;

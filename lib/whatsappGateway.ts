@@ -63,6 +63,8 @@ interface UserWaSession {
   explicitlyStopped: boolean;
   connectingPromise: Promise<void> | null;
   reconnectTimer: NodeJS.Timeout | null;
+  stateWaiters: Set<() => void>;
+  startedAt: number;
 }
 
 const WA_SESSIONS_BASE = path.resolve(os.tmpdir(), 'zeno-whatsapp-sessions');
@@ -235,9 +237,40 @@ function getOrCreateSession(userIdentity: string): UserWaSession {
     explicitlyStopped: false,
     connectingPromise: null,
     reconnectTimer: null,
+    stateWaiters: new Set(),
+    startedAt: 0,
   };
   sessions.set(userKey, created);
   return created;
+}
+
+function notifyStateWaiters(session: UserWaSession) {
+  for (const resolve of session.stateWaiters) {
+    resolve();
+  }
+  session.stateWaiters.clear();
+}
+
+function waitForSessionReady(session: UserWaSession, timeoutMs = 4500): Promise<void> {
+  if (
+    (session.status === 'qr' && Boolean(session.qrDataUrl)) ||
+    session.status === 'connected' ||
+    session.status === 'error'
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.stateWaiters.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    session.stateWaiters.add(done);
+  });
 }
 
 function upsertChatRecord(
@@ -343,11 +376,18 @@ async function startSocket(session: UserWaSession): Promise<void> {
       session.explicitlyStopped = false;
       session.error = null;
       session.status = 'connecting';
+      session.startedAt = Date.now();
+      let hadOpenConnection = false;
 
       const { state, saveCreds } = await useMultiFileAuthState(session.sessionDir);
       let version: [number, number, number] | undefined;
       try {
-        const latest = await fetchLatestWaWebVersion();
+        const latest = await Promise.race([
+          fetchLatestWaWebVersion(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('version_timeout')), 3500)
+          ),
+        ]);
         version = latest.version;
       } catch {
         version = undefined;
@@ -361,6 +401,8 @@ async function startSocket(session: UserWaSession): Promise<void> {
         syncFullHistory: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
+        connectTimeoutMs: 30_000,
+        qrTimeout: 45_000,
       });
 
       session.socket = sock;
@@ -373,7 +415,6 @@ async function startSocket(session: UserWaSession): Promise<void> {
         if (session.socket !== sock) return;
 
         if (update.qr) {
-          session.status = 'qr';
           session.error = null;
           void QRCode.toDataURL(update.qr, {
             width: 260,
@@ -381,11 +422,17 @@ async function startSocket(session: UserWaSession): Promise<void> {
             color: { dark: '#0f172a', light: '#ffffff' },
           })
             .then((dataUrl) => {
-              if (session.socket === sock) {
-                session.qrDataUrl = dataUrl;
-              }
+              if (session.socket !== sock) return;
+              session.qrDataUrl = dataUrl;
+              session.status = 'qr';
+              notifyStateWaiters(session);
             })
-            .catch(() => {});
+            .catch(() => {
+              if (session.socket !== sock) return;
+              session.status = 'error';
+              session.error = 'Impossibile generare l’immagine QR Code.';
+              notifyStateWaiters(session);
+            });
         }
 
         if (update.connection === 'connecting') {
@@ -393,6 +440,7 @@ async function startSocket(session: UserWaSession): Promise<void> {
             session.status = 'connecting';
           }
         } else if (update.connection === 'open') {
+          hadOpenConnection = true;
           session.status = 'connected';
           session.qrDataUrl = null;
           session.error = null;
@@ -404,6 +452,7 @@ async function startSocket(session: UserWaSession): Promise<void> {
             name: sock.user?.name || undefined,
             phone,
           };
+          notifyStateWaiters(session);
 
           // Preload participating group names gracefully
           void sock
@@ -426,11 +475,11 @@ async function startSocket(session: UserWaSession): Promise<void> {
           if (session.explicitlyStopped) {
             session.status = 'disconnected';
             session.qrDataUrl = null;
+            notifyStateWaiters(session);
             return;
           }
 
           if (statusCode === DisconnectReason.loggedOut) {
-            session.status = 'disconnected';
             session.qrDataUrl = null;
             session.me = null;
             session.chats.clear();
@@ -441,6 +490,18 @@ async function startSocket(session: UserWaSession): Promise<void> {
             } catch {
               // ignore
             }
+            if (!hadOpenConnection && session.reconnectAttempts < 1) {
+              session.reconnectAttempts += 1;
+              session.status = 'connecting';
+              session.reconnectTimer = setTimeout(() => {
+                void startSocket(session);
+              }, 800);
+              return;
+            }
+            session.status = 'disconnected';
+            session.error =
+              'Sessione WhatsApp scollegata o QR scaduto. Clicca "Collega WhatsApp (QR)" per generare un nuovo codice.';
+            notifyStateWaiters(session);
             return;
           }
 
@@ -453,13 +514,14 @@ async function startSocket(session: UserWaSession): Promise<void> {
             session.status = 'connecting';
             session.reconnectTimer = setTimeout(() => {
               void startSocket(session);
-            }, 1500);
+            }, 1200);
           } else {
             session.status = 'error';
             session.qrDataUrl = null;
             session.error =
               errObj?.message ||
               'Connessione a WhatsApp Web interrotta. Clicca "Rigenera QR" per ricollegarti.';
+            notifyStateWaiters(session);
           }
         }
       });
@@ -546,6 +608,7 @@ async function startSocket(session: UserWaSession): Promise<void> {
       session.qrDataUrl = null;
       session.error =
         err instanceof Error ? err.message : 'Errore inizializzazione gateway WhatsApp Web.';
+      notifyStateWaiters(session);
     } finally {
       session.connectingPromise = null;
     }
@@ -581,8 +644,19 @@ export async function handleWaConnect(
   }
 
   const session = getOrCreateSession(userIdentity);
-  if (forceNewQr) {
+  const stuckConnecting =
+    session.status === 'connecting' &&
+    !session.connectingPromise &&
+    (!session.socket || (session.startedAt > 0 && Date.now() - session.startedAt > 15_000));
+  const brokenQr = session.status === 'qr' && !session.qrDataUrl;
+  const shouldForceRestart = forceNewQr || stuckConnecting || brokenQr;
+
+  if (shouldForceRestart) {
     session.explicitlyStopped = true;
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
     try {
       session.socket?.end(undefined);
     } catch {
@@ -591,17 +665,29 @@ export async function handleWaConnect(
     session.socket = null;
     session.qrDataUrl = null;
     session.me = null;
+    session.error = null;
     session.reconnectAttempts = 0;
-    try {
-      fs.rmSync(session.sessionDir, { recursive: true, force: true });
-      fs.mkdirSync(session.sessionDir, { recursive: true });
-    } catch {
-      // ignore
+    if (forceNewQr) {
+      try {
+        fs.rmSync(session.sessionDir, { recursive: true, force: true });
+        fs.mkdirSync(session.sessionDir, { recursive: true });
+      } catch {
+        // ignore
+      }
     }
   }
 
-  if (session.status === 'disconnected' || session.status === 'error' || forceNewQr) {
+  if (
+    session.status === 'disconnected' ||
+    session.status === 'error' ||
+    shouldForceRestart
+  ) {
     await startSocket(session);
+  }
+
+  // Wait briefly so the QR data URL is already included in the connect response
+  if (session.status === 'connecting' || (session.status === 'qr' && !session.qrDataUrl)) {
+    await waitForSessionReady(session, 4500);
   }
 
   return { status: 200, payload: buildStatusSnapshot(session) };

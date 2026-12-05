@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -53,6 +54,21 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const raw =
+    error instanceof Error
+      ? `${error.name} ${error.message}`
+      : typeof error === 'object' && error !== null && 'code' in error
+      ? `${String((error as { code?: unknown }).code)} ${String((error as { message?: unknown }).message || '')}`
+      : String(error || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('resource-exhausted') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('free daily')
+  );
 }
 
 export function handleFirestoreError(
@@ -135,7 +151,9 @@ export const PRESENCE_META: Record<
 };
 
 const COLLECTION_NAME = 'zeno_presence';
-const STALE_HEARTBEAT_MS = 180_000; // 3 minutes without heartbeat => offline unless on Ferie/Malattia
+const STALE_HEARTBEAT_MS = 300_000; // 5 minutes without heartbeat => offline unless on Ferie/Malattia
+const HEARTBEAT_MIN_WRITE_MS = 120_000; // avoid redundant writes when status hasn't changed
+const PRESENCE_FETCH_CACHE_TTL_MS = 180_000; // cache individual presence lookups for 3 minutes
 
 const PUBLIC_MAIL_DOMAINS = new Set([
   'gmail.com',
@@ -146,6 +164,22 @@ const PUBLIC_MAIL_DOMAINS = new Set([
   'yahoo.com',
   'icloud.com',
 ]);
+
+let firestoreQuotaCooldownUntil = 0;
+
+interface CachedPresenceSync {
+  exists: boolean;
+  status: ZenoPresenceStatus;
+  manualBusy: boolean;
+  inMeeting: boolean;
+  autoAbsenceType: AutoAbsenceType;
+  autoAbsenceUntil: number;
+  lastWriteMs: number;
+  record: ZenoPresenceRecord;
+}
+
+const ownSyncCache = new Map<string, CachedPresenceSync>();
+const presenceLookupCache = new Map<string, { record: ZenoPresenceRecord | null; fetchedAt: number }>();
 
 export function normalizeEmailKey(email: string): string {
   const clean = email.trim().toLowerCase();
@@ -258,31 +292,58 @@ export async function upsertOwnPresence(params: {
 
   const nowMs = Math.floor(Date.now());
   const autoAbsenceUntil = Math.max(0, Math.floor(params.autoAbsenceUntil || 0));
+  const manualBusy = params.isLoggedIn ? Boolean(params.manualBusy) : false;
+  const inMeeting = params.isLoggedIn ? Boolean(params.inMeeting) : false;
   const status = computeOwnEffectiveStatus({
     isLoggedIn: params.isLoggedIn,
-    manualBusy: params.isLoggedIn ? params.manualBusy : false,
-    inMeeting: params.isLoggedIn ? params.inMeeting : false,
+    manualBusy,
+    inMeeting,
     autoAbsenceType: params.autoAbsenceType,
     autoAbsenceUntil,
     nowMs,
   });
+
+  const cached = ownSyncCache.get(emailHash);
+  const stateUnchanged =
+    cached &&
+    cached.status === status &&
+    cached.manualBusy === manualBusy &&
+    cached.inMeeting === inMeeting &&
+    cached.autoAbsenceType === params.autoAbsenceType &&
+    cached.autoAbsenceUntil === autoAbsenceUntil;
+
+  if (
+    stateUnchanged &&
+    params.isLoggedIn &&
+    nowMs - cached.lastWriteMs < HEARTBEAT_MIN_WRITE_MS
+  ) {
+    return cached.record;
+  }
+
+  if (nowMs < firestoreQuotaCooldownUntil) {
+    return cached?.record || null;
+  }
 
   const path = `${COLLECTION_NAME}/${emailHash}`;
   const docRef = doc(db, COLLECTION_NAME, emailHash);
 
   const mutablePayload = {
     status,
-    manualBusy: params.isLoggedIn ? Boolean(params.manualBusy) : false,
+    manualBusy,
     autoAbsenceType: params.autoAbsenceType,
     autoAbsenceUntil,
-    inMeeting: params.isLoggedIn ? Boolean(params.inMeeting) : false,
+    inMeeting,
     lastSeenMs: params.isLoggedIn ? nowMs : 0,
     updatedAt: serverTimestamp(),
   };
 
+  let docExists = cached?.exists ?? false;
   try {
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
+    if (!cached) {
+      const existingSnap = await getDoc(docRef);
+      docExists = existingSnap.exists();
+    }
+    if (docExists) {
       await updateDoc(docRef, mutablePayload);
     } else {
       await setDoc(docRef, {
@@ -292,22 +353,44 @@ export async function upsertOwnPresence(params: {
         ...mutablePayload,
         createdAt: serverTimestamp(),
       });
+      docExists = true;
     }
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
+      return cached?.record || null;
+    }
+    // If cached exists check was stale (doc removed externally), fallback to setDoc once
+    if (docExists) {
+      ownSyncCache.delete(emailHash);
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 
-  return {
+  const record: ZenoPresenceRecord = {
     ownerUid: user.uid,
     emailHash,
     domain,
     status,
-    manualBusy: mutablePayload.manualBusy,
-    autoAbsenceType: mutablePayload.autoAbsenceType,
+    manualBusy,
+    autoAbsenceType: params.autoAbsenceType,
     autoAbsenceUntil,
-    inMeeting: mutablePayload.inMeeting,
+    inMeeting,
     lastSeenMs: mutablePayload.lastSeenMs,
   };
+
+  ownSyncCache.set(emailHash, {
+    exists: docExists,
+    status,
+    manualBusy,
+    inMeeting,
+    autoAbsenceType: params.autoAbsenceType,
+    autoAbsenceUntil,
+    lastWriteMs: nowMs,
+    record,
+  });
+
+  return record;
 }
 
 export async function setOwnOfflineOnLogout(params: {
@@ -336,7 +419,11 @@ export function subscribeDomainPresence(
     return () => {};
   }
 
-  const q = query(collection(db, COLLECTION_NAME), where('domain', '==', domain));
+  const q = query(
+    collection(db, COLLECTION_NAME),
+    where('domain', '==', domain),
+    limit(100)
+  );
   return onSnapshot(
     q,
     (snapshot) => {
@@ -350,6 +437,10 @@ export function subscribeDomainPresence(
       onRecords(next);
     },
     (error) => {
+      if (isFirestoreQuotaError(error)) {
+        firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, COLLECTION_NAME);
       } catch (wrapped) {
@@ -365,26 +456,51 @@ export async function fetchPresenceForEmails(
   emails: string[]
 ): Promise<Record<string, ZenoPresenceRecord>> {
   if (!auth.currentUser || !auth.currentUser.emailVerified) return {};
+
+  const now = Date.now();
   const uniqueClean = Array.from(
     new Set(
       emails
         .map((e) => normalizeEmailKey(e))
         .filter((e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply'))
     )
-  ).slice(0, 40);
+  ).slice(0, 25);
 
   const results: Record<string, ZenoPresenceRecord> = {};
+  const toFetch: { hash: string }[] = [];
+
+  for (const email of uniqueClean) {
+    const hash = await emailToPresenceId(email);
+    if (!hash) continue;
+    const cached = presenceLookupCache.get(hash);
+    if (cached && now - cached.fetchedAt < PRESENCE_FETCH_CACHE_TTL_MS) {
+      if (cached.record) {
+        results[hash] = cached.record;
+      }
+      continue;
+    }
+    toFetch.push({ hash });
+  }
+
+  if (toFetch.length === 0 || now < firestoreQuotaCooldownUntil) {
+    return results;
+  }
+
   await Promise.all(
-    uniqueClean.map(async (email) => {
-      const hash = await emailToPresenceId(email);
-      if (!hash) return;
+    toFetch.map(async ({ hash }) => {
       const path = `${COLLECTION_NAME}/${hash}`;
       try {
         const snap = await getDoc(doc(db, COLLECTION_NAME, hash));
-        if (snap.exists()) {
-          results[hash] = snap.data() as ZenoPresenceRecord;
+        const record = snap.exists() ? (snap.data() as ZenoPresenceRecord) : null;
+        presenceLookupCache.set(hash, { record, fetchedAt: Date.now() });
+        if (record) {
+          results[hash] = record;
         }
       } catch (error) {
+        if (isFirestoreQuotaError(error)) {
+          firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
+          return;
+        }
         try {
           handleFirestoreError(error, OperationType.GET, path);
         } catch {

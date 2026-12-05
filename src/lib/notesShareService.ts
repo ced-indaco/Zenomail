@@ -17,6 +17,7 @@ import { auth, db } from './workspaceAuth';
 import {
   emailToPresenceId,
   handleFirestoreError,
+  isFirestoreQuotaError,
   normalizeEmailKey,
   OperationType,
 } from './presenceService';
@@ -321,6 +322,12 @@ export function subscribeSharedNotes(params: {
         emit();
       },
       (err) => {
+        if (isFirestoreQuotaError(err)) {
+          params.onError?.(
+            new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
+          );
+          return;
+        }
         try {
           handleFirestoreError(err, OperationType.LIST, COLLECTION_NAME);
         } catch (wrapped) {
@@ -351,6 +358,12 @@ export function subscribeSharedNotes(params: {
         emit();
       },
       (err) => {
+        if (isFirestoreQuotaError(err)) {
+          params.onError?.(
+            new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
+          );
+          return;
+        }
         try {
           handleFirestoreError(err, OperationType.LIST, COLLECTION_NAME);
         } catch (wrapped) {

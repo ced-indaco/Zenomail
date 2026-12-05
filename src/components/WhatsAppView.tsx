@@ -244,6 +244,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       try {
         const res = await fetch(apiUrl('/api/whatsapp/connect'), {
           method: 'POST',
+          cache: 'no-store',
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -300,6 +301,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     if (!token) return;
     try {
       const res = await fetch(apiUrl('/api/whatsapp/status'), {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.status === 401) {
@@ -354,6 +356,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       if (!quiet) setLoadingMsgs(true);
       try {
         const res = await fetch(apiUrl(`/api/whatsapp/messages?jid=${encodeURIComponent(jid)}`), {
+          cache: 'no-store',
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.status === 401) {
@@ -381,8 +384,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   useEffect(() => {
     if (!gatewaySupported) return;
     const intervalMs =
-      waState.status === 'qr' || waState.status === 'connecting'
-        ? 2000
+      connecting || waState.status === 'qr' || waState.status === 'connecting'
+        ? 1500
         : waState.status === 'connected'
         ? 3500
         : 0;
@@ -396,7 +399,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     }, intervalMs);
 
     return () => window.clearInterval(timer);
-  }, [gatewaySupported, waState.status, activeJid, fetchStatus, fetchMessages]);
+  }, [gatewaySupported, connecting, waState.status, activeJid, fetchStatus, fetchMessages]);
 
   useEffect(() => {
     if (waState.status === 'connected' && activeJid) {
@@ -627,7 +630,14 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
             <button
               type="button"
               disabled={connecting}
-              onClick={() => void handleConnect(waState.status === 'qr')}
+              onClick={() =>
+                void handleConnect(
+                  waState.status === 'qr' ||
+                    waState.status === 'error' ||
+                    waState.status === 'connecting' ||
+                    (waState.status === 'disconnected' && !waState.hasSavedSession)
+                )
+              }
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
             >
               {connecting ? (
@@ -1025,7 +1035,9 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                           alt="QR Code WhatsApp Web"
                           className="h-48 w-48 rounded-lg bg-white p-1.5 shadow-xs"
                         />
-                      ) : waState.status === 'connecting' || connecting ? (
+                      ) : waState.status === 'connecting' ||
+                        connecting ||
+                        (waState.status === 'qr' && !waState.qrDataUrl) ? (
                         <div className="flex h-48 w-48 flex-col items-center justify-center gap-2 text-slate-500">
                           <Loader2 className="h-8 w-8 animate-spin text-emerald-600" />
                           <span className="text-xs font-medium">Generazione QR WhatsApp...</span>
@@ -1071,7 +1083,14 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                         <button
                           type="button"
                           disabled={connecting}
-                          onClick={() => void handleConnect(waState.status === 'error')}
+                          onClick={() =>
+                            void handleConnect(
+                              waState.status === 'qr' ||
+                                waState.status === 'error' ||
+                                waState.status === 'connecting' ||
+                                (waState.status === 'disconnected' && !waState.hasSavedSession)
+                            )
+                          }
                           className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
                         >
                           {connecting ? (
