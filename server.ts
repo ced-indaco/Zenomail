@@ -58,12 +58,20 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    } else if (req.path === '/health' && req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
     }
     next();
+  });
+
+  app.get('/api/whatsapp/health', (_req, res) => {
+    res.status(200).json({ ok: true, service: 'zeno-whatsapp-gateway' });
   });
 
   app.post('/api/gemini', async (req, res) => {

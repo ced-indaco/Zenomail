@@ -112,8 +112,65 @@ function normalizeGatewayBaseUrl(raw: string): string | null {
   }
 }
 
-const DEFAULT_WA_GATEWAY_URL =
-  'https://ais-pre-uirgyjmpwyi6273xyeowq3-607454618542.europe-west3.run.app';
+function isEphemeralAiStudioHost(urlOrOrigin: string): boolean {
+  if (!urlOrOrigin) return false;
+  try {
+    const host = new URL(urlOrOrigin).hostname;
+    return /^ais-(dev|pre)-/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+function readCustomGatewayUrl(): string {
+  const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
+  try {
+    const rawSaved = localStorage.getItem('zeno_wa_gateway_url') || '';
+    const saved = normalizeGatewayBaseUrl(rawSaved) || '';
+    if (saved && isEphemeralAiStudioHost(saved)) {
+      localStorage.removeItem('zeno_wa_gateway_url');
+      return envUrl && !isEphemeralAiStudioHost(envUrl) ? envUrl : '';
+    }
+    if (saved) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return envUrl && !isEphemeralAiStudioHost(envUrl) ? envUrl : '';
+}
+
+function isNetworkFetchError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /load failed|failed to fetch|networkerror|network request failed/i.test(msg);
+}
+
+function formatGatewayError(err: unknown, fallback: string): string {
+  if (isNetworkFetchError(err)) {
+    return 'Server WhatsApp Node.js non raggiungibile da questo browser.';
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+async function probeGatewayHealth(baseUrl: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(`${baseUrl}/api/whatsapp/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return false;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return false;
+    const data = (await res.json()) as { ok?: boolean; service?: string };
+    return Boolean(data?.ok) && data?.service === 'zeno-whatsapp-gateway';
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
 
 function isNodeHostRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -139,23 +196,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     [contacts]
   );
 
-  // Embedded WhatsApp Web gateway state: always prefer same-origin Node server first
-  const configuredExternalGateway = useMemo(() => {
-    const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '');
-    return envUrl || DEFAULT_WA_GATEWAY_URL;
-  }, []);
-
   const [gatewayBase, setGatewayBase] = useState<string>('');
-  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(() => {
-    try {
-      const saved = normalizeGatewayBaseUrl(localStorage.getItem('zeno_wa_gateway_url') || '') || '';
-      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
-      return saved || envUrl || DEFAULT_WA_GATEWAY_URL;
-    } catch {
-      return DEFAULT_WA_GATEWAY_URL;
-    }
-  });
-  const [gatewaySupported, setGatewaySupported] = useState<boolean>(true);
+  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(() => readCustomGatewayUrl());
+  const [gatewaySupported, setGatewaySupported] = useState<boolean>(false);
+  const [checkingGateway, setCheckingGateway] = useState<boolean>(true);
+  const [savingGatewayUrl, setSavingGatewayUrl] = useState<boolean>(false);
   const [waState, setWaState] = useState<WaStatusSnapshot>({
     status: 'disconnected',
     qrDataUrl: null,
@@ -188,31 +233,47 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const autoConnectAttemptedRef = useRef(false);
-  const autoFallbackAttemptedRef = useRef(false);
 
-  const tryFallbackOrMarkUnsupported = useCallback(() => {
-    let customCandidate = '';
+  const detectGateway = useCallback(async (notifyOnFail = false): Promise<boolean> => {
+    setCheckingGateway(true);
     try {
-      const saved = normalizeGatewayBaseUrl(localStorage.getItem('zeno_wa_gateway_url') || '') || '';
-      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
-      customCandidate = saved || envUrl || '';
-    } catch {
-      // ignore
-    }
-    const candidate = customCandidate || configuredExternalGateway;
-    const sameAsCurrentOrigin =
-      typeof window !== 'undefined' && candidate === window.location.origin;
+      const sameOriginOk = await probeGatewayHealth('');
+      if (sameOriginOk) {
+        try {
+          localStorage.removeItem('zeno_wa_gateway_url');
+        } catch {
+          // ignore
+        }
+        setGatewayBase('');
+        setGatewaySupported(true);
+        return true;
+      }
 
-    if (!gatewayBase && !autoFallbackAttemptedRef.current && candidate && !sameAsCurrentOrigin) {
-      autoFallbackAttemptedRef.current = true;
-      autoConnectAttemptedRef.current = false;
-      setGatewayBase(candidate);
-      setGatewayUrlDraft(candidate);
-      setGatewaySupported(true);
-      return;
+      const customUrl = readCustomGatewayUrl();
+      const sameAsOrigin =
+        typeof window !== 'undefined' && customUrl === window.location.origin;
+      if (customUrl && !sameAsOrigin) {
+        const externalOk = await probeGatewayHealth(customUrl);
+        if (externalOk) {
+          setGatewayBase(customUrl);
+          setGatewaySupported(true);
+          return true;
+        }
+      }
+
+      setGatewayBase('');
+      setGatewaySupported(false);
+      if (notifyOnFail) {
+        onNotify(
+          'Backend Node.js WhatsApp non attivo su questo dominio.',
+          'error'
+        );
+      }
+      return false;
+    } finally {
+      setCheckingGateway(false);
     }
-    setGatewaySupported(false);
-  }, [gatewayBase, configuredExternalGateway]);
+  }, [onNotify]);
 
   const apiUrl = useCallback(
     (path: string) => `${gatewayBase ? gatewayBase : ''}${path}`,
@@ -255,13 +316,9 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
           onAuthExpired();
           return;
         }
-        if (res.status === 404 || res.status === 405) {
-          tryFallbackOrMarkUnsupported();
-          return;
-        }
         const contentType = res.headers.get('content-type') || '';
-        if (!contentType.includes('application/json')) {
-          tryFallbackOrMarkUnsupported();
+        if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+          setGatewaySupported(false);
           return;
         }
         const data = (await res.json()) as WaStatusSnapshot & { error?: string };
@@ -275,18 +332,19 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
           setWaState((prev) => ({
             ...prev,
             status: 'error',
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Errore temporaneo nel contattare il server WhatsApp integrato.',
+            error: formatGatewayError(
+              err,
+              'Errore temporaneo nel contattare il server WhatsApp integrato.'
+            ),
           }));
-        } else if (!forceNewQr && gatewayBase) {
+        } else if (isNetworkFetchError(err)) {
           setGatewaySupported(false);
-        } else if (!gatewayBase && !autoFallbackAttemptedRef.current) {
-          tryFallbackOrMarkUnsupported();
+          if (forceNewQr) {
+            onNotify('Server WhatsApp Node.js non raggiungibile da questo browser.', 'error');
+          }
         } else {
           onNotify(
-            err instanceof Error ? err.message : 'Errore connessione WhatsApp Web.',
+            formatGatewayError(err, 'Errore connessione WhatsApp Web.'),
             'error'
           );
         }
@@ -294,11 +352,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         setConnecting(false);
       }
     },
-    [token, apiUrl, gatewayBase, onAuthExpired, onNotify, tryFallbackOrMarkUnsupported]
+    [token, apiUrl, gatewayBase, onAuthExpired, onNotify]
   );
 
   const fetchStatus = useCallback(async () => {
-    if (!token) return;
+    if (!token || !gatewaySupported) return;
     try {
       const res = await fetch(apiUrl('/api/whatsapp/status'), {
         cache: 'no-store',
@@ -308,24 +366,13 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         onAuthExpired();
         return;
       }
-      if (res.status === 404 || res.status === 405) {
-        tryFallbackOrMarkUnsupported();
-        return;
-      }
       const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        tryFallbackOrMarkUnsupported();
+      if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+        setGatewaySupported(false);
         return;
       }
       const data = (await res.json()) as WaStatusSnapshot & { error?: string };
       if (res.ok) {
-        if (!gatewayBase) {
-          try {
-            localStorage.removeItem('zeno_wa_gateway_url');
-          } catch {
-            // ignore
-          }
-        }
         setGatewaySupported(true);
         setWaState(data);
         if (data.status === 'connected' && !activeJid && data.chats.length > 0) {
@@ -342,13 +389,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     } catch {
       if (!gatewayBase && isNodeHostRuntime()) {
         setGatewaySupported(true);
-      } else if (gatewayBase) {
-        setGatewaySupported(false);
       } else {
-        tryFallbackOrMarkUnsupported();
+        setGatewaySupported(false);
       }
     }
-  }, [token, apiUrl, gatewayBase, activeJid, onAuthExpired, handleConnect, tryFallbackOrMarkUnsupported]);
+  }, [token, gatewaySupported, apiUrl, gatewayBase, activeJid, onAuthExpired, handleConnect]);
 
   const fetchMessages = useCallback(
     async (jid: string, quiet = false) => {
@@ -377,8 +422,14 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   );
 
   useEffect(() => {
-    void fetchStatus();
-  }, [fetchStatus]);
+    void detectGateway(false);
+  }, [detectGateway]);
+
+  useEffect(() => {
+    if (gatewaySupported && !checkingGateway) {
+      void fetchStatus();
+    }
+  }, [gatewaySupported, checkingGateway, fetchStatus]);
 
   // Poll status faster while pairing QR, calmly while connected
   useEffect(() => {
@@ -437,7 +488,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       onNotify('Sessione WhatsApp Web scollegata.', 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Errore durante la disconnessione.',
+        formatGatewayError(err, 'Errore durante la disconnessione.'),
         'error'
       );
     } finally {
@@ -445,42 +496,66 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     }
   };
 
-  const handleSaveGatewayUrl = () => {
+  const handleSaveGatewayUrl = async () => {
     const normalized = normalizeGatewayBaseUrl(gatewayUrlDraft);
     if (normalized === null) {
       onNotify(
-        'Inserisci un URL HTTPS valido del server Node Zeno (es. https://...run.app) oppure lascia vuoto.',
+        'Inserisci un URL HTTPS valido del server Node Zeno oppure lascia vuoto.',
         'error'
       );
       return;
     }
-    try {
-      if (normalized) {
-        localStorage.setItem('zeno_wa_gateway_url', normalized);
-      } else {
-        localStorage.removeItem('zeno_wa_gateway_url');
-      }
-    } catch {
-      // ignore storage errors
+    if (normalized && isEphemeralAiStudioHost(normalized)) {
+      onNotify(
+        'Gli indirizzi temporanei di AI Studio (ais-pre / ais-dev) non possono essere usati come server esterno da un altro dominio.',
+        'error'
+      );
+      return;
     }
-    autoConnectAttemptedRef.current = false;
-    setGatewayUrlDraft(normalized);
-    setGatewayBase(normalized);
-    setGatewaySupported(true);
-    onNotify(
-      normalized
-        ? 'Indirizzo server WhatsApp salvato. Tentativo di connessione in corso...'
-        : 'Ripristinato il server locale integrato.',
-      'success'
-    );
+
+    setSavingGatewayUrl(true);
+    try {
+      const target = normalized || '';
+      const healthy = await probeGatewayHealth(target);
+      if (!healthy) {
+        onNotify(
+          normalized
+            ? 'Server Node Zeno non raggiungibile da questo browser (verifica che sia avviato e accessibile in HTTPS).'
+            : 'Nessun backend Node.js attivo su questo indirizzo.',
+          'error'
+        );
+        return;
+      }
+      try {
+        if (normalized) {
+          localStorage.setItem('zeno_wa_gateway_url', normalized);
+        } else {
+          localStorage.removeItem('zeno_wa_gateway_url');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      autoConnectAttemptedRef.current = false;
+      setGatewayUrlDraft(normalized);
+      setGatewayBase(normalized);
+      setGatewaySupported(true);
+      onNotify(
+        normalized
+          ? 'Server Node Zeno collegato con successo!'
+          : 'Server locale integrato ripristinato.',
+        'success'
+      );
+    } finally {
+      setSavingGatewayUrl(false);
+    }
   };
 
-  const handleRetryGateway = () => {
+  const handleRetryGateway = async () => {
     autoConnectAttemptedRef.current = false;
-    autoFallbackAttemptedRef.current = false;
-    setGatewayBase('');
-    setGatewaySupported(true);
-    void handleConnect(false);
+    const ok = await detectGateway(true);
+    if (ok) {
+      void handleConnect(false);
+    }
   };
 
   const handleSendEmbedded = async () => {
@@ -515,7 +590,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       );
       void fetchStatus();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Invio WhatsApp fallito.', 'error');
+      onNotify(formatGatewayError(err, 'Invio WhatsApp fallito.'), 'error');
     } finally {
       setSending(false);
     }
@@ -1026,7 +1101,12 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
             <div className="mx-auto max-w-2xl space-y-5">
               {/* Embedded QR Code Pairing Card */}
               <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                {gatewaySupported ? (
+                {checkingGateway ? (
+                  <div className="flex items-center gap-3 py-4 text-xs text-slate-500 dark:text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+                    <span>Verifica disponibilità server WhatsApp Web...</span>
+                  </div>
+                ) : gatewaySupported ? (
                   <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
                     <div className="flex shrink-0 flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
                       {waState.status === 'qr' && waState.qrDataUrl ? (
@@ -1114,31 +1194,31 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                           WhatsApp Web con QR richiede il server Node.js di Zeno
                         </p>
                         <p className="mt-1">
-                          Su questo indirizzo statico non è attivo il backend persistente per la
-                          scansione del QR Code. Apri Zeno dal server Node integrato qui sotto oppure
-                          usa l’invio rapido tramite rubrica in questa pagina.
+                          Su questo hosting statico non è attivo un server Node.js persistente per
+                          mantenere la sessione QR di WhatsApp Web. Puoi usare{' '}
+                          <strong>WhatsApp Web esterno</strong> oppure l’invio rapido tramite
+                          rubrica qui sotto.
                         </p>
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5">
                       <a
-                        href={configuredExternalGateway}
+                        href="https://web.whatsapp.com"
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
                       >
-                        <QrCode className="h-3.5 w-3.5" />
-                        <span>Apri Zeno sul server Node (con QR)</span>
                         <ExternalLink className="h-3.5 w-3.5" />
+                        <span>Apri WhatsApp Web esterno</span>
                       </a>
                       <button
                         type="button"
-                        onClick={handleRetryGateway}
-                        disabled={connecting}
+                        onClick={() => void handleRetryGateway()}
+                        disabled={connecting || checkingGateway}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                       >
-                        {connecting ? (
+                        {connecting || checkingGateway ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <RefreshCw className="h-3.5 w-3.5" />
@@ -1149,23 +1229,32 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
                     <details className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-950">
                       <summary className="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
-                        Configurazione server Node personalizzato (opzionale)
+                        Collega server Node.js esterno (opzionale)
                       </summary>
-                      <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        Se hai pubblicato Zeno con <code>npm start</code> su Cloud Run, Railway,
+                        Render o VPS, incolla qui il suo URL HTTPS:
+                      </p>
+                      <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
                         <input
                           type="url"
                           value={gatewayUrlDraft}
                           onChange={(e) => setGatewayUrlDraft(e.target.value)}
-                          placeholder={configuredExternalGateway}
+                          placeholder="https://server-zeno.tuodominio.it"
                           className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                         />
                         <button
                           type="button"
-                          onClick={handleSaveGatewayUrl}
-                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-700"
+                          disabled={savingGatewayUrl}
+                          onClick={() => void handleSaveGatewayUrl()}
+                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-700"
                         >
-                          <QrCode className="h-3.5 w-3.5" />
-                          Collega URL
+                          {savingGatewayUrl ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <QrCode className="h-3.5 w-3.5" />
+                          )}
+                          {savingGatewayUrl ? 'Verifica...' : 'Collega URL'}
                         </button>
                       </div>
                     </details>
