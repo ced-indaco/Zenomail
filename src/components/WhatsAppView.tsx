@@ -115,6 +115,17 @@ function normalizeGatewayBaseUrl(raw: string): string | null {
 const DEFAULT_WA_GATEWAY_URL =
   'https://ais-pre-uirgyjmpwyi6273xyeowq3-607454618542.europe-west3.run.app';
 
+function isNodeHostRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    /^ais-(dev|pre)-/i.test(host) ||
+    host.endsWith('.run.app')
+  );
+}
+
 export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   token,
   contacts,
@@ -128,24 +139,22 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     [contacts]
   );
 
-  // Embedded WhatsApp Web gateway state
+  // Embedded WhatsApp Web gateway state: always prefer same-origin Node server first
   const configuredExternalGateway = useMemo(() => {
     const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '');
     return envUrl || DEFAULT_WA_GATEWAY_URL;
   }, []);
 
-  const [gatewayBase, setGatewayBase] = useState<string>(() => {
+  const [gatewayBase, setGatewayBase] = useState<string>('');
+  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(() => {
     try {
-      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
       const saved = normalizeGatewayBaseUrl(localStorage.getItem('zeno_wa_gateway_url') || '') || '';
-      return saved || envUrl || '';
+      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
+      return saved || envUrl || DEFAULT_WA_GATEWAY_URL;
     } catch {
-      return '';
+      return DEFAULT_WA_GATEWAY_URL;
     }
   });
-  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(
-    () => gatewayBase || configuredExternalGateway
-  );
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(true);
   const [waState, setWaState] = useState<WaStatusSnapshot>({
     status: 'disconnected',
@@ -182,11 +191,23 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const autoFallbackAttemptedRef = useRef(false);
 
   const tryFallbackOrMarkUnsupported = useCallback(() => {
-    if (!gatewayBase && !autoFallbackAttemptedRef.current && configuredExternalGateway) {
+    let customCandidate = '';
+    try {
+      const saved = normalizeGatewayBaseUrl(localStorage.getItem('zeno_wa_gateway_url') || '') || '';
+      const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
+      customCandidate = saved || envUrl || '';
+    } catch {
+      // ignore
+    }
+    const candidate = customCandidate || configuredExternalGateway;
+    const sameAsCurrentOrigin =
+      typeof window !== 'undefined' && candidate === window.location.origin;
+
+    if (!gatewayBase && !autoFallbackAttemptedRef.current && candidate && !sameAsCurrentOrigin) {
       autoFallbackAttemptedRef.current = true;
       autoConnectAttemptedRef.current = false;
-      setGatewayBase(configuredExternalGateway);
-      setGatewayUrlDraft(configuredExternalGateway);
+      setGatewayBase(candidate);
+      setGatewayUrlDraft(candidate);
       setGatewaySupported(true);
       return;
     }
@@ -249,7 +270,16 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         setGatewaySupported(true);
         setWaState(data);
       } catch (err) {
-        if (!forceNewQr && gatewayBase) {
+        if (!gatewayBase && isNodeHostRuntime()) {
+          setWaState((prev) => ({
+            ...prev,
+            status: 'error',
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Errore temporaneo nel contattare il server WhatsApp integrato.',
+          }));
+        } else if (!forceNewQr && gatewayBase) {
           setGatewaySupported(false);
         } else if (!gatewayBase && !autoFallbackAttemptedRef.current) {
           tryFallbackOrMarkUnsupported();
@@ -287,6 +317,13 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       }
       const data = (await res.json()) as WaStatusSnapshot & { error?: string };
       if (res.ok) {
+        if (!gatewayBase) {
+          try {
+            localStorage.removeItem('zeno_wa_gateway_url');
+          } catch {
+            // ignore
+          }
+        }
         setGatewaySupported(true);
         setWaState(data);
         if (data.status === 'connected' && !activeJid && data.chats.length > 0) {
@@ -301,7 +338,9 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         }
       }
     } catch {
-      if (gatewayBase) {
+      if (!gatewayBase && isNodeHostRuntime()) {
+        setGatewaySupported(true);
+      } else if (gatewayBase) {
         setGatewaySupported(false);
       } else {
         tryFallbackOrMarkUnsupported();
@@ -435,6 +474,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   const handleRetryGateway = () => {
     autoConnectAttemptedRef.current = false;
+    autoFallbackAttemptedRef.current = false;
+    setGatewayBase('');
     setGatewaySupported(true);
     void handleConnect(false);
   };
@@ -1051,50 +1092,64 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                       <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
                       <div className="min-w-0 flex-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                         <p className="font-semibold text-slate-900 dark:text-white">
-                          Server WhatsApp QR non raggiungibile su questo indirizzo
+                          WhatsApp Web con QR richiede il server Node.js di Zeno
                         </p>
                         <p className="mt-1">
-                          La scansione QR di WhatsApp Web gira sul server Node.js di Zeno. L’URL
-                          predefinito ({DEFAULT_WA_GATEWAY_URL}) è già precompilato qui sotto per tutti
-                          gli utenti; se apri da un dominio statico (es. Vercel) e il browser blocca la
-                          chiamata al servizio Cloud Run, verifica di aver effettuato l’accesso o usa un
-                          server Node pubblico dedicato.
+                          Su questo indirizzo statico non è attivo il backend persistente per la
+                          scansione del QR Code. Apri Zeno dal server Node integrato qui sotto oppure
+                          usa l’invio rapido tramite rubrica in questa pagina.
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:flex-row sm:items-center dark:border-slate-700 dark:bg-slate-950">
-                      <input
-                        type="url"
-                        value={gatewayUrlDraft}
-                        onChange={(e) => setGatewayUrlDraft(e.target.value)}
-                        placeholder={DEFAULT_WA_GATEWAY_URL}
-                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                      />
-                      <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <a
+                        href={configuredExternalGateway}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        <span>Apri Zeno sul server Node (con QR)</span>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={handleRetryGateway}
+                        disabled={connecting}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        {connecting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        Riprova connessione
+                      </button>
+                    </div>
+
+                    <details className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-950">
+                      <summary className="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
+                        Configurazione server Node personalizzato (opzionale)
+                      </summary>
+                      <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                        <input
+                          type="url"
+                          value={gatewayUrlDraft}
+                          onChange={(e) => setGatewayUrlDraft(e.target.value)}
+                          placeholder={configuredExternalGateway}
+                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
                         <button
                           type="button"
                           onClick={handleSaveGatewayUrl}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-700"
                         >
                           <QrCode className="h-3.5 w-3.5" />
-                          Collega Server QR
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleRetryGateway}
-                          disabled={connecting}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                        >
-                          {connecting ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <RefreshCw className="h-3.5 w-3.5" />
-                          )}
-                          Riprova
+                          Collega URL
                         </button>
                       </div>
-                    </div>
+                    </details>
                   </div>
                 )}
               </div>

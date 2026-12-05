@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Archive,
+  ChevronDown,
   FileText,
+  Folder,
+  FolderInput,
   Inbox,
   Loader2,
   Mail,
@@ -18,10 +22,14 @@ import {
 import {
   extractGroupInfoFromMessage,
   getThread,
+  GmailLabel,
   isMessageRealGroupThread,
+  listLabels,
   listThreads,
+  modifyThreadLabels,
   ParsedMessage,
   ThreadSummary,
+  trashThread,
   WorkspaceAuthError,
 } from '../lib/gmailApi';
 import {
@@ -56,6 +64,7 @@ interface GroupsViewProps {
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  onMailMutated?: () => void;
   refreshTrigger: number;
 }
 
@@ -80,6 +89,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   presenceByEmail,
   onAuthExpired,
   onNotify,
+  onMailMutated,
   refreshTrigger,
 }) => {
   const [workspaceGroups, setWorkspaceGroups] = useState<WorkspaceGroupMembership[]>([]);
@@ -98,6 +108,9 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   const [loadingThreadDetail, setLoadingThreadDetail] = useState(false);
   const [cidMapsByMsgId, setCidMapsByMsgId] = useState<Record<string, Record<string, string>>>({});
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [userFolders, setUserFolders] = useState<GmailLabel[]>([]);
+  const [moveMenuOpen, setMoveMenuOpen] = useState(false);
+  const [movingThread, setMovingThread] = useState(false);
 
   const loadGroupsList = useCallback(async () => {
     setLoadingGroups(true);
@@ -159,6 +172,25 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   useEffect(() => {
     void loadGroupsList();
   }, [loadGroupsList, refreshTrigger]);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    void listLabels(token)
+      .then((all) => {
+        if (!active) return;
+        const folders = all
+          .filter((l) => l.type === 'user' && !l.name.startsWith('Tag/'))
+          .sort((a, b) => a.name.localeCompare(b.name, 'it'));
+        setUserFolders(folders);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, refreshTrigger]);
 
   const mergedGroups = useMemo<MergedWorkspaceGroup[]>(() => {
     const map = new Map<string, MergedWorkspaceGroup>();
@@ -382,6 +414,39 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       onNotify(err instanceof Error ? err.message : 'Errore esportazione PDF.', 'error');
     } finally {
       setExportingPdf(false);
+    }
+  };
+
+  const handleMoveSelectedThreadToFolder = async (
+    target: { id: string; label: string }
+  ) => {
+    if (!selectedThread || movingThread) return;
+    setMoveMenuOpen(false);
+    setMovingThread(true);
+    const tid = selectedThread.id;
+    try {
+      if (target.id === 'TRASH') {
+        await trashThread(token, tid);
+        setThreads((prev) => prev.filter((t) => t.id !== tid));
+        setSelectedThread(null);
+      } else if (target.id === 'ARCHIVE') {
+        await modifyThreadLabels(token, tid, [], ['INBOX']);
+      } else if (target.id === 'INBOX') {
+        await modifyThreadLabels(token, tid, ['INBOX'], ['SPAM', 'TRASH']);
+      } else {
+        await modifyThreadLabels(token, tid, [target.id], ['INBOX']);
+      }
+      onNotify(`Discussione spostata in "${target.label}".`, 'success');
+      onMailMutated?.();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile spostare la discussione.',
+          'error'
+        );
+    } finally {
+      setMovingThread(false);
     }
   };
 
@@ -698,6 +763,84 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <button
+                      type="button"
+                      disabled={movingThread}
+                      onClick={() => setMoveMenuOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      {movingThread ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                      ) : (
+                        <FolderInput className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      )}
+                      <span>Sposta in cartella</span>
+                      <ChevronDown className="h-3 w-3" />
+                    </button>
+                    {moveMenuOpen && (
+                      <div className="zeno-scroll absolute right-0 top-9 z-30 max-h-72 w-56 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleMoveSelectedThreadToFolder({
+                              id: 'INBOX',
+                              label: 'Posta in arrivo',
+                            })
+                          }
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <Inbox className="h-3.5 w-3.5 text-[#0F6CBD]" />
+                          <span>Posta in arrivo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleMoveSelectedThreadToFolder({
+                              id: 'ARCHIVE',
+                              label: 'Archivio',
+                            })
+                          }
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <Archive className="h-3.5 w-3.5 text-emerald-600" />
+                          <span>Archivio</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleMoveSelectedThreadToFolder({
+                              id: 'TRASH',
+                              label: 'Posta eliminata',
+                            })
+                          }
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Posta eliminata</span>
+                        </button>
+                        {userFolders.length > 0 && (
+                          <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+                        )}
+                        {userFolders.map((lbl) => (
+                          <button
+                            key={lbl.id}
+                            type="button"
+                            onClick={() =>
+                              void handleMoveSelectedThreadToFolder({
+                                id: lbl.id,
+                                label: lbl.name,
+                              })
+                            }
+                            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            <Folder className="h-3.5 w-3.5 text-slate-400" />
+                            <span className="truncate">{lbl.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => void handlePrint()}

@@ -17,6 +17,8 @@ import {
   Link2,
   List,
   Loader2,
+  Mail,
+  MessagesSquare,
   Palette,
   PanelBottom,
   PanelRight,
@@ -898,6 +900,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })}
               </div>
+            </div>
+          </div>
+
+          {/* Raggruppamento messaggi (Conversazioni vs Senza conversazioni) */}
+          <div>
+            <label className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Visualizzazione elenco email
+            </label>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Scegli se raggruppare i messaggi con lo stesso oggetto in conversazioni oppure mostrare ogni email singolarmente.
+            </p>
+            <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ mailConversationView: true })}
+                className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                  preferences.mailConversationView !== false
+                    ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <MessagesSquare className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <p className="text-xs font-semibold">Conversazioni (raggruppate)</p>
+                  <p className="mt-0.5 text-[11px] opacity-80">
+                    Le risposte sullo stesso oggetto sono raggruppate insieme.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ mailConversationView: false })}
+                className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                  preferences.mailConversationView === false
+                    ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Mail className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <p className="text-xs font-semibold">Senza conversazioni (messaggi singoli)</p>
+                  <p className="mt-0.5 text-[11px] opacity-80">
+                    Ogni email ricevuta o inviata appare come voce separata.
+                  </p>
+                </div>
+              </button>
             </div>
           </div>
 

@@ -108,6 +108,101 @@ async function startServer() {
     res.status(result.status).json(result.payload);
   });
 
+  // Temporary file staging for reliable browser drag-out (.EML / .MSG) exports
+  interface StagedExportEntry {
+    data: Buffer;
+    filename: string;
+    contentType: string;
+    expiresAt: number;
+  }
+  const stagedExports = new Map<string, StagedExportEntry>();
+  const EXPORT_TTL_MS = 10 * 60_000;
+  const MAX_STAGED_EXPORTS = 40;
+
+  const pruneStagedExports = () => {
+    const now = Date.now();
+    for (const [k, v] of stagedExports.entries()) {
+      if (v.expiresAt <= now) {
+        stagedExports.delete(k);
+      }
+    }
+    while (stagedExports.size > MAX_STAGED_EXPORTS) {
+      const oldestKey = stagedExports.keys().next().value;
+      if (!oldestKey) break;
+      stagedExports.delete(oldestKey);
+    }
+  };
+
+  app.post('/api/export-temp', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    if (!authHeader.startsWith('Bearer ') || authHeader.slice(7).trim().length < 10) {
+      res.status(401).json({ error: 'Token di autorizzazione mancante o non valido.' });
+      return;
+    }
+
+    const body = req.body as {
+      filename?: string;
+      contentType?: string;
+      base64Data?: string;
+    };
+    const rawB64 = typeof body?.base64Data === 'string' ? body.base64Data.trim() : '';
+    if (!rawB64) {
+      res.status(400).json({ error: 'Contenuto file mancante.' });
+      return;
+    }
+
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length === 0 || buf.length > 9 * 1024 * 1024) {
+      res.status(400).json({ error: 'Dimensione file non valida.' });
+      return;
+    }
+
+    pruneStagedExports();
+    const rawName = typeof body.filename === 'string' ? body.filename : 'email.eml';
+    const safeName =
+      rawName
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140) || 'email.eml';
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    stagedExports.set(id, {
+      data: buf,
+      filename: safeName,
+      contentType:
+        typeof body.contentType === 'string' && body.contentType.trim()
+          ? body.contentType.trim()
+          : 'application/octet-stream',
+      expiresAt: Date.now() + EXPORT_TTL_MS,
+    });
+
+    res.json({
+      ok: true,
+      id,
+      path: `/api/export-temp/${encodeURIComponent(id)}?name=${encodeURIComponent(safeName)}`,
+    });
+  });
+
+  app.get('/api/export-temp/:id', (req, res) => {
+    pruneStagedExports();
+    const id = String(req.params.id || '');
+    const entry = stagedExports.get(id);
+    if (!entry) {
+      res.status(404).send('File esportazione scaduto o non trovato.');
+      return;
+    }
+    const asciiFallback = entry.filename.replace(/[^\x20-\x7E]/g, '_');
+    const encodedUtf8 = encodeURIComponent(entry.filename);
+    res.setHeader('Content-Type', entry.contentType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(entry.data);
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';

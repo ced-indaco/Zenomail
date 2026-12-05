@@ -76,6 +76,7 @@ export interface ThreadSummary {
   id: string;
   snippet: string;
   historyId?: string;
+  labelIds?: string[];
   messages: ParsedMessage[];
   lastMessage: ParsedMessage;
   isUnread: boolean;
@@ -310,6 +311,7 @@ interface RawGmailPart {
 interface RawGmailMessage {
   id: string;
   threadId: string;
+  historyId?: string;
   labelIds?: string[];
   snippet?: string;
   internalDate?: string;
@@ -629,15 +631,41 @@ export async function listLabels(token: string, hydrateCounts = false): Promise<
   return result;
 }
 
-export async function createLabel(token: string, name: string): Promise<GmailLabel> {
+export async function createLabel(
+  token: string,
+  name: string,
+  color?: { backgroundColor: string; textColor: string }
+): Promise<GmailLabel> {
   cachedLabelsByToken = null;
-  return gmailFetch<GmailLabel>(token, '/labels', {
-    method: 'POST',
-    body: JSON.stringify({
-      name,
-      labelListVisibility: 'labelShow',
-      messageListVisibility: 'show',
-    }),
+  try {
+    return await gmailFetch<GmailLabel>(token, '/labels', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        labelListVisibility: 'labelShow',
+        messageListVisibility: 'show',
+        ...(color ? { color } : {}),
+      }),
+    });
+  } catch (err) {
+    if (color) {
+      return gmailFetch<GmailLabel>(token, '/labels', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          labelListVisibility: 'labelShow',
+          messageListVisibility: 'show',
+        }),
+      });
+    }
+    throw err;
+  }
+}
+
+export async function deleteLabel(token: string, labelId: string): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, `/labels/${encodeURIComponent(labelId)}`, {
+    method: 'DELETE',
   });
 }
 
@@ -830,6 +858,7 @@ export async function listThreads(
       id: meta.id,
       snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
       historyId: hid,
+      labelIds: Array.from(new Set(parsedMsgs.flatMap((m) => m.labelIds || []))),
       messages: [],
       lastMessage,
       isUnread: parsedMsgs.some((m) => m.isUnread),
@@ -889,12 +918,224 @@ export async function getThread(token: string, threadId: string): Promise<Thread
     id: full.id,
     snippet: lastMessage?.snippet || '',
     historyId: full.historyId,
+    labelIds: Array.from(new Set(parsedMsgs.flatMap((m) => m.labelIds || []))),
     messages: parsedMsgs,
     lastMessage,
     isUnread: parsedMsgs.some((m) => m.isUnread),
     isStarred: parsedMsgs.some((m) => m.isStarred),
     hasAttachments: parsedMsgs.some((m) => m.attachments.some((a) => !a.isInline)),
     messageCount: parsedMsgs.length,
+  };
+}
+
+async function batchGetMessagesMetadata(
+  token: string,
+  messageIds: string[],
+  metadataHeadersQuery: string,
+  signal?: AbortSignal
+): Promise<Map<string, RawGmailMessage>> {
+  const results = new Map<string, RawGmailMessage>();
+  if (messageIds.length === 0) return results;
+
+  const boundary = `zeno_msg_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const bodyLines: string[] = [];
+
+  for (let i = 0; i < messageIds.length; i++) {
+    const mid = messageIds[i];
+    bodyLines.push(`--${boundary}`);
+    bodyLines.push('Content-Type: application/http');
+    bodyLines.push(`Content-ID: <msg-${i}>`);
+    bodyLines.push('');
+    bodyLines.push(
+      `GET /gmail/v1/users/me/messages/${encodeURIComponent(mid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
+    );
+    bodyLines.push('');
+  }
+  bodyLines.push(`--${boundary}--`);
+
+  const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/mixed; boundary=${boundary}`,
+    },
+    body: bodyLines.join('\r\n'),
+  });
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+  if (!res.ok) {
+    throw new Error(`Gmail message batch error (${res.status})`);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
+  if (!boundaryMatch) {
+    throw new Error('Risposta batch messaggi non valida.');
+  }
+  const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
+  const rawText = await res.text();
+  const parts = rawText.split(`--${respBoundary}`);
+
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '--') continue;
+
+    const outerSplit = trimmed.split(/\r?\n\r?\n/);
+    if (outerSplit.length < 2) continue;
+
+    const httpPart = outerSplit.slice(1).join('\r\n\r\n');
+    const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
+    if (innerBlankIdx < 0) continue;
+
+    const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
+    const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
+
+    const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
+    const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
+    const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
+    if (statusCode === 401) {
+      throw new WorkspaceAuthError();
+    }
+    if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+
+    try {
+      const parsed = JSON.parse(httpBodyBlock) as RawGmailMessage;
+      if (parsed?.id) {
+        results.set(parsed.id, parsed);
+      }
+    } catch {
+      // skip malformed batch entry
+    }
+  }
+
+  return results;
+}
+
+export async function listMessages(
+  token: string,
+  options: ListThreadsOptions = {}
+): Promise<{
+  threads: ThreadSummary[];
+  nextPageToken?: string;
+  resultSizeEstimate?: number;
+  latestHistoryId?: string;
+}> {
+  const params = new URLSearchParams();
+  params.set('maxResults', String(options.maxResults ?? 20));
+  if (options.pageToken) params.set('pageToken', options.pageToken);
+  if (options.q && options.q.trim()) params.set('q', options.q.trim());
+  if (options.labelIds && options.labelIds.length > 0) {
+    for (const lid of options.labelIds) {
+      params.append('labelIds', lid);
+    }
+  }
+
+  const listRes = await gmailFetch<{
+    messages?: { id: string; threadId: string }[];
+    nextPageToken?: string;
+    resultSizeEstimate?: number;
+  }>(token, `/messages?${params.toString()}`, {}, { signal: options.signal });
+
+  const rawMsgsList = listRes.messages || [];
+  if (rawMsgsList.length === 0) {
+    return { threads: [], nextPageToken: undefined, resultSizeEstimate: 0 };
+  }
+
+  const metadataHeadersQuery =
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
+
+  const metaById = new Map<string, RawGmailMessage>();
+  try {
+    const batchMap = await batchGetMessagesMetadata(
+      token,
+      rawMsgsList.map((m) => m.id),
+      metadataHeadersQuery,
+      options.signal
+    );
+    for (const [k, v] of batchMap.entries()) {
+      metaById.set(k, v);
+    }
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  const missingMsgs = rawMsgsList.filter((m) => !metaById.has(m.id));
+  if (missingMsgs.length > 0) {
+    await runWithConcurrency(missingMsgs, 6, async (m) => {
+      try {
+        const meta = await gmailFetch<RawGmailMessage>(
+          token,
+          `/messages/${encodeURIComponent(m.id)}?format=metadata${metadataHeadersQuery}`,
+          {},
+          { signal: options.signal }
+        );
+        if (meta?.id) {
+          metaById.set(meta.id, meta);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+      return null;
+    });
+  }
+
+  let latestHistoryId: string | undefined;
+  const items: ThreadSummary[] = [];
+
+  for (const m of rawMsgsList) {
+    const raw = metaById.get(m.id);
+    if (!raw) continue;
+    const parsed = parseGmailMessage(raw, { metadataOnly: true });
+    const hid = raw.historyId;
+    if (hid && (!latestHistoryId || Number(hid) > Number(latestHistoryId))) {
+      latestHistoryId = hid;
+    }
+    items.push({
+      id: parsed.id,
+      snippet: decodeHtmlEntities(parsed.snippet),
+      historyId: hid,
+      labelIds: parsed.labelIds,
+      messages: [],
+      lastMessage: parsed,
+      isUnread: parsed.isUnread,
+      isStarred: parsed.isStarred,
+      hasAttachments: hasNonInlineAttachmentInPart(raw.payload),
+      messageCount: 1,
+    });
+  }
+
+  return {
+    threads: items,
+    nextPageToken: listRes.nextPageToken,
+    resultSizeEstimate: listRes.resultSizeEstimate,
+    latestHistoryId,
+  };
+}
+
+export async function getSingleMessageAsThread(
+  token: string,
+  messageId: string
+): Promise<ThreadSummary> {
+  const raw = await gmailFetch<RawGmailMessage>(
+    token,
+    `/messages/${encodeURIComponent(messageId)}?format=full`
+  );
+  const parsed = parseGmailMessage(raw, { metadataOnly: false });
+  return {
+    id: parsed.id,
+    snippet: parsed.snippet,
+    historyId: raw.historyId,
+    labelIds: parsed.labelIds,
+    messages: [parsed],
+    lastMessage: parsed,
+    isUnread: parsed.isUnread,
+    isStarred: parsed.isStarred,
+    hasAttachments: parsed.attachments.some((a) => !a.isInline),
+    messageCount: 1,
   };
 }
 
@@ -911,6 +1152,19 @@ export async function modifyThreadLabels(
   });
 }
 
+export async function modifyMessageLabels(
+  token: string,
+  messageId: string,
+  addLabelIds: string[] = [],
+  removeLabelIds: string[] = []
+): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, `/messages/${encodeURIComponent(messageId)}/modify`, {
+    method: 'POST',
+    body: JSON.stringify({ addLabelIds, removeLabelIds }),
+  });
+}
+
 export async function trashThread(token: string, threadId: string): Promise<void> {
   cachedLabelsByToken = null;
   await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/trash`, {
@@ -918,9 +1172,23 @@ export async function trashThread(token: string, threadId: string): Promise<void
   });
 }
 
+export async function trashMessage(token: string, messageId: string): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, `/messages/${encodeURIComponent(messageId)}/trash`, {
+    method: 'POST',
+  });
+}
+
 export async function untrashThread(token: string, threadId: string): Promise<void> {
   cachedLabelsByToken = null;
   await gmailFetch(token, `/threads/${encodeURIComponent(threadId)}/untrash`, {
+    method: 'POST',
+  });
+}
+
+export async function untrashMessage(token: string, messageId: string): Promise<void> {
+  cachedLabelsByToken = null;
+  await gmailFetch(token, `/messages/${encodeURIComponent(messageId)}/untrash`, {
     method: 'POST',
   });
 }

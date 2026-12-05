@@ -1598,3 +1598,138 @@ export async function getGoogleSpreadsheetMetadata(
   };
 }
 
+// ==========================================
+// GOOGLE DRIVE SHARING / PERMISSIONS API v3
+// ==========================================
+
+export interface DrivePermission {
+  id: string;
+  type: 'user' | 'group' | 'domain' | 'anyone';
+  role: 'owner' | 'organizer' | 'fileOrganizer' | 'writer' | 'commenter' | 'reader';
+  emailAddress?: string;
+  displayName?: string;
+  photoLink?: string;
+  allowFileDiscovery?: boolean;
+}
+
+export async function listDrivePermissions(
+  token: string,
+  fileId: string
+): Promise<DrivePermission[]> {
+  const params = new URLSearchParams({
+    fields: 'permissions(id,type,role,emailAddress,displayName,photoLink,allowFileDiscovery)',
+    supportsAllDrives: 'true',
+  });
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?${params.toString()}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (res.status === 403 || res.status === 404) {
+    let msg =
+      'Permessi insufficienti per gestire la condivisione di questo file da Zeno (scope drive.file). Puoi gestire la condivisione direttamente su Google.';
+    try {
+      const errBody = await res.json();
+      if (errBody?.error?.message) msg = `${errBody.error.message}`;
+    } catch {
+      // ignore
+    }
+    throw new DriveEditScopeError(msg);
+  }
+  if (!res.ok) {
+    throw new Error(`Impossibile leggere i permessi del file (${res.status}).`);
+  }
+  const data = (await res.json()) as { permissions?: DrivePermission[] };
+  return data.permissions || [];
+}
+
+export async function createDrivePermission(
+  token: string,
+  fileId: string,
+  opts: {
+    type: 'user' | 'group' | 'domain' | 'anyone';
+    role: 'writer' | 'commenter' | 'reader';
+    emailAddress?: string;
+    domain?: string;
+    sendNotificationEmail?: boolean;
+  }
+): Promise<DrivePermission> {
+  const params = new URLSearchParams({
+    fields: 'id,type,role,emailAddress,displayName,photoLink,allowFileDiscovery',
+    supportsAllDrives: 'true',
+  });
+  if (opts.type === 'user' || opts.type === 'group') {
+    params.set('sendNotificationEmail', opts.sendNotificationEmail === false ? 'false' : 'true');
+  }
+  const body: Record<string, unknown> = {
+    type: opts.type,
+    role: opts.role,
+  };
+  if (opts.emailAddress) body.emailAddress = opts.emailAddress.trim();
+  if (opts.domain) body.domain = opts.domain.trim();
+  if (opts.type === 'anyone') body.allowFileDiscovery = false;
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?${params.toString()}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (res.status === 403) {
+    throw new DriveEditScopeError(
+      'Questo foglio non è modificabile nei permessi da Zeno (scope drive.file). Usa "Apri su Google" per condividere il file.'
+    );
+  }
+  if (!res.ok) {
+    let errMsg = `Impossibile condividere il file (${res.status}).`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.error?.message) errMsg = errBody.error.message;
+    } catch {
+      // ignore
+    }
+    throw new Error(errMsg);
+  }
+  return res.json() as Promise<DrivePermission>;
+}
+
+export async function updateDrivePermissionRole(
+  token: string,
+  fileId: string,
+  permissionId: string,
+  role: 'writer' | 'commenter' | 'reader'
+): Promise<DrivePermission> {
+  const params = new URLSearchParams({
+    fields: 'id,type,role,emailAddress,displayName,photoLink,allowFileDiscovery',
+    supportsAllDrives: 'true',
+  });
+  return googleApiFetch<DrivePermission>(
+    token,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions/${encodeURIComponent(permissionId)}?${params.toString()}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }
+  );
+}
+
+export async function deleteDrivePermission(
+  token: string,
+  fileId: string,
+  permissionId: string
+): Promise<void> {
+  await googleApiFetch(
+    token,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions/${encodeURIComponent(permissionId)}?supportsAllDrives=true`,
+    { method: 'DELETE' }
+  );
+}
+

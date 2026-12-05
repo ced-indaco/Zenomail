@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileDown,
@@ -20,6 +21,7 @@ import {
   FolderOpen,
   FolderPlus,
   Forward,
+  GripHorizontal,
   GripVertical,
   HardDriveUpload,
   Inbox,
@@ -29,7 +31,10 @@ import {
   Loader2,
   Mail,
   MailOpen,
+  Maximize2,
   MessageCircle,
+  MessagesSquare,
+  Minimize2,
   PanelBottom,
   PanelLeftClose,
   PanelLeftOpen,
@@ -47,6 +52,7 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   UserPlus,
   Users,
@@ -55,6 +61,7 @@ import {
 import {
   createLabel,
   deleteDraft,
+  deleteLabel,
   DiscoveredGroup,
   downloadAttachment,
   downloadAttachmentBytes,
@@ -62,19 +69,23 @@ import {
   EmailAttachment,
   extractGroupInfoFromMessage,
   findDraftIdByMessageId,
+  getSingleMessageAsThread,
   getThread,
   GmailCategory,
   GmailLabel,
   hasHistoryUpdatesSince,
   isMessageRealGroupThread,
   listLabels,
+  listMessages,
   listThreads,
+  modifyMessageLabels,
   modifyThreadLabels,
   OutgoingAttachment,
   ParsedMessage,
   sendDraft,
   sendEmail,
   ThreadSummary,
+  trashMessage,
   trashThread,
   WorkspaceAuthError,
 } from '../lib/gmailApi';
@@ -149,6 +160,8 @@ interface MailViewProps {
   onChangeConversationOrder: (order: ConversationOrder) => void;
   mailViewMode: MailViewMode;
   onChangeMailViewMode: (mode: MailViewMode) => void;
+  mailConversationView?: boolean;
+  onChangeMailConversationView?: (grouped: boolean) => void;
   foldersCollapsed?: boolean;
   onToggleFoldersCollapsed?: () => void;
   autoMarkReadDelaySec: number;
@@ -212,6 +225,35 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
+const TAG_LABEL_PREFIX = 'Tag/';
+
+const ZENO_TAG_PALETTE: { bg: string; text: string; name: string }[] = [
+  { bg: '#4986e7', text: '#ffffff', name: 'Blu' },
+  { bg: '#16a765', text: '#ffffff', name: 'Verde' },
+  { bg: '#f2c960', text: '#000000', name: 'Giallo' },
+  { bg: '#ff7537', text: '#ffffff', name: 'Arancio' },
+  { bg: '#fb4c2f', text: '#ffffff', name: 'Rosso' },
+  { bg: '#a479e2', text: '#ffffff', name: 'Viola' },
+  { bg: '#b694e8', text: '#000000', name: 'Lavanda' },
+  { bg: '#a4c2f4', text: '#000000', name: 'Azzurro' },
+];
+
+function getTagDisplayName(rawName: string): string {
+  return rawName.startsWith(TAG_LABEL_PREFIX)
+    ? rawName.slice(TAG_LABEL_PREFIX.length)
+    : rawName;
+}
+
+async function blobToBase64String(blob: Blob): Promise<string> {
+  const ab = await blob.arrayBuffer();
+  const bytes = new Uint8Array(ab);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 function formatOutlookDate(ts: number): string {
   const date = new Date(ts);
@@ -251,6 +293,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onChangeConversationOrder,
   mailViewMode,
   onChangeMailViewMode,
+  mailConversationView = true,
+  onChangeMailConversationView,
   foldersCollapsed,
   onToggleFoldersCollapsed,
   autoMarkReadDelaySec,
@@ -290,13 +334,32 @@ export const MailView: React.FC<MailViewProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
   const [showMoveMenu, setShowMoveMenu] = useState(false);
+  const [showTagMenu, setShowTagMenu] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [showNewTagInput, setShowNewTagInput] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [newTagColorIdx, setNewTagColorIdx] = useState(0);
+  const [inboxTagFilterId, setInboxTagFilterId] = useState<string>('ALL');
   const [folderFilter, setFolderFilter] = useState('');
   const [showAddGroupInput, setShowAddGroupInput] = useState(false);
   const [newGroupEmail, setNewGroupEmail] = useState('');
   const [discoveredGroupsMap, setDiscoveredGroupsMap] = useState<Record<string, DiscoveredGroup>>({});
   const [contactEditTarget, setContactEditTarget] = useState<ContactEditTarget | null>(null);
+  const [dragFormatState, setDragFormatState] = useState<'eml' | 'msg'>('eml');
+
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    thread: ThreadSummary;
+  } | null>(null);
+  const [readerModalThread, setReaderModalThread] = useState<ThreadSummary | null>(null);
+  const [readerModalLoading, setReaderModalLoading] = useState(false);
+  const [detachedPopupThread, setDetachedPopupThread] = useState<ThreadSummary | null>(null);
+  const [detachedPopupLoading, setDetachedPopupLoading] = useState(false);
+  const [detachedPos, setDetachedPos] = useState<{ x: number; y: number } | null>(null);
+  const [detachedMaximized, setDetachedMaximized] = useState(false);
+  const [isDraggingDetached, setIsDraggingDetached] = useState(false);
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
@@ -373,21 +436,50 @@ export const MailView: React.FC<MailViewProps> = ({
       string,
       {
         emlUrl: string;
+        emlBlobUrl: string;
         emlName: string;
         msgUrl: string;
+        msgBlobUrl: string;
         msgName: string;
         withAttachments: boolean;
+        httpReady: boolean;
       }
     >
   >(new Map());
   const localDragExportRef = useRef<{
     id: string;
     emlUrl: string;
+    emlBlobUrl: string;
     emlName: string;
     msgUrl: string;
+    msgBlobUrl: string;
     msgName: string;
   } | null>(null);
   const preferredDragFormatRef = useRef<'eml' | 'msg'>('eml');
+
+  const updateDragFormat = useCallback((fmt: 'eml' | 'msg') => {
+    preferredDragFormatRef.current = fmt;
+    setDragFormatState(fmt);
+  }, []);
+
+  const itemCacheKey = useCallback(
+    (id: string) => (mailConversationView ? id : `msg:${id}`),
+    [mailConversationView]
+  );
+
+  const mutateItemLabels = useCallback(
+    (itemId: string, addLabelIds: string[] = [], removeLabelIds: string[] = []) =>
+      mailConversationView
+        ? modifyThreadLabels(token, itemId, addLabelIds, removeLabelIds)
+        : modifyMessageLabels(token, itemId, addLabelIds, removeLabelIds),
+    [mailConversationView, token]
+  );
+
+  const trashItem = useCallback(
+    (itemId: string) =>
+      mailConversationView ? trashThread(token, itemId) : trashMessage(token, itemId),
+    [mailConversationView, token]
+  );
 
   const registerDragBlobUrl = useCallback((blob: Blob): string => {
     const url = URL.createObjectURL(blob);
@@ -413,6 +505,26 @@ export const MailView: React.FC<MailViewProps> = ({
   useEffect(() => {
     selectedThreadIdRef.current = selectedThreadId;
   }, [selectedThreadId]);
+
+  useEffect(() => {
+    if (activeFolder !== 'INBOX' && inboxTagFilterId !== 'ALL') {
+      setInboxTagFilterId('ALL');
+    }
+  }, [activeFolder, inboxTagFilterId]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -511,8 +623,9 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [allGroups]);
 
   const folderCacheKey = useMemo(
-    () => `${activeFolder}|${mailViewMode}|${activeGmailCategory}|${searchQuery.trim()}`,
-    [activeFolder, mailViewMode, activeGmailCategory, searchQuery]
+    () =>
+      `${activeFolder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|${searchQuery.trim()}`,
+    [activeFolder, mailViewMode, mailConversationView, activeGmailCategory, searchQuery]
   );
 
   const buildFolderQueryParams = useCallback(
@@ -558,29 +671,58 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const patchThreadFlagsLocally = useCallback(
-    (ids: string[], patch: { isUnread?: boolean; isStarred?: boolean }) => {
+    (
+      ids: string[],
+      patch: {
+        isUnread?: boolean;
+        isStarred?: boolean;
+        addLabelIds?: string[];
+        removeLabelIds?: string[];
+      }
+    ) => {
       const idSet = new Set(ids);
+      const addSet = new Set(patch.addLabelIds || []);
+      const remSet = new Set(patch.removeLabelIds || []);
+      const mergeLabels = (existing: string[] | undefined): string[] => {
+        const next = new Set(existing || []);
+        for (const a of addSet) next.add(a);
+        for (const r of remSet) next.delete(r);
+        return Array.from(next);
+      };
+
       const apply = (t: ThreadSummary): ThreadSummary =>
         idSet.has(t.id)
           ? {
               ...t,
               isUnread: patch.isUnread ?? t.isUnread,
               isStarred: patch.isStarred ?? t.isStarred,
+              labelIds:
+                addSet.size > 0 || remSet.size > 0
+                  ? mergeLabels(t.labelIds || t.lastMessage.labelIds)
+                  : t.labelIds,
               messages: t.messages.map((m) => ({
                 ...m,
                 isUnread: patch.isUnread ?? m.isUnread,
                 isStarred: patch.isStarred ?? m.isStarred,
+                labelIds:
+                  addSet.size > 0 || remSet.size > 0 ? mergeLabels(m.labelIds) : m.labelIds,
               })),
               lastMessage: {
                 ...t.lastMessage,
                 isUnread: patch.isUnread ?? t.lastMessage.isUnread,
                 isStarred: patch.isStarred ?? t.lastMessage.isStarred,
+                labelIds:
+                  addSet.size > 0 || remSet.size > 0
+                    ? mergeLabels(t.lastMessage.labelIds)
+                    : t.lastMessage.labelIds,
               },
             }
           : t;
 
       setThreads((prev) => prev.map(apply));
       setActiveThread((prev) => (prev ? apply(prev) : prev));
+      setReaderModalThread((prev) => (prev ? apply(prev) : prev));
+      setDetachedPopupThread((prev) => (prev ? apply(prev) : prev));
 
       for (const [key, entry] of folderCacheRef.current.entries()) {
         folderCacheRef.current.set(key, {
@@ -589,14 +731,20 @@ export const MailView: React.FC<MailViewProps> = ({
         });
       }
       for (const id of ids) {
-        const cachedFull = threadCacheRef.current.get(id);
+        const cKey = itemCacheKey(id);
+        const cachedFull = threadCacheRef.current.get(cKey);
         if (cachedFull) {
-          threadCacheRef.current.set(id, apply(cachedFull));
+          threadCacheRef.current.set(cKey, apply(cachedFull));
         }
-        void updateCachedThreadFlags(userEmail || 'default', id, patch);
+        if (patch.isUnread !== undefined || patch.isStarred !== undefined) {
+          void updateCachedThreadFlags(userEmail || 'default', id, {
+            isUnread: patch.isUnread,
+            isStarred: patch.isStarred,
+          });
+        }
       }
     },
-    [userEmail]
+    [userEmail, itemCacheKey]
   );
 
   const markThreadReadInCaches = useCallback(
@@ -607,31 +755,38 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const prefetchThread = useCallback(
-    async (threadId: string) => {
-      if (!token || !threadId) return;
-      const inMem = threadCacheRef.current.get(threadId);
+    async (itemId: string) => {
+      if (!token || !itemId) return;
+      const cKey = itemCacheKey(itemId);
+      const inMem = threadCacheRef.current.get(cKey);
       if (inMem && inMem.messages.length > 0) return;
-      if (inflightThreadPrefetchRef.current.has(threadId)) return;
+      if (inflightThreadPrefetchRef.current.has(cKey)) return;
 
-      inflightThreadPrefetchRef.current.add(threadId);
+      inflightThreadPrefetchRef.current.add(cKey);
       try {
-        const inDb = await getCachedThread(userEmail || 'default', threadId);
-        if (inDb && inDb.messages.length > 0) {
-          threadCacheRef.current.set(threadId, inDb);
-          return;
+        if (mailConversationView) {
+          const inDb = await getCachedThread(userEmail || 'default', itemId);
+          if (inDb && inDb.messages.length > 0) {
+            threadCacheRef.current.set(cKey, inDb);
+            return;
+          }
         }
-        const full = await getThread(token, threadId);
+        const full = mailConversationView
+          ? await getThread(token, itemId)
+          : await getSingleMessageAsThread(token, itemId);
         if (full && full.messages.length > 0) {
-          threadCacheRef.current.set(full.id, full);
-          void setCachedThread(userEmail || 'default', full);
+          threadCacheRef.current.set(cKey, full);
+          if (mailConversationView) {
+            void setCachedThread(userEmail || 'default', full);
+          }
         }
       } catch {
         // silent prefetch failure
       } finally {
-        inflightThreadPrefetchRef.current.delete(threadId);
+        inflightThreadPrefetchRef.current.delete(cKey);
       }
     },
-    [token, userEmail]
+    [token, userEmail, mailConversationView, itemCacheKey]
   );
 
   const loadFolderThreads = useCallback(
@@ -717,7 +872,7 @@ export const MailView: React.FC<MailViewProps> = ({
           searchQuery
         );
 
-        const res = await listThreads(token, {
+        const res = await (mailConversationView ? listThreads : listMessages)(token, {
           labelIds,
           q,
           maxResults: 20,
@@ -787,6 +942,7 @@ export const MailView: React.FC<MailViewProps> = ({
       activeFolder,
       activeGmailCategory,
       mailViewMode,
+      mailConversationView,
       searchQuery,
       folderCacheKey,
       buildFolderQueryParams,
@@ -864,7 +1020,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
               for (const sib of siblings) {
                 if (cancelled) break;
-                const sibKey = `${sib.folder}|${mailViewMode}|${sib.category}|`;
+                const sibKey = `${sib.folder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${sib.category}|`;
                 const mem = folderCacheRef.current.get(sibKey);
                 if (mem && Date.now() - mem.ts < 60_000) continue;
                 try {
@@ -874,7 +1030,11 @@ export const MailView: React.FC<MailViewProps> = ({
                     sib.category,
                     ''
                   );
-                  const res = await listThreads(token, { labelIds, q, maxResults: 20 });
+                  const res = await (mailConversationView ? listThreads : listMessages)(token, {
+                    labelIds,
+                    q,
+                    maxResults: 20,
+                  });
                   if (cancelled) break;
                   const entry = {
                     threads: res.threads,
@@ -905,18 +1065,25 @@ export const MailView: React.FC<MailViewProps> = ({
     threads,
     activeFolder,
     mailViewMode,
+    mailConversationView,
     activeGmailCategory,
     searchQuery,
     prefetchThread,
     buildFolderQueryParams,
   ]);
 
-  // Resolve inline cid: images as soon as activeThread messages are loaded
+  // Resolve inline cid: images for activeThread, readerModalThread & detachedPopupThread
   useEffect(() => {
-    if (!activeThread || activeThread.messages.length === 0) return;
+    const candidateMessages: ParsedMessage[] = [];
+    for (const th of [activeThread, readerModalThread, detachedPopupThread]) {
+      if (th && th.messages.length > 0) {
+        candidateMessages.push(...th.messages);
+      }
+    }
+    if (candidateMessages.length === 0) return;
 
     const immediate: Record<string, Record<string, string>> = {};
-    for (const msg of activeThread.messages) {
+    for (const msg of candidateMessages) {
       const m = buildImmediateCidMap(msg);
       if (Object.keys(m).length > 0) {
         immediate[msg.id] = m;
@@ -929,8 +1096,14 @@ export const MailView: React.FC<MailViewProps> = ({
     if (!token) return;
     let cancelled = false;
     void (async () => {
+      const seenIds = new Set<string>();
+      const uniqueMsgs = candidateMessages.filter((m) => {
+        if (seenIds.has(m.id)) return false;
+        seenIds.add(m.id);
+        return true;
+      });
       const resolvedEntries = await Promise.all(
-        activeThread.messages.map(async (msg) => {
+        uniqueMsgs.map(async (msg) => {
           const resolved = await resolveMissingCidImages(token, msg);
           return [msg.id, resolved] as const;
         })
@@ -954,7 +1127,7 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeThread, token]);
+  }, [activeThread, readerModalThread, detachedPopupThread, token]);
 
   // 5-second (configurable) Auto Mark-As-Read Dwell Timer
   useEffect(() => {
@@ -973,7 +1146,7 @@ export const MailView: React.FC<MailViewProps> = ({
     const executeAutoMarkRead = () => {
       markThreadReadInCaches(targetId);
       onOptimisticUnreadDelta?.(-1);
-      modifyThreadLabels(token, targetId, [], ['UNREAD'])
+      mutateItemLabels(targetId, [], ['UNREAD'])
         .then(() => {
           onThreadMarkedRead?.();
         })
@@ -1012,7 +1185,7 @@ export const MailView: React.FC<MailViewProps> = ({
     activeThread?.id,
     activeThread?.isUnread,
     autoMarkReadDelaySec,
-    token,
+    mutateItemLabels,
     onThreadMarkedRead,
     onOptimisticUnreadDelta,
     markThreadReadInCaches,
@@ -1057,6 +1230,39 @@ export const MailView: React.FC<MailViewProps> = ({
     [buildInitialExpandedMap]
   );
 
+  const resolveFullThreadItem = useCallback(
+    async (summary: ThreadSummary): Promise<ThreadSummary> => {
+      const cKey = itemCacheKey(summary.id);
+      const cachedFull = threadCacheRef.current.get(cKey);
+      if (cachedFull && cachedFull.messages.length > 0) {
+        return cachedFull;
+      }
+      if (summary.messages.length > 0) {
+        threadCacheRef.current.set(cKey, summary);
+        if (mailConversationView) {
+          void setCachedThread(userEmail || 'default', summary);
+        }
+        return summary;
+      }
+      if (mailConversationView) {
+        const fromDb = await getCachedThread(userEmail || 'default', summary.id);
+        if (fromDb && fromDb.messages.length > 0) {
+          threadCacheRef.current.set(cKey, fromDb);
+          return fromDb;
+        }
+      }
+      const full = mailConversationView
+        ? await getThread(token, summary.id)
+        : await getSingleMessageAsThread(token, summary.id);
+      threadCacheRef.current.set(cKey, full);
+      if (mailConversationView) {
+        void setCachedThread(userEmail || 'default', full);
+      }
+      return full;
+    },
+    [itemCacheKey, mailConversationView, token, userEmail]
+  );
+
   const handleSelectThread = async (summary: ThreadSummary) => {
     autoReadCancelledRef.current = null;
     setOpenedMsgEmail(null);
@@ -1064,7 +1270,8 @@ export const MailView: React.FC<MailViewProps> = ({
     selectedThreadIdRef.current = summary.id;
     setThreadSummary(null);
 
-    const cachedFull = threadCacheRef.current.get(summary.id);
+    const cKey = itemCacheKey(summary.id);
+    const cachedFull = threadCacheRef.current.get(cKey);
     if (cachedFull && cachedFull.messages.length > 0) {
       applyLoadedThread(cachedFull);
       setLoadingThread(false);
@@ -1074,25 +1281,16 @@ export const MailView: React.FC<MailViewProps> = ({
     applyLoadedThread(summary);
 
     if (summary.messages.length > 0) {
-      threadCacheRef.current.set(summary.id, summary);
-      void setCachedThread(userEmail || 'default', summary);
+      threadCacheRef.current.set(cKey, summary);
+      if (mailConversationView) {
+        void setCachedThread(userEmail || 'default', summary);
+      }
       return;
     }
 
     setLoadingThread(true);
     try {
-      const fromDb = await getCachedThread(userEmail || 'default', summary.id);
-      if (selectedThreadIdRef.current !== summary.id) return;
-      if (fromDb && fromDb.messages.length > 0) {
-        threadCacheRef.current.set(fromDb.id, fromDb);
-        applyLoadedThread(fromDb);
-        setLoadingThread(false);
-        return;
-      }
-
-      const full = await getThread(token, summary.id);
-      threadCacheRef.current.set(full.id, full);
-      void setCachedThread(userEmail || 'default', full);
+      const full = await resolveFullThreadItem(summary);
       if (selectedThreadIdRef.current !== summary.id) return;
       applyLoadedThread(full);
     } catch (err) {
@@ -1101,6 +1299,44 @@ export const MailView: React.FC<MailViewProps> = ({
       if (selectedThreadIdRef.current === summary.id) {
         setLoadingThread(false);
       }
+    }
+  };
+
+  const handleOpenThreadInModal = async (summary: ThreadSummary) => {
+    setOpenedMsgEmail(null);
+    setReaderModalThread(summary);
+    setReaderModalLoading(summary.messages.length === 0);
+    void handleSelectThread(summary);
+    try {
+      const full = await resolveFullThreadItem(summary);
+      setReaderModalThread(full);
+      setExpandedMessages((prev) => ({ ...prev, ...buildInitialExpandedMap(full) }));
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+    } finally {
+      setReaderModalLoading(false);
+    }
+  };
+
+  const handleOpenThreadInPopup = async (summary: ThreadSummary) => {
+    setOpenedMsgEmail(null);
+    setDetachedMaximized(false);
+    if (!detachedPos && typeof window !== 'undefined') {
+      const x = Math.max(24, Math.round((window.innerWidth - Math.min(780, window.innerWidth - 48)) / 2));
+      const y = Math.max(24, Math.round((window.innerHeight - Math.min(620, window.innerHeight - 48)) / 2));
+      setDetachedPos({ x, y });
+    }
+    setDetachedPopupThread(summary);
+    setDetachedPopupLoading(summary.messages.length === 0);
+    void handleSelectThread(summary);
+    try {
+      const full = await resolveFullThreadItem(summary);
+      setDetachedPopupThread(full);
+      setExpandedMessages((prev) => ({ ...prev, ...buildInitialExpandedMap(full) }));
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+    } finally {
+      setDetachedPopupLoading(false);
     }
   };
 
@@ -1164,6 +1400,35 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const stageExportFileOnServer = useCallback(
+    async (filename: string, base64Data: string): Promise<string | null> => {
+      if (!token || !base64Data || base64Data.length > 12 * 1024 * 1024) return null;
+      try {
+        const res = await fetch('/api/export-temp', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            filename,
+            contentType: 'application/octet-stream',
+            base64Data,
+          }),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { path?: string };
+        if (data?.path && typeof window !== 'undefined') {
+          return `${window.location.origin}${data.path}`;
+        }
+      } catch {
+        // fallback to data URI when static hosting without Express server
+      }
+      return null;
+    },
+    [token]
+  );
+
   const getOrCreateSyncExportEntry = useCallback(
     (
       msg: ParsedMessage,
@@ -1202,38 +1467,80 @@ export const MailView: React.FC<MailViewProps> = ({
         attachments: atts,
       });
 
+      const emlBlobUrl = registerDragBlobUrl(emlBlob);
+      const msgBlobUrl = registerDragBlobUrl(msgBlob);
+
       const entry = {
-        emlUrl: registerDragBlobUrl(emlBlob),
+        emlUrl: emlBlobUrl,
+        emlBlobUrl,
         emlName,
-        msgUrl: registerDragBlobUrl(msgBlob),
+        msgUrl: msgBlobUrl,
+        msgBlobUrl,
         msgName,
         withAttachments,
+        httpReady: false,
       };
       dragExportCacheRef.current.set(msg.id, entry);
+
+      // Immediately prepare data: URI fallback + stage HTTP DownloadURL on Express server
+      void (async () => {
+        try {
+          const [emlB64, msgB64] = await Promise.all([
+            blobToBase64String(emlBlob),
+            blobToBase64String(msgBlob),
+          ]);
+          const cur = dragExportCacheRef.current.get(msg.id);
+          if (!cur) return;
+          if (emlB64.length < 2_400_000) {
+            cur.emlUrl = `data:application/octet-stream;base64,${emlB64}`;
+          }
+          if (msgB64.length < 2_400_000) {
+            cur.msgUrl = `data:application/octet-stream;base64,${msgB64}`;
+          }
+          const [emlHttp, msgHttp] = await Promise.all([
+            stageExportFileOnServer(emlName, emlB64),
+            stageExportFileOnServer(msgName, msgB64),
+          ]);
+          const latest = dragExportCacheRef.current.get(msg.id);
+          if (!latest) return;
+          if (emlHttp) latest.emlUrl = emlHttp;
+          if (msgHttp) latest.msgUrl = msgHttp;
+          if (emlHttp || msgHttp) latest.httpReady = true;
+        } catch {
+          // keep blobUrl/dataUri fallback
+        }
+      })();
+
       return entry;
     },
-    [registerDragBlobUrl]
+    [registerDragBlobUrl, stageExportFileOnServer]
   );
 
-  // Pre-build downloadable .EML / .MSG blobs for activeThread so dragging out to Desktop/folder works synchronously
+  // Pre-build downloadable .EML / .MSG entries whenever reading a thread (pane, modal, or detached popup)
   useEffect(() => {
-    if (!activeThread || activeThread.messages.length === 0) return;
+    const activeMsgs: ParsedMessage[] = [];
+    for (const th of [activeThread, readerModalThread, detachedPopupThread]) {
+      if (th && th.messages.length > 0) {
+        activeMsgs.push(...th.messages);
+      }
+    }
+    if (activeMsgs.length === 0) return;
     let cancelled = false;
 
-    for (const msg of activeThread.messages) {
+    for (const msg of activeMsgs) {
       getOrCreateSyncExportEntry(msg);
     }
 
     if (!token) return;
     void (async () => {
-      for (const msg of activeThread.messages) {
+      for (const msg of activeMsgs) {
         if (cancelled) break;
         const existing = dragExportCacheRef.current.get(msg.id);
         if (existing?.withAttachments) continue;
         const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
         for (const att of msg.attachments) {
           if (cancelled) break;
-          if (att.size > 12 * 1024 * 1024) continue;
+          if (att.size > 8 * 1024 * 1024) continue;
           try {
             const bytes = await downloadAttachmentBytes(token, msg.id, att);
             atts.push({ filename: att.filename, mimeType: att.mimeType, bytes });
@@ -1249,7 +1556,7 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeThread, token, getOrCreateSyncExportEntry]);
+  }, [activeThread, readerModalThread, detachedPopupThread, token, getOrCreateSyncExportEntry]);
 
   // Pre-build downloadable .EML / .MSG blobs when a local .msg / .eml file is open
   useEffect(() => {
@@ -1270,60 +1577,89 @@ export const MailView: React.FC<MailViewProps> = ({
     };
     const emlName = sanitizeEmlFilename(openedMsgEmail.subject);
     const msgName = sanitizeMsgFilename(openedMsgEmail.subject);
+    const emlBlobInit = buildEmlBlob(basePayload);
+    const msgBlobInit = buildMsgBlob(basePayload);
+    const emlBlobUrlInit = registerDragBlobUrl(emlBlobInit);
+    const msgBlobUrlInit = registerDragBlobUrl(msgBlobInit);
 
     localDragExportRef.current = {
       id: openedMsgEmail.id,
-      emlUrl: registerDragBlobUrl(buildEmlBlob(basePayload)),
+      emlUrl: emlBlobUrlInit,
+      emlBlobUrl: emlBlobUrlInit,
       emlName,
-      msgUrl: registerDragBlobUrl(buildMsgBlob(basePayload)),
+      msgUrl: msgBlobUrlInit,
+      msgBlobUrl: msgBlobUrlInit,
       msgName,
     };
 
-    if (openedMsgEmail.attachments.length > 0) {
-      void (async () => {
-        const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
-        for (const att of openedMsgEmail.attachments) {
-          if (cancelled) break;
-          try {
-            const blob = att.readBlob();
-            const ab = await blob.arrayBuffer();
-            atts.push({
-              filename: att.filename,
-              mimeType: att.mimeType || blob.type || 'application/octet-stream',
-              bytes: new Uint8Array(ab),
-            });
-          } catch {
-            // skip unreadable attachment
-          }
+    void (async () => {
+      const atts: { filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+      for (const att of openedMsgEmail.attachments) {
+        if (cancelled) break;
+        try {
+          const blob = att.readBlob();
+          const ab = await blob.arrayBuffer();
+          atts.push({
+            filename: att.filename,
+            mimeType: att.mimeType || blob.type || 'application/octet-stream',
+            bytes: new Uint8Array(ab),
+          });
+        } catch {
+          // skip unreadable attachment
         }
-        if (cancelled) return;
-        const fullPayload = { ...basePayload, attachments: atts };
-        localDragExportRef.current = {
-          id: openedMsgEmail.id,
-          emlUrl: registerDragBlobUrl(buildEmlBlob(fullPayload)),
-          emlName,
-          msgUrl: registerDragBlobUrl(buildMsgBlob(fullPayload)),
-          msgName,
-        };
-      })();
-    }
+      }
+      if (cancelled) return;
+      const fullPayload = { ...basePayload, attachments: atts };
+      const fullEml = buildEmlBlob(fullPayload);
+      const fullMsg = buildMsgBlob(fullPayload);
+      const emlBlobUrl = registerDragBlobUrl(fullEml);
+      const msgBlobUrl = registerDragBlobUrl(fullMsg);
+      const [emlB64, msgB64] = await Promise.all([
+        blobToBase64String(fullEml),
+        blobToBase64String(fullMsg),
+      ]);
+      const [emlHttp, msgHttp] = await Promise.all([
+        stageExportFileOnServer(emlName, emlB64),
+        stageExportFileOnServer(msgName, msgB64),
+      ]);
+      if (cancelled) return;
+      localDragExportRef.current = {
+        id: openedMsgEmail.id,
+        emlUrl: emlHttp || `data:application/octet-stream;base64,${emlB64}`,
+        emlBlobUrl,
+        emlName,
+        msgUrl: msgHttp || `data:application/octet-stream;base64,${msgB64}`,
+        msgBlobUrl,
+        msgName,
+      };
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [openedMsgEmail, registerDragBlobUrl]);
+  }, [openedMsgEmail, registerDragBlobUrl, stageExportFileOnServer]);
+
+  const prepareRowExport = useCallback(
+    (summary: ThreadSummary) => {
+      const fullThread = threadCacheRef.current.get(itemCacheKey(summary.id));
+      const exportMsg = fullThread?.lastMessage || summary.lastMessage;
+      getOrCreateSyncExportEntry(exportMsg);
+    },
+    [itemCacheKey, getOrCreateSyncExportEntry]
+  );
 
   const startDragGmailExport = (
     e: React.DragEvent,
     msg: ParsedMessage,
     format: 'msg' | 'eml'
   ) => {
-    preferredDragFormatRef.current = format;
+    updateDragFormat(format);
     const entry = getOrCreateSyncExportEntry(msg);
     const url = format === 'msg' ? entry.msgUrl : entry.emlUrl;
-    const name = format === 'msg' ? entry.msgName : entry.emlName;
+    const rawName = format === 'msg' ? entry.msgName : entry.emlName;
+    const safeName = rawName.replace(/:/g, '_');
     e.dataTransfer.effectAllowed = 'copy';
-    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
+    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${safeName}:${url}`);
   };
 
   const startDragLocalExport = (
@@ -1331,7 +1667,7 @@ export const MailView: React.FC<MailViewProps> = ({
     localEmail: ParsedMsgEmail,
     format: 'msg' | 'eml'
   ) => {
-    preferredDragFormatRef.current = format;
+    updateDragFormat(format);
     let cached = localDragExportRef.current;
     if (!cached || cached.id !== localEmail.id) {
       const payload = {
@@ -1344,19 +1680,24 @@ export const MailView: React.FC<MailViewProps> = ({
         htmlBody: localEmail.bodyHtml,
         textBody: localEmail.bodyText,
       };
+      const emlBlobUrl = registerDragBlobUrl(buildEmlBlob(payload));
+      const msgBlobUrl = registerDragBlobUrl(buildMsgBlob(payload));
       cached = {
         id: localEmail.id,
-        emlUrl: registerDragBlobUrl(buildEmlBlob(payload)),
+        emlUrl: emlBlobUrl,
+        emlBlobUrl,
         emlName: sanitizeEmlFilename(localEmail.subject),
-        msgUrl: registerDragBlobUrl(buildMsgBlob(payload)),
+        msgUrl: msgBlobUrl,
+        msgBlobUrl,
         msgName: sanitizeMsgFilename(localEmail.subject),
       };
       localDragExportRef.current = cached;
     }
     const url = format === 'msg' ? cached.msgUrl : cached.emlUrl;
-    const name = format === 'msg' ? cached.msgName : cached.emlName;
+    const rawName = format === 'msg' ? cached.msgName : cached.emlName;
+    const safeName = rawName.replace(/:/g, '_');
     e.dataTransfer.effectAllowed = 'copy';
-    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
+    e.dataTransfer.setData('DownloadURL', `application/octet-stream:${safeName}:${url}`);
   };
 
   const triggerBlobDownload = (blob: Blob, filename: string) => {
@@ -1471,11 +1812,24 @@ export const MailView: React.FC<MailViewProps> = ({
     [labels]
   );
 
-  const filteredUserLabels = useMemo(() => {
+  const userFolderLabels = useMemo(
+    () => userLabels.filter((l) => !l.name.startsWith(TAG_LABEL_PREFIX)),
+    [userLabels]
+  );
+
+  const userTagLabels = useMemo(
+    () =>
+      labels
+        .filter((l) => l.type === 'user' && l.name.startsWith(TAG_LABEL_PREFIX))
+        .sort((a, b) => getTagDisplayName(a.name).localeCompare(getTagDisplayName(b.name))),
+    [labels]
+  );
+
+  const filteredUserFolderLabels = useMemo(() => {
     const q = folderFilter.trim().toLowerCase();
-    if (!q) return userLabels;
-    return userLabels.filter((l) => l.name.toLowerCase().includes(q));
-  }, [userLabels, folderFilter]);
+    if (!q) return userFolderLabels;
+    return userFolderLabels.filter((l) => l.name.toLowerCase().includes(q));
+  }, [userFolderLabels, folderFilter]);
 
   const contactByEmail = useMemo(() => {
     const map = new Map<string, WorkspaceContact>();
@@ -1509,13 +1863,33 @@ export const MailView: React.FC<MailViewProps> = ({
     return map;
   }, [labels]);
 
+  const getThreadTagLabels = useCallback(
+    (t: ThreadSummary): GmailLabel[] => {
+      const ids = t.labelIds || t.lastMessage.labelIds || [];
+      if (ids.length === 0) return [];
+      const out: GmailLabel[] = [];
+      for (const lbl of userTagLabels) {
+        if (ids.includes(lbl.id)) out.push(lbl);
+      }
+      return out;
+    },
+    [userTagLabels]
+  );
+
   const visibleThreads = useMemo(() => {
     return threads.filter((t) => {
-      if (filterMode === 'unread') return t.isUnread;
-      if (filterMode === 'attachments') return t.hasAttachments;
+      if (filterMode === 'unread' && !t.isUnread) return false;
+      if (filterMode === 'attachments' && !t.hasAttachments) return false;
+      if (
+        activeFolder === 'INBOX' &&
+        inboxTagFilterId !== 'ALL' &&
+        !(t.labelIds || t.lastMessage.labelIds || []).includes(inboxTagFilterId)
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [threads, filterMode]);
+  }, [threads, filterMode, activeFolder, inboxTagFilterId]);
 
   const targetThreadIds = useMemo(() => {
     if (checkedIds.length > 0) return checkedIds;
@@ -1532,13 +1906,14 @@ export const MailView: React.FC<MailViewProps> = ({
     }
     const sys = SYSTEM_FOLDERS.find((f) => f.id === activeFolder);
     if (sys) return sys.label;
-    return labelById.get(activeFolder)?.name || activeFolder;
+    const lbl = labelById.get(activeFolder);
+    return lbl ? getTagDisplayName(lbl.name) : activeFolder;
   }, [activeFolder, labelById, allGroups]);
 
   const refreshAll = async () => {
     folderCacheRef.current.clear();
     if (selectedThreadId) {
-      threadCacheRef.current.delete(selectedThreadId);
+      threadCacheRef.current.delete(itemCacheKey(selectedThreadId));
     }
     await clearMailCacheForUser(userEmail || 'default');
     await Promise.all([loadLabelsAndFolders(), loadFolderThreads(undefined, true)]);
@@ -1616,13 +1991,13 @@ export const MailView: React.FC<MailViewProps> = ({
     invalidateTargetFolderCaches('TRASH');
     onNotify(
       ids.length === 1
-        ? 'Conversazione spostata nel Cestino.'
-        : `${ids.length} conversazioni spostate nel Cestino.`,
+        ? 'Email spostata nel Cestino.'
+        : `${ids.length} email spostate nel Cestino.`,
       'success'
     );
     void (async () => {
       try {
-        await Promise.all(ids.map((id) => trashThread(token, id)));
+        await Promise.all(ids.map((id) => trashItem(id)));
         onThreadMarkedRead?.();
       } catch (err) {
         rollback();
@@ -1639,12 +2014,12 @@ export const MailView: React.FC<MailViewProps> = ({
     const rollback = applyOptimisticRemoveThreads(ids);
     invalidateTargetFolderCaches('ARCHIVE');
     onNotify(
-      ids.length === 1 ? 'Conversazione archiviata.' : `${ids.length} conversazioni archiviate.`,
+      ids.length === 1 ? 'Email archiviata.' : `${ids.length} email archiviate.`,
       'success'
     );
     void (async () => {
       try {
-        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, [], removeLabels)));
+        await Promise.all(ids.map((id) => mutateItemLabels(id, [], removeLabels)));
         onThreadMarkedRead?.();
       } catch (err) {
         rollback();
@@ -1661,7 +2036,7 @@ export const MailView: React.FC<MailViewProps> = ({
     onNotify('Segnalato come posta indesiderata.', 'success');
     void (async () => {
       try {
-        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['SPAM'], ['INBOX'])));
+        await Promise.all(ids.map((id) => mutateItemLabels(id, ['SPAM'], ['INBOX'])));
         onThreadMarkedRead?.();
       } catch (err) {
         rollback();
@@ -1694,8 +2069,7 @@ export const MailView: React.FC<MailViewProps> = ({
       try {
         await Promise.all(
           ids.map((id) =>
-            modifyThreadLabels(
-              token,
+            mutateItemLabels(
               id,
               markAsRead ? [] : ['UNREAD'],
               markAsRead ? ['UNREAD'] : []
@@ -1719,8 +2093,7 @@ export const MailView: React.FC<MailViewProps> = ({
     patchThreadFlagsLocally([thread.id], { isStarred: nextStar });
     void (async () => {
       try {
-        await modifyThreadLabels(
-          token,
+        await mutateItemLabels(
           thread.id,
           nextStar ? ['STARRED'] : [],
           nextStar ? [] : ['STARRED']
@@ -1733,12 +2106,49 @@ export const MailView: React.FC<MailViewProps> = ({
     })();
   };
 
+  const requestToggleTag = (ids: string[], tagLabel: GmailLabel, add: boolean) => {
+    if (ids.length === 0) return;
+    const tagDisplay = getTagDisplayName(tagLabel.name);
+    if (!add && activeFolder === tagLabel.id) {
+      applyOptimisticRemoveThreads(ids);
+    } else {
+      patchThreadFlagsLocally(ids, {
+        addLabelIds: add ? [tagLabel.id] : undefined,
+        removeLabelIds: add ? undefined : [tagLabel.id],
+      });
+    }
+    invalidateTargetFolderCaches(tagLabel.id);
+    onNotify(
+      add ? `Tag "${tagDisplay}" applicato.` : `Tag "${tagDisplay}" rimosso.`,
+      'success'
+    );
+
+    void (async () => {
+      try {
+        await Promise.all(
+          ids.map((id) =>
+            mutateItemLabels(id, add ? [tagLabel.id] : [], add ? [] : [tagLabel.id])
+          )
+        );
+      } catch (err) {
+        patchThreadFlagsLocally(ids, {
+          addLabelIds: add ? undefined : [tagLabel.id],
+          removeLabelIds: add ? [tagLabel.id] : undefined,
+        });
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify(`Impossibile aggiornare il tag "${tagDisplay}".`, 'error');
+      }
+    })();
+  };
+
   const moveThreadsToLabel = (targetLabel: GmailLabel, idsOverride?: string[]) => {
     setShowMoveMenu(false);
     const idsToMove =
       idsOverride && idsOverride.length > 0 ? [...idsOverride] : [...targetThreadIds];
     if (idsToMove.length === 0) return;
 
+    const isGroupFolder =
+      activeFolder === GROUP_ALL_ID || activeFolder.startsWith(GROUP_PREFIX);
     const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
     const shouldRemoveFromCurrent =
       activeFolder === 'INBOX' ||
@@ -1747,30 +2157,32 @@ export const MailView: React.FC<MailViewProps> = ({
       activeIsUserLabel;
 
     const removeLabels: string[] = [];
-    if (activeFolder === 'INBOX') removeLabels.push('INBOX');
-    else if (activeFolder === 'SPAM') removeLabels.push('SPAM');
-    else if (activeFolder === 'TRASH') removeLabels.push('TRASH');
-    else if (activeIsUserLabel) removeLabels.push(activeFolder);
+    if (activeFolder === 'INBOX' || isGroupFolder) removeLabels.push('INBOX');
+    if (activeFolder === 'SPAM') removeLabels.push('SPAM');
+    if (activeFolder === 'TRASH') removeLabels.push('TRASH');
+    if (activeIsUserLabel) removeLabels.push(activeFolder);
 
     const rollback = shouldRemoveFromCurrent ? applyOptimisticRemoveThreads(idsToMove) : null;
     invalidateTargetFolderCaches(targetLabel.id);
-    onNotify(`Spostato in "${targetLabel.name}".`, 'success');
+    if (isGroupFolder) invalidateTargetFolderCaches('INBOX');
+    onNotify(`Spostato in "${getTagDisplayName(targetLabel.name)}".`, 'success');
 
     void (async () => {
       try {
         await Promise.all(
-          idsToMove.map((id) => modifyThreadLabels(token, id, [targetLabel.id], removeLabels))
+          idsToMove.map((id) => mutateItemLabels(id, [targetLabel.id], removeLabels))
         );
         onThreadMarkedRead?.();
       } catch (err) {
         rollback?.();
         if (err instanceof WorkspaceAuthError) onAuthExpired();
-        else onNotify(`Impossibile spostare in "${targetLabel.name}". Ripristinato.`, 'error');
+        else onNotify(`Impossibile spostare in "${getTagDisplayName(targetLabel.name)}". Ripristinato.`, 'error');
       }
     })();
   };
 
   const handleMoveThreadsToInbox = (ids: string[]) => {
+    setShowMoveMenu(false);
     if (ids.length === 0) return;
     const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
     const shouldRemove =
@@ -1785,7 +2197,7 @@ export const MailView: React.FC<MailViewProps> = ({
     onNotify('Spostato in Posta in arrivo.', 'success');
     void (async () => {
       try {
-        await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['INBOX'], removeLabels)));
+        await Promise.all(ids.map((id) => mutateItemLabels(id, ['INBOX'], removeLabels)));
         onThreadMarkedRead?.();
       } catch (err) {
         rollback?.();
@@ -1822,7 +2234,7 @@ export const MailView: React.FC<MailViewProps> = ({
       );
       void (async () => {
         try {
-          await Promise.all(ids.map((id) => modifyThreadLabels(token, id, ['STARRED'], [])));
+          await Promise.all(ids.map((id) => mutateItemLabels(id, ['STARRED'], [])));
         } catch (err) {
           patchThreadFlagsLocally(ids, { isStarred: false });
           if (err instanceof WorkspaceAuthError) onAuthExpired();
@@ -1833,7 +2245,12 @@ export const MailView: React.FC<MailViewProps> = ({
     }
     const lbl = labelById.get(targetFolderId);
     if (lbl) {
-      moveThreadsToLabel(lbl, ids);
+      if (lbl.name.startsWith(TAG_LABEL_PREFIX)) {
+        // Dropping onto an Inbox Tag adds the tag WITHOUT removing INBOX
+        requestToggleTag(ids, lbl, true);
+      } else {
+        moveThreadsToLabel(lbl, ids);
+      }
     }
   };
 
@@ -1853,7 +2270,9 @@ export const MailView: React.FC<MailViewProps> = ({
       onDragOver: (e: React.DragEvent) => {
         if (!e.dataTransfer.types.includes('application/x-zeno-thread-ids')) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
+        e.dataTransfer.dropEffect = labelById.get(targetId)?.name.startsWith(TAG_LABEL_PREFIX)
+          ? 'copy'
+          : 'move';
         if (dragOverFolderId !== targetId) setDragOverFolderId(targetId);
       },
       onDragLeave: (e: React.DragEvent<HTMLElement>) => {
@@ -1892,6 +2311,57 @@ export const MailView: React.FC<MailViewProps> = ({
       if (err instanceof WorkspaceAuthError) onAuthExpired();
       else onNotify(err instanceof Error ? err.message : 'Impossibile creare la cartella.', 'error');
     }
+  };
+
+  const requestCreateTag = async () => {
+    const clean = newTagName.trim().replace(/^Tag\//i, '').trim();
+    if (!clean) return;
+    const pal = ZENO_TAG_PALETTE[newTagColorIdx % ZENO_TAG_PALETTE.length];
+    try {
+      await createLabel(token, `${TAG_LABEL_PREFIX}${clean}`, {
+        backgroundColor: pal.bg,
+        textColor: pal.text,
+      });
+      setNewTagName('');
+      setShowNewTagInput(false);
+      onNotify(`Tag "${clean}" creato.`, 'success');
+      await loadLabelsAndFolders();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile creare il tag.', 'error');
+    }
+  };
+
+  const requestDeleteTag = async (lbl: GmailLabel) => {
+    const display = getTagDisplayName(lbl.name);
+    try {
+      await deleteLabel(token, lbl.id);
+      if (activeFolder === lbl.id) setActiveFolder('INBOX');
+      if (inboxTagFilterId === lbl.id) setInboxTagFilterId('ALL');
+      onNotify(`Tag "${display}" eliminato.`, 'success');
+      await loadLabelsAndFolders();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile eliminare il tag.', 'error');
+    }
+  };
+
+  const handleOpenRowContextMenu = (e: React.MouseEvent, thread: ThreadSummary) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setShowMoveMenu(false);
+    setShowTagMenu(false);
+    const menuW = 248;
+    const menuH = 420;
+    const x =
+      typeof window !== 'undefined'
+        ? Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 12))
+        : e.clientX;
+    const y =
+      typeof window !== 'undefined'
+        ? Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 12))
+        : e.clientY;
+    setContextMenu({ x, y, thread });
   };
 
   const requestCreateTaskFromEmail = async (msg: ParsedMessage) => {
@@ -2263,11 +2733,11 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   }, [activeThread, onActiveThreadContextChange]);
 
-  const handleSummarizeWithGemini = async () => {
-    if (!activeThread || summarizingThread) return;
+  const handleSummarizeWithGemini = async (targetThread: ThreadSummary | null = activeThread) => {
+    if (!targetThread || summarizingThread) return;
     setSummarizingThread(true);
     try {
-      const serialized = serializeThreadForGemini(activeThread);
+      const serialized = serializeThreadForGemini(targetThread);
       const text = await askGeminiAssist(token, {
         task: 'summarize_thread',
         prompt: '',
@@ -2286,11 +2756,11 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const handleGeminiReplyDraft = async () => {
-    if (!activeThread || draftingGeminiReply) return;
+  const handleGeminiReplyDraft = async (targetThread: ThreadSummary | null = activeThread) => {
+    if (!targetThread || draftingGeminiReply) return;
     setDraftingGeminiReply(true);
     try {
-      const serialized = serializeThreadForGemini(activeThread);
+      const serialized = serializeThreadForGemini(targetThread);
       const draft = await askGeminiAssist(token, {
         task: 'draft_email',
         prompt:
@@ -2298,7 +2768,7 @@ export const MailView: React.FC<MailViewProps> = ({
         tone: 'Formale',
         context: serialized,
       });
-      buildReplyCompose('reply', activeThread.lastMessage, draft.trim());
+      buildReplyCompose('reply', targetThread.lastMessage, draft.trim());
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Impossibile generare la bozza.';
       if (msg.toLowerCase().includes('scaduta') || msg.toLowerCase().includes('401')) {
@@ -2311,22 +2781,22 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const handleExtractEventWithGemini = async () => {
-    if (!activeThread || extractingEvent) return;
+  const handleExtractEventWithGemini = async (targetThread: ThreadSummary | null = activeThread) => {
+    if (!targetThread || extractingEvent) return;
     setExtractingEvent(true);
     try {
-      const serialized = serializeThreadForGemini(activeThread);
+      const serialized = serializeThreadForGemini(targetThread);
       const extracted = await extractCalendarEventFromEmail(token, serialized);
       const attendeesSet = Array.from(
         new Set(
-          [...(extracted.attendees || []), activeThread.lastMessage.fromEmail].filter(
+          [...(extracted.attendees || []), targetThread.lastMessage.fromEmail].filter(
             (e) => e && e.includes('@') && e.toLowerCase() !== userEmail.toLowerCase()
           )
         )
       );
       onScheduleFromEmail(
-        extracted.summary || activeThread.lastMessage.subject,
-        extracted.description || `Rif. email: ${activeThread.lastMessage.subject}`,
+        extracted.summary || targetThread.lastMessage.subject,
+        extracted.description || `Rif. email: ${targetThread.lastMessage.subject}`,
         attendeesSet.join(', '),
         {
           startDateTime: extracted.startDateTime || undefined,
@@ -2402,37 +2872,11 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   }, [activeThread, orderedMessages, highlightedUnreadMsgIds]);
 
-  const sanitizedMessagesById = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const msg of orderedMessages) {
-      if (msg.htmlBody) {
-        map[msg.id] = sanitizeEmailHtmlWithImages(msg.htmlBody, cidMapsByMsgId[msg.id] || {});
-      } else {
-        map[msg.id] = '';
-      }
-    }
-    return map;
-  }, [orderedMessages, cidMapsByMsgId]);
-
   const resolvePresence = (email?: string): ZenoPresenceStatus | undefined => {
     if (!email || !presenceByEmail) return undefined;
     const key = normalizeEmailKey(email);
     return key ? presenceByEmail[key] : undefined;
   };
-
-  const toPrintableGmailMessage = (msg: ParsedMessage) => ({
-    subject: msg.subject,
-    fromName: msg.fromName,
-    fromEmail: msg.fromEmail,
-    to: msg.to,
-    cc: msg.cc,
-    dateMs: msg.internalDate,
-    htmlBody: sanitizedMessagesById[msg.id] || '',
-    textBody: msg.textBody || msg.snippet,
-    attachments: msg.attachments
-      .filter((att) => !isAttachmentReferencedInline(att, msg.htmlBody))
-      .map((att) => ({ filename: att.filename, size: att.size })),
-  });
 
   const runPrintDoc = async (docData: PrintableEmailDocument) => {
     try {
@@ -2497,7 +2941,16 @@ export const MailView: React.FC<MailViewProps> = ({
       Boolean(target?.isContentEditable);
 
     if (e.key === 'Escape') {
-      if (shortcutsHelpOpen) {
+      if (contextMenu) {
+        e.preventDefault();
+        setContextMenu(null);
+      } else if (readerModalThread) {
+        e.preventDefault();
+        setReaderModalThread(null);
+      } else if (detachedPopupThread) {
+        e.preventDefault();
+        setDetachedPopupThread(null);
+      } else if (shortcutsHelpOpen) {
         e.preventDefault();
         setShortcutsHelpOpen(false);
       }
@@ -2585,6 +3038,805 @@ export const MailView: React.FC<MailViewProps> = ({
     window.addEventListener('keydown', listener);
     return () => window.removeEventListener('keydown', listener);
   }, []);
+
+  const detachedDragOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isDraggingDetached) return;
+    const onMove = (ev: MouseEvent) => {
+      const w = Math.min(820, window.innerWidth - 32);
+      const nextX = Math.max(8, Math.min(window.innerWidth - w - 8, ev.clientX - detachedDragOffsetRef.current.dx));
+      const nextY = Math.max(8, Math.min(window.innerHeight - 120, ev.clientY - detachedDragOffsetRef.current.dy));
+      setDetachedPos({ x: nextX, y: nextY });
+    };
+    const onUp = () => {
+      setIsDraggingDetached(false);
+      document.body.style.userSelect = '';
+    };
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isDraggingDetached]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = (ev: MouseEvent) => {
+      if (contextMenuRef.current && contextMenuRef.current.contains(ev.target as Node)) return;
+      setContextMenu(null);
+    };
+    const closeOnScroll = () => setContextMenu(null);
+    window.addEventListener('mousedown', closeMenu);
+    window.addEventListener('blur', closeOnScroll);
+    return () => {
+      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('blur', closeOnScroll);
+    };
+  }, [contextMenu]);
+
+  const toPrintableMsgForReader = (msg: ParsedMessage) => ({
+    subject: msg.subject,
+    fromName: msg.fromName,
+    fromEmail: msg.fromEmail,
+    to: msg.to,
+    cc: msg.cc,
+    dateMs: msg.internalDate,
+    htmlBody: msg.htmlBody
+      ? sanitizeEmailHtmlWithImages(msg.htmlBody, cidMapsByMsgId[msg.id] || {})
+      : '',
+    textBody: msg.textBody || msg.snippet,
+    attachments: msg.attachments
+      .filter((att) => !isAttachmentReferencedInline(att, msg.htmlBody))
+      .map((att) => ({ filename: att.filename, size: att.size })),
+  });
+
+  const renderThreadReaderContent = (
+    thread: ThreadSummary,
+    mode: 'pane' | 'modal' | 'popup',
+    isLoadingBody: boolean
+  ) => {
+    const msgs =
+      thread.messages.length > 0
+        ? [...thread.messages]
+        : thread.lastMessage
+        ? [thread.lastMessage]
+        : [];
+    msgs.sort((a, b) =>
+      conversationOrder === 'newest-first'
+        ? b.internalDate - a.internalDate
+        : a.internalDate - b.internalDate
+    );
+
+    const liveThread = threads.find((t) => t.id === thread.id) || thread;
+    const appliedTags = getThreadTagLabels(liveThread);
+    const headerDraftMsg =
+      msgs.find((m) => m.isDraft) ||
+      (thread.lastMessage.isDraft || activeFolder === 'DRAFT' ? thread.lastMessage : null);
+    const lastExportEntry = getOrCreateSyncExportEntry(thread.lastMessage);
+
+    return (
+      <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-4 sm:p-6' : 'p-4 sm:p-5'}>
+        {mode === 'pane' && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedThreadId(null);
+              selectedThreadIdRef.current = null;
+              setActiveThread(null);
+            }}
+            className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-[#0F6CBD] lg:hidden"
+          >
+            ← Torna alla lista
+          </button>
+        )}
+
+        {/* Subject Header & Cross-Workspace Actions */}
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <h1 className="font-display text-lg font-bold leading-snug text-slate-900 dark:text-white">
+                {thread.lastMessage.subject}
+              </h1>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  {msgs.length} {msgs.length === 1 ? 'messaggio' : 'messaggi nella conversazione'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {liveThread.isUnread
+                    ? mode === 'pane' && autoReadCountdown !== null
+                      ? `Da leggere (letto tra ${autoReadCountdown}s)`
+                      : 'Da leggere'
+                    : 'Già letto'}
+                </span>
+              </div>
+
+              {(appliedTags.length > 0 || userTagLabels.length > 0) && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {appliedTags.map((lbl) => {
+                    const bg = lbl.color?.backgroundColor || '#4986e7';
+                    const fg = lbl.color?.textColor || '#ffffff';
+                    return (
+                      <span
+                        key={lbl.id}
+                        style={{ backgroundColor: bg, color: fg }}
+                        className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold shadow-2xs"
+                      >
+                        <Tag className="h-3 w-3" />
+                        <span>{getTagDisplayName(lbl.name)}</span>
+                        <button
+                          type="button"
+                          onClick={() => requestToggleTag([thread.id], lbl, false)}
+                          className="ml-0.5 rounded-full p-0.5 opacity-80 hover:opacity-100"
+                          title={`Rimuovi tag ${getTagDisplayName(lbl.name)}`}
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                  {userTagLabels
+                    .filter((lbl) => !appliedTags.some((a) => a.id === lbl.id))
+                    .slice(0, 4)
+                    .map((lbl) => {
+                      const dot = lbl.color?.backgroundColor || '#4986e7';
+                      return (
+                        <button
+                          key={lbl.id}
+                          type="button"
+                          onClick={() => requestToggleTag([thread.id], lbl, true)}
+                          className="inline-flex items-center gap-1 rounded border border-dashed border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          title={`Applica tag ${getTagDisplayName(lbl.name)}`}
+                        >
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{ backgroundColor: dot }}
+                          />
+                          <span>+ {getTagDisplayName(lbl.name)}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {mode === 'pane' && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenThreadInPopup(thread)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  title="Apri questa email in un popup separato e spostabile"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Popup
+                </button>
+              )}
+              {headerDraftMsg && (
+                <>
+                  <button
+                    type="button"
+                    disabled={draftActionKey !== null}
+                    onClick={() => handleSendDraftNow(headerDraftMsg)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
+                    title="Invia questa bozza ora"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Invia
+                  </button>
+                  <button
+                    type="button"
+                    disabled={draftActionKey !== null}
+                    onClick={() => void handleEditDraft(headerDraftMsg)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
+                    title="Modifica questa bozza"
+                  >
+                    {draftActionKey === `${headerDraftMsg.id}:edit` ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <PenSquare className="h-3.5 w-3.5" />
+                    )}
+                    Modifica
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={summarizingThread}
+                onClick={() => void handleSummarizeWithGemini(thread)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                title="Riassumi questa conversazione con Gemini"
+              >
+                {summarizingThread ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                Riassumi con Gemini
+              </button>
+              {msgs.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConversationOrder(
+                      conversationOrder === 'newest-first' ? 'oldest-first' : 'newest-first'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  title="Cambia l'ordine cronologico dei messaggi nella conversazione"
+                >
+                  <ArrowUpDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  {conversationOrder === 'newest-first' ? 'Ultimo in cima' : 'Ultimo in fondo'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  void runPrintDoc({
+                    threadSubject: thread.lastMessage.subject,
+                    messages: msgs.map(toPrintableMsgForReader),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Stampa questa email"
+              >
+                <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Stampa
+              </button>
+              <button
+                type="button"
+                disabled={exportingPdfKey !== null}
+                onClick={() =>
+                  void runPdfExport(`thread:${thread.id}`, {
+                    threadSubject: thread.lastMessage.subject,
+                    messages: msgs.map(toPrintableMsgForReader),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Esporta e scarica questa email in formato PDF"
+              >
+                {exportingPdfKey === `thread:${thread.id}` ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                )}
+                Stampa PDF
+              </button>
+              <a
+                draggable
+                href={lastExportEntry.msgUrl}
+                download={lastExportEntry.msgName}
+                onDragStart={(e) => startDragGmailExport(e, thread.lastMessage, 'msg')}
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleSaveGmailMessageAs(thread.lastMessage, 'msg');
+                }}
+                className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .MSG"
+              >
+                <GripVertical className="h-3 w-3 opacity-45" />
+                {savingMsgId === `${thread.lastMessage.id}:msg` ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                )}
+                Salva .MSG
+              </a>
+              <a
+                draggable
+                href={lastExportEntry.emlUrl}
+                download={lastExportEntry.emlName}
+                onDragStart={(e) => startDragGmailExport(e, thread.lastMessage, 'eml')}
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleSaveGmailMessageAs(thread.lastMessage, 'eml');
+                }}
+                className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .EML"
+              >
+                <GripVertical className="h-3 w-3 opacity-45" />
+                {savingMsgId === `${thread.lastMessage.id}:eml` ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                )}
+                Salva .EML
+              </a>
+              <button
+                type="button"
+                onClick={() => requestCreateTaskFromEmail(thread.lastMessage)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Trasforma questa email in attività Google Tasks"
+              >
+                <CheckSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Crea attività
+              </button>
+              <button
+                type="button"
+                disabled={extractingEvent}
+                onClick={() => void handleExtractEventWithGemini(thread)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                title="Estrai data, titolo e partecipanti con Gemini per Google Calendar"
+              >
+                {extractingEvent ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CalendarPlus className="h-3.5 w-3.5" />
+                )}
+                Estrai evento
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onScheduleFromEmail(
+                    thread.lastMessage.subject,
+                    `Rif. email da ${thread.lastMessage.fromName}: ${thread.lastMessage.snippet}`,
+                    thread.lastMessage.fromEmail
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Pianifica riunione in Google Calendar con il mittente"
+              >
+                <CalendarPlus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Riunione
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSendToWhatsApp(
+                    `Rif. email "${thread.lastMessage.subject}" da ${thread.lastMessage.fromName}:\n${thread.lastMessage.snippet}`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Invia riepilogo su WhatsApp"
+              >
+                <MessageCircle className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                WhatsApp
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Gemini Thread Summary Card */}
+        {(summarizingThread || threadSummary) && (
+          <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-900/60 dark:bg-sky-950/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                <Sparkles className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span>Riepilogo Gemini</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {threadSummary && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={draftingGeminiReply}
+                      onClick={() => void handleGeminiReplyDraft(thread)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                    >
+                      {draftingGeminiReply ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Reply className="h-3 w-3" />
+                      )}
+                      Bozza risposta con Gemini
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(threadSummary);
+                          setSummaryCopied(true);
+                          setTimeout(() => setSummaryCopied(false), 1800);
+                        } catch {
+                          onNotify('Copia non riuscita.', 'error');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      {summaryCopied ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          Copiato
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copia
+                        </>
+                      )}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setThreadSummary(null)}
+                  className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  title="Chiudi riepilogo"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            {summarizingThread ? (
+              <div className="mt-2.5 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
+                Analisi della conversazione in corso...
+              </div>
+            ) : (
+              <div className="mt-2.5 whitespace-pre-wrap text-xs leading-relaxed text-slate-800 dark:text-slate-200 sm:text-sm">
+                {threadSummary}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Conversation Messages */}
+        <div className="mt-4 space-y-3">
+          {isLoadingBody && thread.messages.length === 0 && (
+            <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2 text-xs font-medium text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>Caricamento contenuto completo del messaggio...</span>
+            </div>
+          )}
+          {msgs.map((msg) => {
+            const isExpanded = expandedMessages[msg.id] ?? true;
+            const isHighlightedUnread =
+              msg.isUnread || highlightedUnreadMsgIds.includes(msg.id);
+            const sanitizedHtml = msg.htmlBody
+              ? sanitizeEmailHtmlWithImages(msg.htmlBody, cidMapsByMsgId[msg.id] || {})
+              : '';
+            const visibleAttachments = msg.attachments.filter(
+              (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+            );
+            const msgExportEntry = getOrCreateSyncExportEntry(msg);
+
+            return (
+              <div
+                key={msg.id}
+                ref={(node) => {
+                  if (mode === 'pane') {
+                    if (node) messageCardRefs.current.set(msg.id, node);
+                    else messageCardRefs.current.delete(msg.id);
+                  }
+                }}
+                className={`overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-900 ${
+                  isHighlightedUnread
+                    ? 'border-l-4 border-sky-300 border-l-[#0F6CBD] ring-1 ring-sky-200/80 dark:border-sky-800 dark:border-l-[#479EF5] dark:ring-sky-900/60'
+                    : 'border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                {/* Message Header */}
+                <div
+                  onClick={() =>
+                    setExpandedMessages((prev) => ({
+                      ...prev,
+                      [msg.id]: !isExpanded,
+                    }))
+                  }
+                  className={`flex cursor-pointer items-center justify-between gap-3 px-5 py-3.5 transition-colors ${
+                    isHighlightedUnread
+                      ? 'bg-sky-50/65 hover:bg-sky-50 dark:bg-sky-950/30 dark:hover:bg-sky-950/45'
+                      : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <UserAvatar
+                      name={msg.fromName}
+                      email={msg.fromEmail}
+                      contacts={contacts}
+                      selfEmail={userEmail}
+                      selfPhotoUrl={selfPhotoUrl}
+                      presenceStatus={resolvePresence(msg.fromEmail)}
+                      size="lg"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isHighlightedUnread && (
+                          <span className="rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                            Nuova email
+                          </span>
+                        )}
+                        <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                          {msg.fromName}
+                        </span>
+                        {msg.fromEmail &&
+                          msg.fromEmail.toLowerCase() !== msg.fromName.toLowerCase() && (
+                            <span className="truncate text-xs text-slate-500 dark:text-slate-400">
+                              &lt;{msg.fromEmail}&gt;
+                            </span>
+                          )}
+                        {msg.fromEmail &&
+                          (() => {
+                            const matched = contactByEmail.get(
+                              msg.fromEmail.trim().toLowerCase()
+                            );
+                            const isPersonal = matched?.source === 'personal';
+                            return (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openQuickContactEdit(msg.fromEmail, msg.fromName);
+                                }}
+                                title={
+                                  isPersonal
+                                    ? 'Modifica scheda contatto in 1 click'
+                                    : 'Salva o modifica contatto in Google Contacts'
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                              >
+                                {isPersonal ? (
+                                  <Pencil className="h-3 w-3" />
+                                ) : (
+                                  <UserPlus className="h-3 w-3" />
+                                )}
+                                <span>
+                                  {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
+                                </span>
+                              </button>
+                            );
+                          })()}
+                      </div>
+                      <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                        A: {msg.to || 'me'}
+                        {msg.cc ? ` · Cc: ${msg.cc}` : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span
+                      className={`font-mono text-xs tabular-nums ${
+                        isHighlightedUnread
+                          ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {new Date(msg.internalDate).toLocaleString('it-IT', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    {isExpanded ? (
+                      <ChevronDown className="h-4 w-4 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-slate-400" />
+                    )}
+                  </div>
+                </div>
+
+                {/* Message Body + Top Action Bar + Attachments */}
+                {isExpanded && (
+                  <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
+                    {/* Top Reply / Reply All / Forward & Message Actions */}
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(msg.isDraft || (activeFolder === 'DRAFT' && msgs.length === 1)) && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={draftActionKey !== null}
+                              onClick={() => handleSendDraftNow(msg)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                            >
+                              <Send className="h-3.5 w-3.5" />
+                              Invia
+                            </button>
+                            <button
+                              type="button"
+                              disabled={draftActionKey !== null}
+                              onClick={() => void handleEditDraft(msg)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
+                            >
+                              {draftActionKey === `${msg.id}:edit` ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <PenSquare className="h-3.5 w-3.5" />
+                              )}
+                              Modifica
+                            </button>
+                            <button
+                              type="button"
+                              disabled={draftActionKey !== null}
+                              onClick={() => handleDeleteDraftNow(msg)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Elimina bozza
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => buildReplyCompose('reply', msg)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                          Rispondi
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => buildReplyCompose('replyAll', msg)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Rispondi a tutti
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => buildReplyCompose('forward', msg)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Inoltra
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runPrintDoc({
+                              threadSubject: msg.subject,
+                              messages: [toPrintableMsgForReader(msg)],
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Stampa questo singolo messaggio"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Stampa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exportingPdfKey !== null}
+                          onClick={() =>
+                            void runPdfExport(`msg:${msg.id}`, {
+                              threadSubject: msg.subject,
+                              messages: [toPrintableMsgForReader(msg)],
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Esporta questo messaggio in PDF"
+                        >
+                          {exportingPdfKey === `msg:${msg.id}` ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                          )}
+                          Stampa PDF
+                        </button>
+                        <a
+                          draggable
+                          href={msgExportEntry.msgUrl}
+                          download={msgExportEntry.msgName}
+                          onDragStart={(e) => startDragGmailExport(e, msg, 'msg')}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void handleSaveGmailMessageAs(msg, 'msg');
+                          }}
+                          title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <GripVertical className="h-3 w-3 opacity-45" />
+                          <FileDown className="h-3.5 w-3.5" />
+                          .MSG
+                        </a>
+                        <a
+                          draggable
+                          href={msgExportEntry.emlUrl}
+                          download={msgExportEntry.emlName}
+                          onDragStart={(e) => startDragGmailExport(e, msg, 'eml')}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void handleSaveGmailMessageAs(msg, 'eml');
+                          }}
+                          title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
+                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <GripVertical className="h-3 w-3 opacity-45" />
+                          <FileDown className="h-3.5 w-3.5" />
+                          .EML
+                        </a>
+                      </div>
+                    </div>
+
+                    {visibleAttachments.length > 0 && (
+                      <div className="mb-4 flex flex-wrap gap-2">
+                        {visibleAttachments.map((att) => {
+                          const canPreview = isPreviewableAttachment(att.filename, att.mimeType);
+                          return (
+                            <div
+                              key={att.attachmentId}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  canPreview
+                                    ? openGmailAttachmentPreview(msg, att)
+                                    : handleDownloadAttachment(msg.id, att)
+                                }
+                                className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                title={
+                                  canPreview
+                                    ? 'Anteprima PDF/immagine in Zeno'
+                                    : 'Scarica allegato'
+                                }
+                              >
+                                <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                <span className="max-w-[180px] truncate">{att.filename}</span>
+                              </button>
+                              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                {formatBytes(att.size)}
+                              </span>
+                              {canPreview && (
+                                <button
+                                  type="button"
+                                  onClick={() => openGmailAttachmentPreview(msg, att)}
+                                  className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                  title="Anteprima diretta in Zeno"
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={downloadingAttId === att.attachmentId}
+                                onClick={() => handleDownloadAttachment(msg.id, att)}
+                                className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
+                                title="Scarica allegato"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
+                                className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                                title="Salva allegato su Google Drive"
+                              >
+                                <HardDriveUpload className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* White paper container preserves HTML email contrast in both light & dark modes */}
+                    <div
+                      data-email-paper="1"
+                      className="rounded-lg bg-white p-3 text-slate-900"
+                    >
+                      {sanitizedHtml ? (
+                        <div
+                          className="email-html-body"
+                          dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+                        />
+                      ) : (
+                        <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
+                          {msg.textBody || msg.snippet}
+                        </pre>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   const layoutVars = {
     '--zeno-mail-folders-w': `${foldersW}px`,
@@ -2687,7 +3939,10 @@ export const MailView: React.FC<MailViewProps> = ({
             <button
               type="button"
               disabled={targetThreadIds.length === 0}
-              onClick={() => setShowMoveMenu((v) => !v)}
+              onClick={() => {
+                setShowTagMenu(false);
+                setShowMoveMenu((v) => !v);
+              }}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <FolderInput className="h-3.5 w-3.5 text-slate-500" />
@@ -2695,11 +3950,48 @@ export const MailView: React.FC<MailViewProps> = ({
               <ChevronDown className="h-3 w-3" />
             </button>
             {showMoveMenu && (
-              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-72 w-56 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
-                {userLabels.length === 0 ? (
+              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                {activeFolder !== 'INBOX' && (
+                  <button
+                    type="button"
+                    onClick={() => handleMoveThreadsToInbox(targetThreadIds)}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <Inbox className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    <span>Posta in arrivo</span>
+                  </button>
+                )}
+                {activeFolder !== 'ARCHIVE' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoveMenu(false);
+                      requestArchive(targetThreadIds);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <Archive className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Archivio</span>
+                  </button>
+                )}
+                {activeFolder !== 'TRASH' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoveMenu(false);
+                      requestTrash(targetThreadIds);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                    <span>Posta eliminata</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+                {userFolderLabels.length === 0 ? (
                   <p className="px-3 py-2 text-xs text-slate-500">Nessuna cartella personalizzata</p>
                 ) : (
-                  userLabels.map((lbl) => (
+                  userFolderLabels.map((lbl) => (
                     <button
                       key={lbl.id}
                       type="button"
@@ -2711,6 +4003,106 @@ export const MailView: React.FC<MailViewProps> = ({
                     </button>
                   ))
                 )}
+              </div>
+            )}
+          </div>
+
+          {/* Tag / Category Dropdown */}
+          <div className="relative">
+            <button
+              type="button"
+              disabled={targetThreadIds.length === 0}
+              onClick={() => {
+                setShowMoveMenu(false);
+                setShowTagMenu((v) => !v);
+              }}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+              title="Applica o rimuovi Tag / Categorie senza spostare dalla Posta in arrivo"
+            >
+              <Tag className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span className="hidden md:inline">Tag</span>
+              <ChevronDown className="h-3 w-3" />
+            </button>
+            {showTagMenu && (
+              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                {userTagLabels.length === 0 ? (
+                  <p className="px-3 py-2 text-xs text-slate-500">
+                    Nessun tag creato. Creane uno sotto:
+                  </p>
+                ) : (
+                  userTagLabels.map((lbl) => {
+                    const firstTarget = threads.find((x) => x.id === targetThreadIds[0]);
+                    const hasTag = firstTarget
+                      ? (firstTarget.labelIds || firstTarget.lastMessage.labelIds || []).includes(
+                          lbl.id
+                        )
+                      : false;
+                    const dot = lbl.color?.backgroundColor || '#4986e7';
+                    return (
+                      <button
+                        key={lbl.id}
+                        type="button"
+                        onClick={() => {
+                          setShowTagMenu(false);
+                          requestToggleTag(targetThreadIds, lbl, !hasTag);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: dot }}
+                          />
+                          <span className="truncate">{getTagDisplayName(lbl.name)}</span>
+                        </span>
+                        {hasTag && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+                <div className="mt-1 border-t border-slate-100 p-2 dark:border-slate-700">
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={newTagName}
+                      onChange={(e) => setNewTagName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void requestCreateTag();
+                        }
+                      }}
+                      placeholder="Nuovo tag..."
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newTagName.trim()}
+                      onClick={() => void requestCreateTag()}
+                      className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-1">
+                    {ZENO_TAG_PALETTE.map((c, idx) => (
+                      <button
+                        key={c.name}
+                        type="button"
+                        onClick={() => setNewTagColorIdx(idx)}
+                        title={c.name}
+                        style={{ backgroundColor: c.bg }}
+                        className={`h-3.5 w-3.5 rounded-full transition-transform ${
+                          newTagColorIdx === idx
+                            ? 'scale-110 ring-2 ring-slate-900 ring-offset-1 dark:ring-white'
+                            : 'opacity-75 hover:opacity-100'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -2806,6 +4198,28 @@ export const MailView: React.FC<MailViewProps> = ({
             </button>
           </div>
 
+          {onChangeMailConversationView && (
+            <button
+              type="button"
+              onClick={() => onChangeMailConversationView(!mailConversationView)}
+              className={`hidden shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors md:inline-flex ${
+                mailConversationView
+                  ? 'border-[#0F6CBD]/40 bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5]/40 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+              title={
+                mailConversationView
+                  ? 'Conversazioni raggruppate (clicca per vedere messaggi singoli)'
+                  : 'Messaggi singoli (clicca per raggruppare in conversazioni)'
+              }
+            >
+              <MessagesSquare className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">
+                {mailConversationView ? 'Conversazioni' : 'Singole'}
+              </span>
+            </button>
+          )}
+
           <div className="hidden items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800 md:flex">
             {[
               { id: 'right' as const, icon: PanelRight, title: 'Riquadro a destra' },
@@ -2863,50 +4277,6 @@ export const MailView: React.FC<MailViewProps> = ({
         {/* Pane 1: Folders Tree + Gruppi */}
         {!isFoldersCollapsed && (
         <aside className="zeno-scroll hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]">
-          <div className="mb-3">
-            <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Preferiti
-            </p>
-            <div className="mt-0.5 space-y-0.5">
-              {(['INBOX', 'SENT', 'DRAFT'] as SystemFolderKey[]).map((fId) => {
-                const f = SYSTEM_FOLDERS.find((item) => item.id === fId)!;
-                const Icon = f.icon;
-                const unread =
-                  labelById.get(f.id)?.threadsUnread || labelById.get(f.id)?.messagesUnread || 0;
-                const active = activeFolder === f.id;
-                const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(f.id);
-                const isDropHover = dragOverFolderId === f.id;
-                return (
-                  <button
-                    key={`fav-${f.id}`}
-                    type="button"
-                    onClick={() => setActiveFolder(f.id)}
-                    {...getFolderDropProps(f.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      isDropHover
-                        ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
-                        : active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : isDropTarget
-                        ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
           <div className="mb-3">
             <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Cartelle
@@ -3070,10 +4440,127 @@ export const MailView: React.FC<MailViewProps> = ({
             </div>
           </div>
 
+          {/* Tag / Categorie (restano in Posta in arrivo) */}
+          <div className="mb-3">
+            <div className="flex items-center justify-between px-2.5 py-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Tag e Categorie
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowNewTagInput((v) => !v)}
+                className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                title="Crea nuovo Tag / Categoria"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {showNewTagInput && (
+              <div className="mb-2 mt-1 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-950">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newTagName}
+                    onChange={(e) => setNewTagName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void requestCreateTag();
+                      }
+                    }}
+                    placeholder="Nome tag..."
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void requestCreateTag()}
+                    disabled={!newTagName.trim()}
+                    className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                  >
+                    Ok
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  {ZENO_TAG_PALETTE.map((c, idx) => (
+                    <button
+                      key={c.name}
+                      type="button"
+                      onClick={() => setNewTagColorIdx(idx)}
+                      title={c.name}
+                      style={{ backgroundColor: c.bg }}
+                      className={`h-3.5 w-3.5 rounded-full transition-transform ${
+                        newTagColorIdx === idx
+                          ? 'scale-110 ring-2 ring-slate-900 ring-offset-1 dark:ring-white'
+                          : 'opacity-75 hover:opacity-100'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="mt-0.5 space-y-0.5">
+              {userTagLabels.length === 0 ? (
+                <p className="px-2.5 py-1 text-[11px] text-slate-400">
+                  Nessun tag — clicca + per creare
+                </p>
+              ) : (
+                userTagLabels.map((lbl) => {
+                  const active = activeFolder === lbl.id;
+                  const unread = lbl.threadsUnread || 0;
+                  const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(lbl.id);
+                  const isDropHover = dragOverFolderId === lbl.id;
+                  const dot = lbl.color?.backgroundColor || '#4986e7';
+                  return (
+                    <div key={lbl.id} className="group/item flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => setActiveFolder(lbl.id)}
+                        {...getFolderDropProps(lbl.id)}
+                        title={`Tag ${getTagDisplayName(lbl.name)} — trascina qui un'email per taggarla mantenendola in Posta in arrivo`}
+                        className={`flex min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                          isDropHover
+                            ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                            : active
+                            ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                            : isDropTarget
+                            ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
+                            : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: dot }}
+                          />
+                          <span className="truncate">{getTagDisplayName(lbl.name)}</span>
+                        </span>
+                        {unread > 0 && (
+                          <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
+                            {unread}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void requestDeleteTag(lbl)}
+                        title={`Elimina tag ${getTagDisplayName(lbl.name)}`}
+                        className="hidden rounded p-1 text-slate-400 hover:text-red-500 group-hover/item:inline-flex"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
           <div>
             <div className="flex items-center justify-between px-2.5 py-1">
               <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Etichette
+                Cartelle personalizzate
               </p>
               <button
                 type="button"
@@ -3091,6 +4578,12 @@ export const MailView: React.FC<MailViewProps> = ({
                   type="text"
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void requestCreateFolder();
+                    }
+                  }}
                   placeholder="Nome cartella..."
                   className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
@@ -3105,7 +4598,7 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             )}
 
-            {userLabels.length > 6 && (
+            {userFolderLabels.length > 6 && (
               <div className="relative mb-1.5 mt-1 px-1">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
                 <input
@@ -3130,12 +4623,12 @@ export const MailView: React.FC<MailViewProps> = ({
             )}
 
             <div className="mt-0.5 space-y-0.5">
-              {filteredUserLabels.length === 0 && folderFilter.trim() ? (
+              {filteredUserFolderLabels.length === 0 && folderFilter.trim() ? (
                 <p className="px-2.5 py-2 text-[11px] text-slate-400">
                   Nessuna cartella per "{folderFilter.trim()}"
                 </p>
               ) : (
-                filteredUserLabels.map((lbl) => {
+                filteredUserFolderLabels.map((lbl) => {
                   const active = activeFolder === lbl.id;
                   const unread = lbl.threadsUnread || 0;
                   const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(lbl.id);
@@ -3249,33 +4742,61 @@ export const MailView: React.FC<MailViewProps> = ({
                       Gruppo: {g.name}
                     </option>
                   ))}
-                  {userLabels.map((lbl) => (
+                  {userFolderLabels.map((lbl) => (
                     <option key={lbl.id} value={lbl.id}>
                       {lbl.name}
+                    </option>
+                  ))}
+                  {userTagLabels.map((lbl) => (
+                    <option key={lbl.id} value={lbl.id}>
+                      Tag: {getTagDisplayName(lbl.name)}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="flex items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
-                {[
-                  { id: 'all' as const, label: 'Tutti' },
-                  { id: 'unread' as const, label: 'Da leggere' },
-                  { id: 'attachments' as const, label: 'Allegati' },
-                ].map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setFilterMode(f.id)}
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                      filterMode === f.id
-                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+              <div className="flex items-center gap-1.5">
+                <div
+                  className="hidden items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 sm:flex dark:border-slate-700 dark:bg-slate-800"
+                  title="Formato file usato quando trascini un'email dalla lista in una cartella del PC"
+                >
+                  <span className="px-1 text-[10px] font-medium text-slate-400">Drag:</span>
+                  {(['eml', 'msg'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => updateDragFormat(fmt)}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase transition-colors ${
+                        dragFormatState === fmt
+                          ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                          : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
+                      }`}
+                    >
+                      .{fmt}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
+                  {[
+                    { id: 'all' as const, label: 'Tutti' },
+                    { id: 'unread' as const, label: 'Da leggere' },
+                    { id: 'attachments' as const, label: 'Allegati' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setFilterMode(f.id)}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        filterMode === f.id
+                          ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -3296,6 +4817,49 @@ export const MailView: React.FC<MailViewProps> = ({
                       }`}
                     >
                       {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Inbox Tag Filter Bar */}
+            {activeFolder === 'INBOX' && userTagLabels.length > 0 && (
+              <div className="zeno-scroll flex items-center gap-1.5 overflow-x-auto border-b border-slate-200 bg-slate-50/60 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-950/40">
+                <Tag className="h-3 w-3 shrink-0 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() => setInboxTagFilterId('ALL')}
+                  className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                    inboxTagFilterId === 'ALL'
+                      ? 'bg-[#0F6CBD] text-white dark:bg-[#479EF5] dark:text-slate-950'
+                      : 'bg-white text-slate-600 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  Tutti
+                </button>
+                {userTagLabels.map((lbl) => {
+                  const active = inboxTagFilterId === lbl.id;
+                  const dot = lbl.color?.backgroundColor || '#4986e7';
+                  return (
+                    <button
+                      key={lbl.id}
+                      type="button"
+                      onClick={() => setInboxTagFilterId(active ? 'ALL' : lbl.id)}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        active
+                          ? 'ring-2 ring-[#0F6CBD] dark:ring-[#479EF5]'
+                          : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                      style={active ? { backgroundColor: dot, color: lbl.color?.textColor || '#fff' } : undefined}
+                    >
+                      {!active && (
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: dot }}
+                        />
+                      )}
+                      <span>{getTagDisplayName(lbl.name)}</span>
                     </button>
                   );
                 })}
@@ -3400,11 +4964,13 @@ export const MailView: React.FC<MailViewProps> = ({
                     const isSelected = selectedThreadId === t.id && !openedMsgEmail;
                     const isChecked = checkedIds.includes(t.id);
                     const isDraggingRow = draggingThreadIds.includes(t.id);
+                    const rowTags = getThreadTagLabels(t);
 
                     return (
                       <div
                         key={t.id}
                         draggable
+                        onMouseDown={() => prepareRowExport(t)}
                         onDragStart={(e) => {
                           const dragIds = checkedIds.includes(t.id) ? [...checkedIds] : [t.id];
                           setDraggingThreadIds(dragIds);
@@ -3413,12 +4979,13 @@ export const MailView: React.FC<MailViewProps> = ({
                             'application/x-zeno-thread-ids',
                             JSON.stringify(dragIds)
                           );
-                          const fullThread = threadCacheRef.current.get(t.id);
+                          const fullThread = threadCacheRef.current.get(itemCacheKey(t.id));
                           const exportMsg = fullThread?.lastMessage || t.lastMessage;
                           const entry = getOrCreateSyncExportEntry(exportMsg);
                           const fmt = preferredDragFormatRef.current;
                           const exportUrl = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
-                          const exportName = fmt === 'msg' ? entry.msgName : entry.emlName;
+                          const rawName = fmt === 'msg' ? entry.msgName : entry.emlName;
+                          const exportName = rawName.replace(/:/g, '_');
                           e.dataTransfer.setData(
                             'DownloadURL',
                             `application/octet-stream:${exportName}:${exportUrl}`
@@ -3429,7 +4996,10 @@ export const MailView: React.FC<MailViewProps> = ({
                           setDragOverFolderId(null);
                         }}
                         onClick={() => handleSelectThread(t)}
+                        onDoubleClick={() => void handleOpenThreadInModal(t)}
+                        onContextMenu={(e) => handleOpenRowContextMenu(e, t)}
                         onMouseEnter={() => {
+                          prepareRowExport(t);
                           if (hoverPrefetchTimerRef.current) {
                             window.clearTimeout(hoverPrefetchTimerRef.current);
                           }
@@ -3443,7 +5013,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             hoverPrefetchTimerRef.current = null;
                           }
                         }}
-                        title="Trascina su una cartella per spostare, oppure fuori su Desktop/cartella per salvare il file email"
+                        title="Clic per selezionare · Doppio clic per aprire · Tasto destro per popup e opzioni · Trascina su cartella o sul Desktop"
                         className={`group relative flex cursor-pointer items-start gap-2.5 border-l-4 px-3.5 py-3 transition-colors ${
                           isDraggingRow ? 'opacity-60 ' : ''
                         }${
@@ -3537,24 +5107,53 @@ export const MailView: React.FC<MailViewProps> = ({
                           <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
                             {t.snippet}
                           </p>
+                          {rowTags.length > 0 && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              {rowTags.map((lbl) => (
+                                <span
+                                  key={lbl.id}
+                                  style={{
+                                    backgroundColor: lbl.color?.backgroundColor || '#4986e7',
+                                    color: lbl.color?.textColor || '#ffffff',
+                                  }}
+                                  className="rounded px-1.5 py-0.25 text-[10px] font-semibold"
+                                >
+                                  {getTagDisplayName(lbl.name)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
-                        {/* Quick hover star */}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            requestToggleStar(t);
-                          }}
-                          className={`shrink-0 rounded p-1 transition-opacity ${
-                            t.isStarred
-                              ? 'text-amber-500 opacity-100'
-                              : 'text-slate-400 opacity-0 hover:text-amber-500 group-hover:opacity-100'
-                          }`}
-                          title={t.isStarred ? 'Rimuovi contrassegno' : 'Contrassegna'}
-                        >
-                          <Star className={`h-3.5 w-3.5 ${t.isStarred ? 'fill-amber-400' : ''}`} />
-                        </button>
+                        <div className="flex shrink-0 flex-col items-center gap-1">
+                          {/* Quick hover star */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              requestToggleStar(t);
+                            }}
+                            className={`shrink-0 rounded p-1 transition-opacity ${
+                              t.isStarred
+                                ? 'text-amber-500 opacity-100'
+                                : 'text-slate-400 opacity-0 hover:text-amber-500 group-hover:opacity-100'
+                            }`}
+                            title={t.isStarred ? 'Rimuovi contrassegno' : 'Contrassegna'}
+                          >
+                            <Star className={`h-3.5 w-3.5 ${t.isStarred ? 'fill-amber-400' : ''}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleOpenThreadInPopup(t);
+                            }}
+                            className="shrink-0 rounded p-1 text-slate-400 opacity-0 transition-opacity hover:text-[#0F6CBD] group-hover:opacity-100 dark:hover:text-[#479EF5]"
+                            title="Apri in popup separato"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -3846,669 +5445,13 @@ export const MailView: React.FC<MailViewProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="mx-auto max-w-4xl p-4 sm:p-6">
-                  {/* Mobile back button */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedThreadId(null);
-                      setActiveThread(null);
-                    }}
-                    className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-[#0F6CBD] lg:hidden"
-                  >
-                    ← Torna alla lista
-                  </button>
-
-                  {/* Subject Header & Cross-Workspace Actions */}
-                  <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div>
-                        <h1 className="font-display text-lg font-bold leading-snug text-slate-900 dark:text-white">
-                          {activeThread.lastMessage.subject}
-                        </h1>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span>{activeThread.messageCount} messaggi nella conversazione</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {activeThread.isUnread
-                              ? autoReadCountdown !== null
-                                ? `Da leggere (letto tra ${autoReadCountdown}s)`
-                                : 'Da leggere'
-                              : 'Già letto'}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {(() => {
-                          const headerDraftMsg =
-                            activeThread.messages.find((m) => m.isDraft) ||
-                            (activeThread.lastMessage.isDraft || activeFolder === 'DRAFT'
-                              ? activeThread.lastMessage
-                              : null);
-                          if (!headerDraftMsg) return null;
-                          return (
-                            <>
-                              <button
-                                type="button"
-                                disabled={draftActionKey !== null}
-                                onClick={() => handleSendDraftNow(headerDraftMsg)}
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
-                                title="Invia questa bozza ora"
-                              >
-                                <Send className="h-3.5 w-3.5" />
-                                Invia
-                              </button>
-                              <button
-                                type="button"
-                                disabled={draftActionKey !== null}
-                                onClick={() => void handleEditDraft(headerDraftMsg)}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
-                                title="Modifica questa bozza"
-                              >
-                                {draftActionKey === `${headerDraftMsg.id}:edit` ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <PenSquare className="h-3.5 w-3.5" />
-                                )}
-                                Modifica
-                              </button>
-                            </>
-                          );
-                        })()}
-                        <button
-                          type="button"
-                          disabled={summarizingThread}
-                          onClick={handleSummarizeWithGemini}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
-                          title="Riassumi questa conversazione con Gemini"
-                        >
-                          {summarizingThread ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Sparkles className="h-3.5 w-3.5" />
-                          )}
-                          Riassumi con Gemini
-                        </button>
-                        {activeThread.messages.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeConversationOrder(
-                                conversationOrder === 'newest-first'
-                                  ? 'oldest-first'
-                                  : 'newest-first'
-                              )
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                            title="Cambia l'ordine cronologico dei messaggi nella conversazione"
-                          >
-                            <ArrowUpDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                            {conversationOrder === 'newest-first'
-                              ? 'Ultimo in cima'
-                              : 'Ultimo in fondo'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void runPrintDoc({
-                              threadSubject: activeThread.lastMessage.subject,
-                              messages: orderedMessages.map(toPrintableGmailMessage),
-                            })
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Stampa questa conversazione email"
-                        >
-                          <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Stampa
-                        </button>
-                        <button
-                          type="button"
-                          disabled={exportingPdfKey !== null}
-                          onClick={() =>
-                            void runPdfExport(`thread:${activeThread.id}`, {
-                              threadSubject: activeThread.lastMessage.subject,
-                              messages: orderedMessages.map(toPrintableGmailMessage),
-                            })
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Esporta e scarica questa email in formato PDF"
-                        >
-                          {exportingPdfKey === `thread:${activeThread.id}` ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
-                          ) : (
-                            <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                          )}
-                          Stampa PDF
-                        </button>
-                        <button
-                          type="button"
-                          draggable
-                          disabled={savingMsgId !== null}
-                          onDragStart={(e) =>
-                            startDragGmailExport(e, activeThread.lastMessage, 'msg')
-                          }
-                          onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'msg')}
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .MSG"
-                        >
-                          <GripVertical className="h-3 w-3 opacity-45" />
-                          {savingMsgId === `${activeThread.lastMessage.id}:msg` ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
-                          ) : (
-                            <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          )}
-                          Salva .MSG
-                        </button>
-                        <button
-                          type="button"
-                          draggable
-                          disabled={savingMsgId !== null}
-                          onDragStart={(e) =>
-                            startDragGmailExport(e, activeThread.lastMessage, 'eml')
-                          }
-                          onClick={() => handleSaveGmailMessageAs(activeThread.lastMessage, 'eml')}
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .EML"
-                        >
-                          <GripVertical className="h-3 w-3 opacity-45" />
-                          {savingMsgId === `${activeThread.lastMessage.id}:eml` ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
-                          ) : (
-                            <FileDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          )}
-                          Salva .EML
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => requestCreateTaskFromEmail(activeThread.lastMessage)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Trasforma questa email in attività Google Tasks"
-                        >
-                          <CheckSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Crea attività
-                        </button>
-                        <button
-                          type="button"
-                          disabled={extractingEvent}
-                          onClick={handleExtractEventWithGemini}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
-                          title="Estrai data, titolo e partecipanti con Gemini per Google Calendar"
-                        >
-                          {extractingEvent ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <CalendarPlus className="h-3.5 w-3.5" />
-                          )}
-                          Estrai evento
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onScheduleFromEmail(
-                              activeThread.lastMessage.subject,
-                              `Rif. email da ${activeThread.lastMessage.fromName}: ${activeThread.lastMessage.snippet}`,
-                              activeThread.lastMessage.fromEmail
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Pianifica riunione in Google Calendar con il mittente"
-                        >
-                          <CalendarPlus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Riunione
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onSendToWhatsApp(
-                              `Rif. email "${activeThread.lastMessage.subject}" da ${activeThread.lastMessage.fromName}:\n${activeThread.lastMessage.snippet}`
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          title="Invia riepilogo su WhatsApp"
-                        >
-                          <MessageCircle className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                          WhatsApp
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Gemini Thread Summary Card */}
-                  {(summarizingThread || threadSummary) && (
-                    <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-900/60 dark:bg-sky-950/30">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-                          <Sparkles className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          <span>Riepilogo Gemini</span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {threadSummary && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={draftingGeminiReply}
-                                onClick={handleGeminiReplyDraft}
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
-                              >
-                                {draftingGeminiReply ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <Reply className="h-3 w-3" />
-                                )}
-                                Bozza risposta con Gemini
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  try {
-                                    await navigator.clipboard.writeText(threadSummary);
-                                    setSummaryCopied(true);
-                                    setTimeout(() => setSummaryCopied(false), 1800);
-                                  } catch {
-                                    onNotify('Copia non riuscita.', 'error');
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                              >
-                                {summaryCopied ? (
-                                  <>
-                                    <Check className="h-3 w-3 text-emerald-600" />
-                                    Copiato
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3 w-3" />
-                                    Copia
-                                  </>
-                                )}
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setThreadSummary(null)}
-                            className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                            title="Chiudi riepilogo"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      {summarizingThread ? (
-                        <div className="mt-2.5 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Analisi della conversazione in corso...
-                        </div>
-                      ) : (
-                        <div className="mt-2.5 whitespace-pre-wrap text-xs leading-relaxed text-slate-800 dark:text-slate-200 sm:text-sm">
-                          {threadSummary}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Conversation Messages */}
-                  <div className="mt-4 space-y-3">
-                    {loadingThread && activeThread.messages.length === 0 && (
-                      <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2 text-xs font-medium text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Caricamento contenuto completo del messaggio...</span>
-                      </div>
-                    )}
-                    {orderedMessages.map((msg) => {
-                      const isExpanded = expandedMessages[msg.id] ?? true;
-                      const isHighlightedUnread =
-                        msg.isUnread || highlightedUnreadMsgIds.includes(msg.id);
-                      const sanitizedHtml = sanitizedMessagesById[msg.id] || '';
-                      const visibleAttachments = msg.attachments.filter(
-                        (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
-                      );
-
-                      return (
-                        <div
-                          key={msg.id}
-                          ref={(node) => {
-                            if (node) messageCardRefs.current.set(msg.id, node);
-                            else messageCardRefs.current.delete(msg.id);
-                          }}
-                          className={`overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-900 ${
-                            isHighlightedUnread
-                              ? 'border-l-4 border-sky-300 border-l-[#0F6CBD] ring-1 ring-sky-200/80 dark:border-sky-800 dark:border-l-[#479EF5] dark:ring-sky-900/60'
-                              : 'border-slate-200 dark:border-slate-800'
-                          }`}
-                        >
-                          {/* Message Header */}
-                          <div
-                            onClick={() =>
-                              setExpandedMessages((prev) => ({
-                                ...prev,
-                                [msg.id]: !isExpanded,
-                              }))
-                            }
-                            className={`flex cursor-pointer items-center justify-between gap-3 px-5 py-3.5 transition-colors ${
-                              isHighlightedUnread
-                                ? 'bg-sky-50/65 hover:bg-sky-50 dark:bg-sky-950/30 dark:hover:bg-sky-950/45'
-                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-3">
-                              <UserAvatar
-                                name={msg.fromName}
-                                email={msg.fromEmail}
-                                contacts={contacts}
-                                selfEmail={userEmail}
-                                selfPhotoUrl={selfPhotoUrl}
-                                presenceStatus={resolvePresence(msg.fromEmail)}
-                                size="lg"
-                              />
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {isHighlightedUnread && (
-                                    <span className="rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
-                                      Nuova email
-                                    </span>
-                                  )}
-                                  <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                                    {msg.fromName}
-                                  </span>
-                                  {msg.fromEmail &&
-                                    msg.fromEmail.toLowerCase() !== msg.fromName.toLowerCase() && (
-                                      <span className="truncate text-xs text-slate-500 dark:text-slate-400">
-                                        &lt;{msg.fromEmail}&gt;
-                                      </span>
-                                    )}
-                                  {msg.fromEmail &&
-                                    (() => {
-                                      const matched = contactByEmail.get(
-                                        msg.fromEmail.trim().toLowerCase()
-                                      );
-                                      const isPersonal = matched?.source === 'personal';
-                                      return (
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            openQuickContactEdit(msg.fromEmail, msg.fromName);
-                                          }}
-                                          title={
-                                            isPersonal
-                                              ? 'Modifica scheda contatto in 1 click'
-                                              : 'Salva o modifica contatto in Google Contacts'
-                                          }
-                                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
-                                        >
-                                          {isPersonal ? (
-                                            <Pencil className="h-3 w-3" />
-                                          ) : (
-                                            <UserPlus className="h-3 w-3" />
-                                          )}
-                                          <span>
-                                            {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
-                                          </span>
-                                        </button>
-                                      );
-                                    })()}
-                                </div>
-                                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                                  A: {msg.to || 'me'}
-                                  {msg.cc ? ` · Cc: ${msg.cc}` : ''}
-                                </p>
-                              </div>
-                            </div>
-
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span
-                                className={`font-mono text-xs tabular-nums ${
-                                  isHighlightedUnread
-                                    ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
-                                    : 'text-slate-500 dark:text-slate-400'
-                                }`}
-                              >
-                                {new Date(msg.internalDate).toLocaleString('it-IT', {
-                                  day: '2-digit',
-                                  month: 'short',
-                                  year: 'numeric',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}
-                              </span>
-                              {isExpanded ? (
-                                <ChevronDown className="h-4 w-4 text-slate-400" />
-                              ) : (
-                                <ChevronRight className="h-4 w-4 text-slate-400" />
-                              )}
-                            </div>
-                          </div>
-
-                          {/* Message Body + Top Action Bar + Attachments */}
-                          {isExpanded && (
-                            <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
-                              {/* Top Reply / Reply All / Forward & Message Actions */}
-                              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {(msg.isDraft ||
-                                    (activeFolder === 'DRAFT' &&
-                                      orderedMessages.length === 1)) && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={draftActionKey !== null}
-                                        onClick={() => handleSendDraftNow(msg)}
-                                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
-                                      >
-                                        <Send className="h-3.5 w-3.5" />
-                                        Invia
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={draftActionKey !== null}
-                                        onClick={() => void handleEditDraft(msg)}
-                                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
-                                      >
-                                        {draftActionKey === `${msg.id}:edit` ? (
-                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                        ) : (
-                                          <PenSquare className="h-3.5 w-3.5" />
-                                        )}
-                                        Modifica
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={draftActionKey !== null}
-                                        onClick={() => handleDeleteDraftNow(msg)}
-                                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                        Elimina bozza
-                                      </button>
-                                    </>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => buildReplyCompose('reply', msg)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
-                                  >
-                                    <Reply className="h-3.5 w-3.5" />
-                                    Rispondi
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => buildReplyCompose('replyAll', msg)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                  >
-                                    <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                                    Rispondi a tutti
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => buildReplyCompose('forward', msg)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                  >
-                                    <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                                    Inoltra
-                                  </button>
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void runPrintDoc({
-                                        threadSubject: msg.subject,
-                                        messages: [toPrintableGmailMessage(msg)],
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                    title="Stampa questo singolo messaggio"
-                                  >
-                                    <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                                    Stampa
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={exportingPdfKey !== null}
-                                    onClick={() =>
-                                      void runPdfExport(`msg:${msg.id}`, {
-                                        threadSubject: msg.subject,
-                                        messages: [toPrintableGmailMessage(msg)],
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                    title="Esporta questo messaggio in PDF"
-                                  >
-                                    {exportingPdfKey === `msg:${msg.id}` ? (
-                                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
-                                    ) : (
-                                      <FileText className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                                    )}
-                                    Stampa PDF
-                                  </button>
-                                  <button
-                                    type="button"
-                                    draggable
-                                    disabled={savingMsgId !== null}
-                                    onDragStart={(e) => startDragGmailExport(e, msg, 'msg')}
-                                    onClick={() => handleSaveGmailMessageAs(msg, 'msg')}
-                                    title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
-                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                  >
-                                    <GripVertical className="h-3 w-3 opacity-45" />
-                                    <FileDown className="h-3.5 w-3.5" />
-                                    .MSG
-                                  </button>
-                                  <button
-                                    type="button"
-                                    draggable
-                                    disabled={savingMsgId !== null}
-                                    onDragStart={(e) => startDragGmailExport(e, msg, 'eml')}
-                                    onClick={() => handleSaveGmailMessageAs(msg, 'eml')}
-                                    title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
-                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                  >
-                                    <GripVertical className="h-3 w-3 opacity-45" />
-                                    <FileDown className="h-3.5 w-3.5" />
-                                    .EML
-                                  </button>
-                                </div>
-                              </div>
-
-                              {visibleAttachments.length > 0 && (
-                                <div className="mb-4 flex flex-wrap gap-2">
-                                  {visibleAttachments.map((att) => {
-                                    const canPreview = isPreviewableAttachment(
-                                      att.filename,
-                                      att.mimeType
-                                    );
-                                    return (
-                                      <div
-                                        key={att.attachmentId}
-                                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                                      >
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            canPreview
-                                              ? openGmailAttachmentPreview(msg, att)
-                                              : handleDownloadAttachment(msg.id, att)
-                                          }
-                                          className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
-                                          title={
-                                            canPreview
-                                              ? 'Anteprima PDF/immagine in Zeno'
-                                              : 'Scarica allegato'
-                                          }
-                                        >
-                                          <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                                          <span className="max-w-[180px] truncate">
-                                            {att.filename}
-                                          </span>
-                                        </button>
-                                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                          {formatBytes(att.size)}
-                                        </span>
-                                        {canPreview && (
-                                          <button
-                                            type="button"
-                                            onClick={() => openGmailAttachmentPreview(msg, att)}
-                                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
-                                            title="Anteprima diretta in Zeno"
-                                          >
-                                            <Eye className="h-3.5 w-3.5" />
-                                          </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          disabled={downloadingAttId === att.attachmentId}
-                                          onClick={() => handleDownloadAttachment(msg.id, att)}
-                                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
-                                          title="Scarica allegato"
-                                        >
-                                          <Download className="h-3.5 w-3.5" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
-                                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                                          title="Salva allegato su Google Drive"
-                                        >
-                                          <HardDriveUpload className="h-3.5 w-3.5" />
-                                        </button>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-
-                              {/* White paper container preserves HTML email contrast in both light & dark modes */}
-                              <div
-                                data-email-paper="1"
-                                className="rounded-lg bg-white p-3 text-slate-900"
-                              >
-                                {sanitizedHtml ? (
-                                  <div
-                                    className="email-html-body"
-                                    dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-                                  />
-                                ) : (
-                                  <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
-                                    {msg.textBody || msg.snippet}
-                                  </pre>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                renderThreadReaderContent(activeThread, 'pane', loadingThread)
               )}
             </section>
           )}
         </div>
       </div>
+
 
       {previewState && (
         <AttachmentPreviewModal
@@ -4569,6 +5512,347 @@ export const MailView: React.FC<MailViewProps> = ({
           </div>
         </div>
       )}
+      {/* Double-Click Full Reader Modal */}
+      {readerModalThread && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setReaderModalThread(null);
+          }}
+        >
+          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-[#F5F7FA] shadow-2xl dark:border-slate-800 dark:bg-[#0B1120]">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex min-w-0 items-center gap-2">
+                <MailOpen className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  {readerModalThread.lastMessage.subject}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = readerModalThread;
+                    setReaderModalThread(null);
+                    void handleOpenThreadInPopup(target);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  title="Trasforma in finestra popup separata e spostabile"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Popup separato
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReaderModalThread(null)}
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  title="Chiudi (Esc)"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto">
+              {renderThreadReaderContent(readerModalThread, 'modal', readerModalLoading)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Draggable Detached Floating Reader Popup (Right-Click -> Apri in popup separato) */}
+      {detachedPopupThread && (
+        <div
+          style={
+            detachedMaximized
+              ? { inset: '12px' }
+              : {
+                  left: `${detachedPos?.x ?? 48}px`,
+                  top: `${detachedPos?.y ?? 48}px`,
+                  width: 'min(820px, calc(100vw - 24px))',
+                  height: 'min(660px, calc(100vh - 36px))',
+                }
+          }
+          className="fixed z-50 flex flex-col overflow-hidden rounded-xl border border-slate-300 bg-[#F5F7FA] shadow-2xl dark:border-slate-700 dark:bg-[#0B1120]"
+        >
+          <div
+            onMouseDown={(e) => {
+              if (detachedMaximized) return;
+              if ((e.target as HTMLElement).closest('button')) return;
+              const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+              detachedDragOffsetRef.current = {
+                dx: e.clientX - (rect?.left ?? detachedPos?.x ?? 48),
+                dy: e.clientY - (rect?.top ?? detachedPos?.y ?? 48),
+              };
+              setIsDraggingDetached(true);
+            }}
+            className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-2 text-white select-none dark:border-slate-800 ${
+              detachedMaximized ? '' : 'cursor-move'
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <GripHorizontal className="h-4 w-4 shrink-0 text-slate-400" />
+              <span className="truncate text-xs font-semibold">
+                {detachedPopupThread.lastMessage.subject}
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setDetachedMaximized((v) => !v)}
+                className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                title={detachedMaximized ? 'Ripristina dimensione' : 'Espandi'}
+              >
+                {detachedMaximized ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetachedPopupThread(null)}
+                className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
+                title="Chiudi popup"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto">
+            {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="zeno-scroll fixed z-50 max-h-[82vh] w-64 overflow-y-auto rounded-xl border border-slate-200 bg-white py-1.5 text-xs shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void handleOpenThreadInModal(th);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-slate-800 hover:bg-sky-50 dark:text-slate-100 dark:hover:bg-slate-800"
+          >
+            <MailOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span>Apri email</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void handleOpenThreadInPopup(th);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-slate-800 hover:bg-sky-50 dark:text-slate-100 dark:hover:bg-slate-800"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span>Apri in popup separato</span>
+          </button>
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                buildReplyCompose('reply', full.lastMessage);
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Reply className="h-3.5 w-3.5 text-slate-500" />
+            <span>Rispondi</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                buildReplyCompose('replyAll', full.lastMessage);
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <ReplyAll className="h-3.5 w-3.5 text-slate-500" />
+            <span>Rispondi a tutti</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                buildReplyCompose('forward', full.lastMessage);
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Forward className="h-3.5 w-3.5 text-slate-500" />
+            <span>Inoltra</span>
+          </button>
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              requestToggleRead([th.id], th.isUnread);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            {contextMenu.thread.isUnread ? (
+              <MailOpen className="h-3.5 w-3.5 text-slate-500" />
+            ) : (
+              <Mail className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            <span>{contextMenu.thread.isUnread ? 'Segna come letta' : 'Segna come da leggere'}</span>
+          </button>
+
+          {userTagLabels.length > 0 && (
+            <>
+              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+              <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Tag / Categorie
+              </p>
+              {userTagLabels.map((lbl) => {
+                const th = contextMenu.thread;
+                const hasTag = (th.labelIds || th.lastMessage.labelIds || []).includes(lbl.id);
+                const dot = lbl.color?.backgroundColor || '#4986e7';
+                return (
+                  <button
+                    key={lbl.id}
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      requestToggleTag([th.id], lbl, !hasTag);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: dot }}
+                      />
+                      <span className="truncate">{getTagDisplayName(lbl.name)}</span>
+                    </span>
+                    {hasTag && <Check className="h-3 w-3 shrink-0 text-[#0F6CBD]" />}
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+          <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Sposta in
+          </p>
+          {activeFolder !== 'INBOX' && (
+            <button
+              type="button"
+              onClick={() => {
+                const th = contextMenu.thread;
+                setContextMenu(null);
+                handleMoveThreadsToInbox([th.id]);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Inbox className="h-3.5 w-3.5 text-[#0F6CBD]" />
+              <span>Posta in arrivo</span>
+            </button>
+          )}
+          {activeFolder !== 'ARCHIVE' && (
+            <button
+              type="button"
+              onClick={() => {
+                const th = contextMenu.thread;
+                setContextMenu(null);
+                requestArchive([th.id]);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Archive className="h-3.5 w-3.5 text-emerald-600" />
+              <span>Archivio</span>
+            </button>
+          )}
+          {userFolderLabels.map((lbl) => (
+            <button
+              key={lbl.id}
+              type="button"
+              onClick={() => {
+                const th = contextMenu.thread;
+                setContextMenu(null);
+                moveThreadsToLabel(lbl, [th.id]);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Folder className="h-3.5 w-3.5 text-slate-400" />
+              <span className="truncate">{lbl.name}</span>
+            </button>
+          ))}
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                await handleSaveGmailMessageAs(full.lastMessage, 'eml');
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <FileDown className="h-3.5 w-3.5 text-slate-500" />
+            <span>Salva come .EML</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                await handleSaveGmailMessageAs(full.lastMessage, 'msg');
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <FileDown className="h-3.5 w-3.5 text-slate-500" />
+            <span>Salva come .MSG</span>
+          </button>
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              requestTrash([th.id]);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Elimina</span>
+          </button>
+        </div>
+      )}
+
       <ContactEditModal
         open={contactEditTarget !== null}
         token={token}

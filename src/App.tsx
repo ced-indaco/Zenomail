@@ -1729,6 +1729,10 @@ export default function App() {
               }
               mailViewMode={preferences.mailViewMode}
               onChangeMailViewMode={(mode) => updatePreferences({ mailViewMode: mode })}
+              mailConversationView={preferences.mailConversationView}
+              onChangeMailConversationView={(grouped) =>
+                updatePreferences({ mailConversationView: grouped })
+              }
               foldersCollapsed={preferences.mailFoldersCollapsed}
               onToggleFoldersCollapsed={() =>
                 updatePreferences({
@@ -1817,6 +1821,7 @@ export default function App() {
               presenceByEmail={presenceByEmail}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
+              onMailMutated={() => setRefreshTrigger((n) => n + 1)}
               refreshTrigger={refreshTrigger}
             />
           )}
@@ -1849,6 +1854,7 @@ export default function App() {
           {activeModule === 'sheets' && (
             <SheetsView
               token={token}
+              contacts={contacts}
               searchQuery={searchQuery}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
