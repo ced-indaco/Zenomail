@@ -66,6 +66,7 @@ import {
   GmailCategory,
   GmailLabel,
   hasHistoryUpdatesSince,
+  isMessageRealGroupThread,
   listLabels,
   listThreads,
   modifyThreadLabels,
@@ -361,6 +362,10 @@ export const MailView: React.FC<MailViewProps> = ({
   const selectedThreadIdRef = useRef<string | null>(null);
   const folderAbortRef = useRef<AbortController | null>(null);
   const allGroupsRef = useRef<DiscoveredGroup[]>([]);
+  const readingPaneRef = useRef<HTMLElement | null>(null);
+  const messageCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingScrollThreadRef = useRef<string | null>(null);
+  const [highlightedUnreadMsgIds, setHighlightedUnreadMsgIds] = useState<string[]>([]);
   const [cidMapsByMsgId, setCidMapsByMsgId] = useState<Record<string, Record<string, string>>>({});
   const dragExportUrlsRef = useRef<Set<string>>(new Set());
   const dragExportCacheRef = useRef<
@@ -452,7 +457,7 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   }, [token, onAuthExpired]);
 
-  // Discover groups automatically from loaded messages
+  // Discover groups automatically from loaded messages (ignoring newsletters & direct personal mail)
   useEffect(() => {
     if (threads.length === 0) return;
     setDiscoveredGroupsMap((prev) => {
@@ -462,7 +467,10 @@ export const MailView: React.FC<MailViewProps> = ({
         const msgsToScan = th.messages.length > 0 ? th.messages : [th.lastMessage];
         for (const m of msgsToScan) {
           if (!m) continue;
-          const info = extractGroupInfoFromMessage(m);
+          const info = extractGroupInfoFromMessage(m, {
+            userEmail,
+            knownGroupEmails: pinnedGroupEmails,
+          });
           if (info) {
             const existing = next[info.key];
             if (!existing) {
@@ -474,7 +482,7 @@ export const MailView: React.FC<MailViewProps> = ({
       }
       return changed ? next : prev;
     });
-  }, [threads]);
+  }, [threads, userEmail, pinnedGroupEmails]);
 
   const allGroups = useMemo<DiscoveredGroup[]>(() => {
     const map = new Map<string, DiscoveredGroup>();
@@ -518,10 +526,13 @@ export const MailView: React.FC<MailViewProps> = ({
       const queryParts: string[] = [];
 
       if (folder === GROUP_ALL_ID) {
+        const knownParts = allGroupsRef.current
+          .slice(0, 15)
+          .map((g) => `(${g.query})`);
         const pinnedPart = pinnedGroupEmails
-          .map((e) => `(to:${e} OR cc:${e} OR deliveredto:${e})`)
-          .join(' OR ');
-        queryParts.push(pinnedPart ? `(list:* OR ${pinnedPart})` : 'list:*');
+          .map((e) => `(to:${e} OR cc:${e} OR deliveredto:${e})`);
+        const combined = Array.from(new Set([...knownParts, ...pinnedPart]));
+        queryParts.push(combined.length > 0 ? `(${combined.join(' OR ')})` : 'list:googlegroups.com');
       } else if (folder.startsWith(GROUP_PREFIX)) {
         const groupKey = folder.slice(GROUP_PREFIX.length);
         const group = allGroupsRef.current.find((g) => g.key === groupKey);
@@ -716,10 +727,24 @@ export const MailView: React.FC<MailViewProps> = ({
 
         if (controller.signal.aborted) return;
 
+        const knownGroupEmails = Array.from(
+          new Set([
+            ...pinnedGroupEmails.map((e) => e.trim().toLowerCase()),
+            ...allGroupsRef.current.map((g) => g.email.trim().toLowerCase()),
+          ])
+        ).filter(Boolean);
+
+        const loadedThreads =
+          activeFolder === GROUP_ALL_ID
+            ? res.threads.filter((t) =>
+                isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
+              )
+            : res.threads;
+
         if (pageToken) {
           setThreads((prev) => {
             const existingIds = new Set(prev.map((p) => p.id));
-            const combined = [...prev, ...res.threads.filter((t) => !existingIds.has(t.id))];
+            const combined = [...prev, ...loadedThreads.filter((t) => !existingIds.has(t.id))];
             const nextEntry = {
               threads: combined,
               nextPageToken: res.nextPageToken,
@@ -731,9 +756,9 @@ export const MailView: React.FC<MailViewProps> = ({
             return combined;
           });
         } else {
-          setThreads(res.threads);
+          setThreads(loadedThreads);
           const nextEntry = {
-            threads: res.threads,
+            threads: loadedThreads,
             nextPageToken: res.nextPageToken,
             historyId: res.latestHistoryId,
             ts: Date.now(),
@@ -800,12 +825,14 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   }, [draftDirtyTick, activeFolder, userEmail, loadFolderThreads]);
 
-  // Prefetch top 3 visible thread bodies & key sibling folders in background
+  // Prefetch unread + top visible thread bodies & key sibling folders in background
   useEffect(() => {
     if (!token || !isActive || loadingList || threads.length === 0) return;
 
     let cancelled = false;
-    const topTargets = threads.slice(0, 3).map((t) => t.id);
+    const unreadIds = threads.filter((t) => t.isUnread).slice(0, 5).map((t) => t.id);
+    const topIds = threads.slice(0, 5).map((t) => t.id);
+    const topTargets = Array.from(new Set([...unreadIds, ...topIds])).slice(0, 6);
 
     const threadTimer = window.setTimeout(() => {
       if (cancelled) return;
@@ -815,7 +842,7 @@ export const MailView: React.FC<MailViewProps> = ({
           await prefetchThread(id);
         }
       })();
-    }, 180);
+    }, 100);
 
     const siblingTimer =
       activeFolder === 'INBOX' && !searchQuery.trim()
@@ -992,6 +1019,44 @@ export const MailView: React.FC<MailViewProps> = ({
     patchThreadFlagsLocally,
   ]);
 
+  const buildInitialExpandedMap = useCallback((thread: ThreadSummary): Record<string, boolean> => {
+    const msgs = thread.messages || [];
+    if (msgs.length === 0) {
+      return thread.lastMessage ? { [thread.lastMessage.id]: true } : {};
+    }
+    const map: Record<string, boolean> = {};
+    let hasUnread = false;
+    for (const m of msgs) {
+      if (m.isUnread) {
+        map[m.id] = true;
+        hasUnread = true;
+      }
+    }
+    if (thread.lastMessage) {
+      map[thread.lastMessage.id] = true;
+    }
+    if (!hasUnread && msgs.length === 1) {
+      map[msgs[0].id] = true;
+    }
+    return map;
+  }, []);
+
+  const applyLoadedThread = useCallback(
+    (thread: ThreadSummary) => {
+      setActiveThread(thread);
+      setExpandedMessages(buildInitialExpandedMap(thread));
+      const unreadIds =
+        thread.messages.length > 0
+          ? thread.messages.filter((m) => m.isUnread).map((m) => m.id)
+          : thread.isUnread && thread.lastMessage
+          ? [thread.lastMessage.id]
+          : [];
+      setHighlightedUnreadMsgIds(unreadIds);
+      pendingScrollThreadRef.current = thread.id;
+    },
+    [buildInitialExpandedMap]
+  );
+
   const handleSelectThread = async (summary: ThreadSummary) => {
     autoReadCancelledRef.current = null;
     setOpenedMsgEmail(null);
@@ -1001,15 +1066,12 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const cachedFull = threadCacheRef.current.get(summary.id);
     if (cachedFull && cachedFull.messages.length > 0) {
-      setActiveThread(cachedFull);
-      setExpandedMessages({ [cachedFull.lastMessage.id]: true });
+      applyLoadedThread(cachedFull);
       setLoadingThread(false);
       return;
     }
 
-    setActiveThread(summary);
-    const lastId = summary.lastMessage.id;
-    setExpandedMessages({ [lastId]: true });
+    applyLoadedThread(summary);
 
     if (summary.messages.length > 0) {
       threadCacheRef.current.set(summary.id, summary);
@@ -1023,8 +1085,7 @@ export const MailView: React.FC<MailViewProps> = ({
       if (selectedThreadIdRef.current !== summary.id) return;
       if (fromDb && fromDb.messages.length > 0) {
         threadCacheRef.current.set(fromDb.id, fromDb);
-        setActiveThread(fromDb);
-        setExpandedMessages({ [fromDb.lastMessage.id]: true });
+        applyLoadedThread(fromDb);
         setLoadingThread(false);
         return;
       }
@@ -1033,10 +1094,7 @@ export const MailView: React.FC<MailViewProps> = ({
       threadCacheRef.current.set(full.id, full);
       void setCachedThread(userEmail || 'default', full);
       if (selectedThreadIdRef.current !== summary.id) return;
-      setActiveThread(full);
-      if (full.lastMessage) {
-        setExpandedMessages({ [full.lastMessage.id]: true });
-      }
+      applyLoadedThread(full);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
     } finally {
@@ -1058,8 +1116,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const cachedFull = threadCacheRef.current.get(tid);
     if (cachedFull && cachedFull.messages.length > 0) {
-      setActiveThread(cachedFull);
-      setExpandedMessages({ [cachedFull.lastMessage.id]: true });
+      applyLoadedThread(cachedFull);
       setLoadingThread(false);
       return;
     }
@@ -1070,10 +1127,7 @@ export const MailView: React.FC<MailViewProps> = ({
         const full = await getThread(token, tid);
         if (!active) return;
         threadCacheRef.current.set(full.id, full);
-        setActiveThread(full);
-        if (full.lastMessage) {
-          setExpandedMessages({ [full.lastMessage.id]: true });
-        }
+        applyLoadedThread(full);
       } catch (err) {
         if (err instanceof WorkspaceAuthError) onAuthExpired();
       } finally {
@@ -1084,7 +1138,7 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => {
       active = false;
     };
-  }, [openThreadRequest?.nonce, openThreadRequest?.threadId, token, onAuthExpired]);
+  }, [openThreadRequest?.nonce, openThreadRequest?.threadId, token, onAuthExpired, applyLoadedThread]);
 
   const handleOpenMsgFile = async (file: File) => {
     const lower = file.name.toLowerCase();
@@ -2311,7 +2365,12 @@ export const MailView: React.FC<MailViewProps> = ({
   const activeMessage = activeThread?.lastMessage || null;
   const orderedMessages = useMemo(() => {
     if (!activeThread) return [];
-    const copy = [...activeThread.messages];
+    const copy =
+      activeThread.messages.length > 0
+        ? [...activeThread.messages]
+        : activeThread.lastMessage
+        ? [activeThread.lastMessage]
+        : [];
     copy.sort((a, b) =>
       conversationOrder === 'newest-first'
         ? b.internalDate - a.internalDate
@@ -2319,6 +2378,29 @@ export const MailView: React.FC<MailViewProps> = ({
     );
     return copy;
   }, [activeThread, conversationOrder]);
+
+  // Smoothly jump straight to the newest unread message when opening a conversation
+  useEffect(() => {
+    if (!activeThread || pendingScrollThreadRef.current !== activeThread.id) return;
+    if (orderedMessages.length === 0) return;
+
+    const firstUnreadMsg =
+      orderedMessages.find(
+        (m) => m.isUnread || highlightedUnreadMsgIds.includes(m.id)
+      ) || null;
+
+    pendingScrollThreadRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (firstUnreadMsg) {
+        const el = messageCardRefs.current.get(firstUnreadMsg.id);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+      }
+      readingPaneRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    });
+  }, [activeThread, orderedMessages, highlightedUnreadMsgIds]);
 
   const sanitizedMessagesById = useMemo(() => {
     const map: Record<string, string> = {};
@@ -3362,14 +3444,14 @@ export const MailView: React.FC<MailViewProps> = ({
                           }
                         }}
                         title="Trascina su una cartella per spostare, oppure fuori su Desktop/cartella per salvare il file email"
-                        className={`group relative flex cursor-pointer items-start gap-2.5 px-3.5 py-3 transition-colors ${
+                        className={`group relative flex cursor-pointer items-start gap-2.5 border-l-4 px-3.5 py-3 transition-colors ${
                           isDraggingRow ? 'opacity-60 ' : ''
                         }${
                           isSelected
-                            ? 'bg-sky-50/90 dark:bg-sky-950/45'
+                            ? 'border-l-[#0F6CBD] bg-sky-100/70 dark:border-l-[#479EF5] dark:bg-sky-950/60'
                             : t.isUnread
-                            ? 'bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
-                            : 'bg-slate-50/35 hover:bg-slate-50 dark:bg-slate-900/60 dark:hover:bg-slate-800/70'
+                            ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-sky-950/40'
+                            : 'border-l-transparent bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
                         }`}
                       >
                         <div className="flex shrink-0 flex-col items-center gap-2 pt-0.5">
@@ -3388,8 +3470,8 @@ export const MailView: React.FC<MailViewProps> = ({
                           />
                           {t.isUnread && (
                             <span
-                              className="h-2 w-2 rounded-full bg-[#0F6CBD] dark:bg-[#479EF5]"
-                              title="Non letto"
+                              className="h-2.5 w-2.5 rounded-full bg-[#0F6CBD] ring-2 ring-sky-200 dark:bg-[#479EF5] dark:ring-sky-900"
+                              title="Nuova email non letta"
                             />
                           )}
                         </div>
@@ -3406,20 +3488,27 @@ export const MailView: React.FC<MailViewProps> = ({
 
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
-                            <p
-                              className={`truncate text-xs ${
-                                t.isUnread
-                                  ? 'font-bold text-slate-900 dark:text-white'
-                                  : 'font-medium text-slate-700 dark:text-slate-200'
-                              }`}
-                            >
-                              {last.fromName}
-                              {t.messageCount > 1 && (
-                                <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
-                                  ({t.messageCount})
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {t.isUnread && (
+                                <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                                  Nuova
                                 </span>
                               )}
-                            </p>
+                              <p
+                                className={`truncate text-xs ${
+                                  t.isUnread
+                                    ? 'font-bold text-slate-950 dark:text-white'
+                                    : 'font-medium text-slate-700 dark:text-slate-200'
+                                }`}
+                              >
+                                {last.fromName}
+                                {t.messageCount > 1 && (
+                                  <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
+                                    ({t.messageCount})
+                                  </span>
+                                )}
+                              </p>
+                            </div>
                             <div className="flex shrink-0 items-center gap-1.5">
                               {t.hasAttachments && (
                                 <Paperclip className="h-3 w-3 text-slate-400" />
@@ -3427,7 +3516,7 @@ export const MailView: React.FC<MailViewProps> = ({
                               <span
                                 className={`font-mono text-[11px] tabular-nums ${
                                   t.isUnread
-                                    ? 'font-semibold text-[#0F6CBD] dark:text-[#479EF5]'
+                                    ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
                                     : 'text-slate-400'
                                 }`}
                               >
@@ -3439,7 +3528,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           <p
                             className={`mt-0.5 truncate text-xs ${
                               t.isUnread
-                                ? 'font-semibold text-slate-900 dark:text-slate-100'
+                                ? 'font-bold text-slate-950 dark:text-white'
                                 : 'font-normal text-slate-700 dark:text-slate-300'
                             }`}
                           >
@@ -3516,6 +3605,7 @@ export const MailView: React.FC<MailViewProps> = ({
           {/* Pane 3: Reading Pane */}
           {readingPaneLayout !== 'hidden' && (
             <section
+              ref={readingPaneRef}
               className={`zeno-scroll flex-1 overflow-y-auto bg-[#F5F7FA] dark:bg-[#0B1120] ${
                 selectedThreadId || openedMsgEmail ? 'block' : 'hidden lg:block'
               }`}
@@ -4061,53 +4151,76 @@ export const MailView: React.FC<MailViewProps> = ({
 
                   {/* Conversation Messages */}
                   <div className="mt-4 space-y-3">
-                    {loadingThread && orderedMessages.length === 0 ? (
-                      <div className="h-48 animate-pulse rounded-xl bg-white dark:bg-slate-900" />
-                    ) : (
-                      orderedMessages.map((msg) => {
-                        const isExpanded = expandedMessages[msg.id] ?? true;
-                        const sanitizedHtml = sanitizedMessagesById[msg.id] || '';
-                        const visibleAttachments = msg.attachments.filter(
-                          (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
-                        );
+                    {loadingThread && activeThread.messages.length === 0 && (
+                      <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2 text-xs font-medium text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Caricamento contenuto completo del messaggio...</span>
+                      </div>
+                    )}
+                    {orderedMessages.map((msg) => {
+                      const isExpanded = expandedMessages[msg.id] ?? true;
+                      const isHighlightedUnread =
+                        msg.isUnread || highlightedUnreadMsgIds.includes(msg.id);
+                      const sanitizedHtml = sanitizedMessagesById[msg.id] || '';
+                      const visibleAttachments = msg.attachments.filter(
+                        (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+                      );
 
-                        return (
+                      return (
+                        <div
+                          key={msg.id}
+                          ref={(node) => {
+                            if (node) messageCardRefs.current.set(msg.id, node);
+                            else messageCardRefs.current.delete(msg.id);
+                          }}
+                          className={`overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-900 ${
+                            isHighlightedUnread
+                              ? 'border-l-4 border-sky-300 border-l-[#0F6CBD] ring-1 ring-sky-200/80 dark:border-sky-800 dark:border-l-[#479EF5] dark:ring-sky-900/60'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          {/* Message Header */}
                           <div
-                            key={msg.id}
-                            className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+                            onClick={() =>
+                              setExpandedMessages((prev) => ({
+                                ...prev,
+                                [msg.id]: !isExpanded,
+                              }))
+                            }
+                            className={`flex cursor-pointer items-center justify-between gap-3 px-5 py-3.5 transition-colors ${
+                              isHighlightedUnread
+                                ? 'bg-sky-50/65 hover:bg-sky-50 dark:bg-sky-950/30 dark:hover:bg-sky-950/45'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                            }`}
                           >
-                            {/* Message Header */}
-                            <div
-                              onClick={() =>
-                                setExpandedMessages((prev) => ({
-                                  ...prev,
-                                  [msg.id]: !isExpanded,
-                                }))
-                              }
-                              className="flex cursor-pointer items-center justify-between gap-3 px-5 py-3.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                            >
-                              <div className="flex min-w-0 items-center gap-3">
-                                <UserAvatar
-                                  name={msg.fromName}
-                                  email={msg.fromEmail}
-                                  contacts={contacts}
-                                  selfEmail={userEmail}
-                                  selfPhotoUrl={selfPhotoUrl}
-                                  presenceStatus={resolvePresence(msg.fromEmail)}
-                                  size="lg"
-                                />
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                                      {msg.fromName}
+                            <div className="flex min-w-0 items-center gap-3">
+                              <UserAvatar
+                                name={msg.fromName}
+                                email={msg.fromEmail}
+                                contacts={contacts}
+                                selfEmail={userEmail}
+                                selfPhotoUrl={selfPhotoUrl}
+                                presenceStatus={resolvePresence(msg.fromEmail)}
+                                size="lg"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {isHighlightedUnread && (
+                                    <span className="rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                                      Nuova email
                                     </span>
-                                    {msg.fromEmail &&
-                                      msg.fromEmail.toLowerCase() !== msg.fromName.toLowerCase() && (
-                                        <span className="truncate text-xs text-slate-500 dark:text-slate-400">
-                                          &lt;{msg.fromEmail}&gt;
-                                        </span>
-                                      )}
-                                    {msg.fromEmail && (() => {
+                                  )}
+                                  <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                                    {msg.fromName}
+                                  </span>
+                                  {msg.fromEmail &&
+                                    msg.fromEmail.toLowerCase() !== msg.fromName.toLowerCase() && (
+                                      <span className="truncate text-xs text-slate-500 dark:text-slate-400">
+                                        &lt;{msg.fromEmail}&gt;
+                                      </span>
+                                    )}
+                                  {msg.fromEmail &&
+                                    (() => {
                                       const matched = contactByEmail.get(
                                         msg.fromEmail.trim().toLowerCase()
                                       );
@@ -4131,124 +4244,50 @@ export const MailView: React.FC<MailViewProps> = ({
                                           ) : (
                                             <UserPlus className="h-3 w-3" />
                                           )}
-                                          <span>{isPersonal ? 'Modifica contatto' : 'Salva contatto'}</span>
+                                          <span>
+                                            {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
+                                          </span>
                                         </button>
                                       );
                                     })()}
-                                  </div>
-                                  <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                                    A: {msg.to || 'me'}
-                                    {msg.cc ? ` · Cc: ${msg.cc}` : ''}
-                                  </p>
                                 </div>
-                              </div>
-
-                              <div className="flex shrink-0 items-center gap-2">
-                                <span className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                                  {new Date(msg.internalDate).toLocaleString('it-IT', {
-                                    day: '2-digit',
-                                    month: 'short',
-                                    year: 'numeric',
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
-                                {isExpanded ? (
-                                  <ChevronDown className="h-4 w-4 text-slate-400" />
-                                ) : (
-                                  <ChevronRight className="h-4 w-4 text-slate-400" />
-                                )}
+                                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                                  A: {msg.to || 'me'}
+                                  {msg.cc ? ` · Cc: ${msg.cc}` : ''}
+                                </p>
                               </div>
                             </div>
 
-                            {/* Message Body + Attachments */}
-                            {isExpanded && (
-                              <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
-                                {visibleAttachments.length > 0 && (
-                                  <div className="mb-4 flex flex-wrap gap-2">
-                                    {visibleAttachments.map((att) => {
-                                      const canPreview = isPreviewableAttachment(
-                                        att.filename,
-                                        att.mimeType
-                                      );
-                                      return (
-                                        <div
-                                          key={att.attachmentId}
-                                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                                        >
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              canPreview
-                                                ? openGmailAttachmentPreview(msg, att)
-                                                : handleDownloadAttachment(msg.id, att)
-                                            }
-                                            className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
-                                            title={
-                                              canPreview
-                                                ? 'Anteprima PDF/immagine in Zeno'
-                                                : 'Scarica allegato'
-                                            }
-                                          >
-                                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                                            <span className="max-w-[180px] truncate">
-                                              {att.filename}
-                                            </span>
-                                          </button>
-                                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                            {formatBytes(att.size)}
-                                          </span>
-                                          {canPreview && (
-                                            <button
-                                              type="button"
-                                              onClick={() => openGmailAttachmentPreview(msg, att)}
-                                              className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
-                                              title="Anteprima diretta in Zeno"
-                                            >
-                                              <Eye className="h-3.5 w-3.5" />
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            disabled={downloadingAttId === att.attachmentId}
-                                            onClick={() => handleDownloadAttachment(msg.id, att)}
-                                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
-                                            title="Scarica allegato"
-                                          >
-                                            <Download className="h-3.5 w-3.5" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
-                                            className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                                            title="Salva allegato su Google Drive"
-                                          >
-                                            <HardDriveUpload className="h-3.5 w-3.5" />
-                                          </button>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
+                            <div className="flex shrink-0 items-center gap-2">
+                              <span
+                                className={`font-mono text-xs tabular-nums ${
+                                  isHighlightedUnread
+                                    ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {new Date(msg.internalDate).toLocaleString('it-IT', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                              {isExpanded ? (
+                                <ChevronDown className="h-4 w-4 text-slate-400" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4 text-slate-400" />
+                              )}
+                            </div>
+                          </div>
 
-                                {/* White paper container preserves HTML email contrast in both light & dark modes */}
-                                <div
-                                  data-email-paper="1"
-                                  className="rounded-lg bg-white p-3 text-slate-900"
-                                >
-                                  {sanitizedHtml ? (
-                                    <div
-                                      className="email-html-body"
-                                      dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-                                    />
-                                  ) : (
-                                    <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
-                                      {msg.textBody || msg.snippet}
-                                    </pre>
-                                  )}
-                                </div>
-
-                                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                          {/* Message Body + Top Action Bar + Attachments */}
+                          {isExpanded && (
+                            <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
+                              {/* Top Reply / Reply All / Forward & Message Actions */}
+                              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                                <div className="flex flex-wrap items-center gap-2">
                                   {(msg.isDraft ||
                                     (activeFolder === 'DRAFT' &&
                                       orderedMessages.length === 1)) && (
@@ -4289,7 +4328,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => buildReplyCompose('reply', msg)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
                                   >
                                     <Reply className="h-3.5 w-3.5" />
                                     Rispondi
@@ -4299,7 +4338,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                     onClick={() => buildReplyCompose('replyAll', msg)}
                                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
-                                    <ReplyAll className="h-3.5 w-3.5" />
+                                    <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                                     Rispondi a tutti
                                   </button>
                                   <button
@@ -4307,9 +4346,12 @@ export const MailView: React.FC<MailViewProps> = ({
                                     onClick={() => buildReplyCompose('forward', msg)}
                                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
-                                    <Forward className="h-3.5 w-3.5" />
+                                    <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                                     Inoltra
                                   </button>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -4318,7 +4360,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                         messages: [toPrintableGmailMessage(msg)],
                                       })
                                     }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                     title="Stampa questo singolo messaggio"
                                   >
                                     <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -4333,7 +4375,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                         messages: [toPrintableGmailMessage(msg)],
                                       })
                                     }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                     title="Esporta questo messaggio in PDF"
                                   >
                                     {exportingPdfKey === `msg:${msg.id}` ? (
@@ -4350,11 +4392,11 @@ export const MailView: React.FC<MailViewProps> = ({
                                     onDragStart={(e) => startDragGmailExport(e, msg, 'msg')}
                                     onClick={() => handleSaveGmailMessageAs(msg, 'msg')}
                                     title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
-                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
                                     <GripVertical className="h-3 w-3 opacity-45" />
                                     <FileDown className="h-3.5 w-3.5" />
-                                    Salva .MSG
+                                    .MSG
                                   </button>
                                   <button
                                     type="button"
@@ -4363,19 +4405,103 @@ export const MailView: React.FC<MailViewProps> = ({
                                     onDragStart={(e) => startDragGmailExport(e, msg, 'eml')}
                                     onClick={() => handleSaveGmailMessageAs(msg, 'eml')}
                                     title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
-                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                   >
                                     <GripVertical className="h-3 w-3 opacity-45" />
                                     <FileDown className="h-3.5 w-3.5" />
-                                    Salva .EML
+                                    .EML
                                   </button>
                                 </div>
                               </div>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
+
+                              {visibleAttachments.length > 0 && (
+                                <div className="mb-4 flex flex-wrap gap-2">
+                                  {visibleAttachments.map((att) => {
+                                    const canPreview = isPreviewableAttachment(
+                                      att.filename,
+                                      att.mimeType
+                                    );
+                                    return (
+                                      <div
+                                        key={att.attachmentId}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            canPreview
+                                              ? openGmailAttachmentPreview(msg, att)
+                                              : handleDownloadAttachment(msg.id, att)
+                                          }
+                                          className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                          title={
+                                            canPreview
+                                              ? 'Anteprima PDF/immagine in Zeno'
+                                              : 'Scarica allegato'
+                                          }
+                                        >
+                                          <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                          <span className="max-w-[180px] truncate">
+                                            {att.filename}
+                                          </span>
+                                        </button>
+                                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                          {formatBytes(att.size)}
+                                        </span>
+                                        {canPreview && (
+                                          <button
+                                            type="button"
+                                            onClick={() => openGmailAttachmentPreview(msg, att)}
+                                            className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                            title="Anteprima diretta in Zeno"
+                                          >
+                                            <Eye className="h-3.5 w-3.5" />
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          disabled={downloadingAttId === att.attachmentId}
+                                          onClick={() => handleDownloadAttachment(msg.id, att)}
+                                          className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
+                                          title="Scarica allegato"
+                                        >
+                                          <Download className="h-3.5 w-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
+                                          className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
+                                          title="Salva allegato su Google Drive"
+                                        >
+                                          <HardDriveUpload className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {/* White paper container preserves HTML email contrast in both light & dark modes */}
+                              <div
+                                data-email-paper="1"
+                                className="rounded-lg bg-white p-3 text-slate-900"
+                              >
+                                {sanitizedHtml ? (
+                                  <div
+                                    className="email-html-body"
+                                    dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+                                  />
+                                ) : (
+                                  <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
+                                    {msg.textBody || msg.snippet}
+                                  </pre>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

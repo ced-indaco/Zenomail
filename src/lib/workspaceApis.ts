@@ -547,6 +547,8 @@ export interface WorkspaceTask {
   due?: string;
   completed?: string;
   updated?: string;
+  parent?: string;
+  position?: string;
 }
 
 export async function listTaskLists(token: string): Promise<WorkspaceTaskList[]> {
@@ -568,14 +570,15 @@ export async function listTasks(token: string, taskListId: string): Promise<Work
 export async function createTask(
   token: string,
   taskListId: string,
-  payload: { title: string; notes?: string; due?: string }
+  payload: { title: string; notes?: string; due?: string; parent?: string }
 ): Promise<WorkspaceTask> {
   const body: Record<string, string> = { title: payload.title };
   if (payload.notes) body.notes = payload.notes;
   if (payload.due) body.due = new Date(payload.due).toISOString();
+  const query = payload.parent ? `?parent=${encodeURIComponent(payload.parent)}` : '';
   return googleApiFetch<WorkspaceTask>(
     token,
-    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks`,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks${query}`,
     {
       method: 'POST',
       body: JSON.stringify(body),
@@ -927,6 +930,7 @@ export async function uploadFileToDrive(
 // ==========================================
 
 export type NoteColor = 'amber' | 'sky' | 'emerald' | 'slate';
+export type NoteSize = 'compact' | 'normal' | 'wide' | 'full';
 
 export interface ZenoNote {
   id: string;
@@ -934,6 +938,10 @@ export interface ZenoNote {
   content: string;
   color: NoteColor;
   pinned: boolean;
+  size?: NoteSize;
+  heightRows?: number;
+  sharedWithEmails?: string[];
+  sharedNoteId?: string;
   updatedAt: number;
 }
 

@@ -18,6 +18,7 @@ import {
 import {
   extractGroupInfoFromMessage,
   getThread,
+  isMessageRealGroupThread,
   listThreads,
   ParsedMessage,
   ThreadSummary,
@@ -117,9 +118,17 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
         }
       }
 
+      const knownEmails = [
+        ...identityRes.groups.map((g) => g.email.toLowerCase()),
+        ...pinnedGroupEmails.map((e) => e.trim().toLowerCase()),
+      ].filter(Boolean);
+
       const found: Record<string, MergedWorkspaceGroup> = {};
       for (const t of gmailSample.threads) {
-        const info = extractGroupInfoFromMessage(t.lastMessage);
+        const info = extractGroupInfoFromMessage(t.lastMessage, {
+          userEmail,
+          knownGroupEmails: knownEmails,
+        });
         if (!info || !info.email) continue;
         const em = info.email.toLowerCase();
         if (!found[em]) {
@@ -145,7 +154,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     } finally {
       setLoadingGroups(false);
     }
-  }, [token, userEmail, onAuthExpired, onNotify]);
+  }, [token, userEmail, pinnedGroupEmails, onAuthExpired, onNotify]);
 
   useEffect(() => {
     void loadGroupsList();
@@ -208,18 +217,36 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   const loadGroupThreads = useCallback(async () => {
     setLoadingThreads(true);
     try {
-      let q = 'list:*';
+      const knownEmails = mergedGroups.map((g) => g.email.toLowerCase());
+      let q = '';
       if (selectedGroupEmail !== '__ALL__' && activeGroup) {
         q = activeGroup.query;
       } else if (selectedGroupEmail !== '__ALL__') {
         q = `(to:${selectedGroupEmail} OR cc:${selectedGroupEmail} OR deliveredto:${selectedGroupEmail})`;
+      } else if (mergedGroups.length > 0) {
+        q = mergedGroups
+          .slice(0, 15)
+          .map((g) => `(${g.query})`)
+          .join(' OR ');
+      } else {
+        q = 'list:googlegroups.com';
       }
+
       if (searchQuery.trim()) {
         q = `(${q}) ${searchQuery.trim()}`;
       }
       const res = await listThreads(token, { q, maxResults: 30 });
-      setThreads(res.threads);
-      if (res.threads.length === 0) {
+      const filteredThreads =
+        selectedGroupEmail === '__ALL__'
+          ? res.threads.filter((t) =>
+              isMessageRealGroupThread(t.lastMessage, {
+                userEmail,
+                knownGroupEmails: knownEmails,
+              })
+            )
+          : res.threads;
+      setThreads(filteredThreads);
+      if (filteredThreads.length === 0) {
         setSelectedThread(null);
       }
     } catch (err) {
@@ -234,7 +261,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     } finally {
       setLoadingThreads(false);
     }
-  }, [token, selectedGroupEmail, activeGroup, searchQuery, onAuthExpired, onNotify]);
+  }, [
+    token,
+    userEmail,
+    selectedGroupEmail,
+    activeGroup,
+    mergedGroups,
+    searchQuery,
+    onAuthExpired,
+    onNotify,
+  ]);
 
   useEffect(() => {
     void loadGroupThreads();

@@ -1859,6 +1859,10 @@ export default function App() {
           {activeModule === 'notes' && (
             <NotesView
               token={token}
+              userEmail={userEmail}
+              userName={userName}
+              contacts={contacts}
+              presenceByEmail={presenceByEmail}
               onComposeFromNote={(subject, bodyText) =>
                 handleOpenCompose({
                   mode: 'new',

@@ -112,6 +112,9 @@ function normalizeGatewayBaseUrl(raw: string): string | null {
   }
 }
 
+const DEFAULT_WA_GATEWAY_URL =
+  'https://ais-pre-uirgyjmpwyi6273xyeowq3-607454618542.europe-west3.run.app';
+
 export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   token,
   contacts,
@@ -126,6 +129,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   );
 
   // Embedded WhatsApp Web gateway state
+  const configuredExternalGateway = useMemo(() => {
+    const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '');
+    return envUrl || DEFAULT_WA_GATEWAY_URL;
+  }, []);
+
   const [gatewayBase, setGatewayBase] = useState<string>(() => {
     try {
       const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
@@ -135,7 +143,9 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       return '';
     }
   });
-  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(gatewayBase);
+  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(
+    () => gatewayBase || configuredExternalGateway
+  );
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(true);
   const [waState, setWaState] = useState<WaStatusSnapshot>({
     status: 'disconnected',
@@ -169,6 +179,19 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const autoConnectAttemptedRef = useRef(false);
+  const autoFallbackAttemptedRef = useRef(false);
+
+  const tryFallbackOrMarkUnsupported = useCallback(() => {
+    if (!gatewayBase && !autoFallbackAttemptedRef.current && configuredExternalGateway) {
+      autoFallbackAttemptedRef.current = true;
+      autoConnectAttemptedRef.current = false;
+      setGatewayBase(configuredExternalGateway);
+      setGatewayUrlDraft(configuredExternalGateway);
+      setGatewaySupported(true);
+      return;
+    }
+    setGatewaySupported(false);
+  }, [gatewayBase, configuredExternalGateway]);
 
   const apiUrl = useCallback(
     (path: string) => `${gatewayBase ? gatewayBase : ''}${path}`,
@@ -211,12 +234,12 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
           return;
         }
         if (res.status === 404 || res.status === 405) {
-          setGatewaySupported(false);
+          tryFallbackOrMarkUnsupported();
           return;
         }
         const contentType = res.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) {
-          setGatewaySupported(false);
+          tryFallbackOrMarkUnsupported();
           return;
         }
         const data = (await res.json()) as WaStatusSnapshot & { error?: string };
@@ -228,6 +251,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       } catch (err) {
         if (!forceNewQr && gatewayBase) {
           setGatewaySupported(false);
+        } else if (!gatewayBase && !autoFallbackAttemptedRef.current) {
+          tryFallbackOrMarkUnsupported();
         } else {
           onNotify(
             err instanceof Error ? err.message : 'Errore connessione WhatsApp Web.',
@@ -238,7 +263,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         setConnecting(false);
       }
     },
-    [token, apiUrl, gatewayBase, onAuthExpired, onNotify]
+    [token, apiUrl, gatewayBase, onAuthExpired, onNotify, tryFallbackOrMarkUnsupported]
   );
 
   const fetchStatus = useCallback(async () => {
@@ -252,12 +277,12 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
         return;
       }
       if (res.status === 404 || res.status === 405) {
-        setGatewaySupported(false);
+        tryFallbackOrMarkUnsupported();
         return;
       }
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        setGatewaySupported(false);
+        tryFallbackOrMarkUnsupported();
         return;
       }
       const data = (await res.json()) as WaStatusSnapshot & { error?: string };
@@ -278,9 +303,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     } catch {
       if (gatewayBase) {
         setGatewaySupported(false);
+      } else {
+        tryFallbackOrMarkUnsupported();
       }
     }
-  }, [token, apiUrl, gatewayBase, activeJid, onAuthExpired, handleConnect]);
+  }, [token, apiUrl, gatewayBase, activeJid, onAuthExpired, handleConnect, tryFallbackOrMarkUnsupported]);
 
   const fetchMessages = useCallback(
     async (jid: string, quiet = false) => {
@@ -1027,10 +1054,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                           Server WhatsApp QR non raggiungibile su questo indirizzo
                         </p>
                         <p className="mt-1">
-                          La scansione QR di WhatsApp Web richiede il server Node.js integrato di Zeno
-                          (attivo automaticamente su AI Studio / Cloud Run). Se stai aprendo Zeno da un
-                          dominio statico (es. Vercel), inserisci qui sotto l’URL HTTPS del server Zeno
-                          oppure premi Riprova.
+                          La scansione QR di WhatsApp Web gira sul server Node.js di Zeno. L’URL
+                          predefinito ({DEFAULT_WA_GATEWAY_URL}) è già precompilato qui sotto per tutti
+                          gli utenti; se apri da un dominio statico (es. Vercel) e il browser blocca la
+                          chiamata al servizio Cloud Run, verifica di aver effettuato l’accesso o usa un
+                          server Node pubblico dedicato.
                         </p>
                       </div>
                     </div>
@@ -1040,7 +1068,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                         type="url"
                         value={gatewayUrlDraft}
                         onChange={(e) => setGatewayUrlDraft(e.target.value)}
-                        placeholder="https://indirizzo-server-zeno.run.app (vuoto = stesso server)"
+                        placeholder={DEFAULT_WA_GATEWAY_URL}
                         className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                       />
                       <div className="flex shrink-0 items-center gap-2">

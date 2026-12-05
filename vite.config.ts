@@ -25,7 +25,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Zeno — Workspace Mail Client',
+          name: 'Zeno',
           short_name: 'Zeno',
           description: 'Client di posta elettronica aziendale in stile Outlook integrato con Google Workspace.',
           theme_color: '#0F6CBD',
@@ -57,7 +57,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//],
-          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

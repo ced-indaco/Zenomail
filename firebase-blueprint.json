@@ -76,6 +76,112 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ZenoSharedNote": {
+      "title": "ZenoSharedNote",
+      "description": "Collaborative quick note shared by its owner with one or more Zeno users identified strictly by SHA-256 hashes of normalized emails.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Stable identifier matching the Firestore document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the note creator and owner."
+        },
+        "ownerEmailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of the owner's normalized lowercase email."
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the note owner."
+        },
+        "sharedWithHashes": {
+          "type": "array",
+          "description": "Bounded list (1 to 20) of SHA-256 hex digests of normalized recipient emails authorized to collaborate."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Note title."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Note body text."
+        },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "sky", "emerald", "slate"],
+          "maxLength": 16,
+          "description": "Card accent color."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Owner default pinned-to-top flag."
+        },
+        "size": {
+          "type": "string",
+          "enum": ["compact", "normal", "wide", "full"],
+          "maxLength": 16,
+          "description": "Owner default card width layout size."
+        },
+        "heightRows": {
+          "type": "number",
+          "description": "Owner default textarea height in rows (4 to 24)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the last user who modified the shared note."
+        },
+        "updatedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the last user who modified the shared note."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the shared note was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest shared note update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerEmailHash",
+        "ownerName",
+        "sharedWithHashes",
+        "title",
+        "content",
+        "color",
+        "pinned",
+        "size",
+        "heightRows",
+        "updatedByUid",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -84,6 +190,12 @@
         "$ref": "#/entities/ZenoPresence"
       },
       "description": "Authenticated Zeno Mail user presence documents keyed by SHA-256 hex hash of normalized email."
+    },
+    "/zeno_shared_notes/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoSharedNote"
+      },
+      "description": "Shared quick notes accessible strictly to the owner and authorized recipients matching sharedWithHashes."
     }
   }
 }

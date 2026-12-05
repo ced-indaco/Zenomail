@@ -25,10 +25,21 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isValidPresenceId(id) {
+    function isValidSha256(id) {
       return id is string
         && id.size() == 64
         && id.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidNoteId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function currentUserEmailHash() {
+      return hashing.sha256(request.auth.token.email.lower().utf8()).toHexString().lower();
     }
 
     function userEmailParts() {
@@ -83,7 +94,7 @@ service cloud.firestore {
         && data.ownerUid.size() <= 128
         && data.ownerUid == request.auth.uid
         && data.emailHash is string
-        && isValidPresenceId(data.emailHash)
+        && isValidSha256(data.emailHash)
         && data.domain is string
         && data.domain.size() >= 3
         && data.domain.size() <= 120
@@ -106,9 +117,83 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSharedNote(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'title',
+          'content',
+          'color',
+          'pinned',
+          'size',
+          'heightRows',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'title',
+          'content',
+          'color',
+          'pinned',
+          'size',
+          'heightRows',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidNoteId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 120
+        && data.sharedWithHashes is list
+        && data.sharedWithHashes.size() >= 1
+        && data.sharedWithHashes.size() <= 20
+        && isValidSha256(data.sharedWithHashes[0])
+        && data.title is string
+        && data.title.size() <= 200
+        && data.content is string
+        && data.content.size() <= 20000
+        && data.color is string
+        && data.color.size() >= 3
+        && data.color.size() <= 16
+        && data.color in ['amber', 'sky', 'emerald', 'slate']
+        && data.pinned is bool
+        && data.size is string
+        && data.size.size() >= 4
+        && data.size.size() <= 16
+        && data.size in ['compact', 'normal', 'wide', 'full']
+        && data.heightRows is int
+        && data.heightRows >= 4
+        && data.heightRows <= 24
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByName is string
+        && data.updatedByName.size() >= 1
+        && data.updatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /zeno_presence/{presenceId} {
       // Only authenticated, email-verified Zeno Mail users can read presence records.
-      allow get: if isVerifiedUser() && isValidPresenceId(presenceId);
+      allow get: if isVerifiedUser() && isValidSha256(presenceId);
 
       // List queries are strictly limited to the user's own organization domain (non-consumer).
       allow list: if isVerifiedUser()
@@ -117,14 +202,14 @@ service cloud.firestore {
         && !isPublicMailDomain(existing().domain);
 
       allow create: if isVerifiedUser()
-        && isValidPresenceId(presenceId)
+        && isValidSha256(presenceId)
         && isValidPresence(incoming())
         && incoming().emailHash == presenceId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isVerifiedUser()
-        && isValidPresenceId(presenceId)
+        && isValidSha256(presenceId)
         && isValidPresence(incoming())
         && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
@@ -143,6 +228,73 @@ service cloud.firestore {
         ]);
 
       allow delete: if false;
+    }
+
+    match /zeno_shared_notes/{noteId} {
+      allow get: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && (
+          existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().sharedWithHashes
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().sharedWithHashes
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && isValidSharedNote(incoming())
+        && incoming().id == noteId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && isValidSharedNote(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().ownerName == existing().ownerName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'content',
+              'color',
+              'pinned',
+              'size',
+              'heightRows',
+              'sharedWithHashes',
+              'updatedByUid',
+              'updatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            currentUserEmailHash() in existing().sharedWithHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'content',
+              'color',
+              'updatedByUid',
+              'updatedByName',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && existing().ownerUid == request.auth.uid;
     }
   }
 }

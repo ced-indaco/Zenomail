@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, CheckCircle2, Circle, ListTodo, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Calendar,
+  CheckCircle2,
+  CheckSquare,
+  Circle,
+  ListChecks,
+  ListTodo,
+  Plus,
+  RefreshCw,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   createTask,
   deleteTask,
@@ -28,6 +40,9 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
   const [newDue, setNewDue] = useState('');
   const [newNotes, setNewNotes] = useState('');
 
+  // Checklist sub-items UI state keyed by parent task ID
+  const [subItemDrafts, setSubItemDrafts] = useState<Record<string, string>>({});
+  const [openChecklistTaskIds, setOpenChecklistTaskIds] = useState<Record<string, boolean>>({});
   const [mutating, setMutating] = useState(false);
 
   const loadTasks = useCallback(async () => {
@@ -51,15 +66,31 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
   }, [token, activeListId, onAuthExpired, onNotify]);
 
   useEffect(() => {
-    loadTasks();
+    void loadTasks();
   }, [loadTasks]);
 
-  const filteredTasks = useMemo(() => {
-    return tasks.filter((t) => {
-      if (filter === 'active') return t.status !== 'completed';
-      if (filter === 'completed') return t.status === 'completed';
-      return true;
-    });
+  const subtasksByParent = useMemo(() => {
+    const map: Record<string, WorkspaceTask[]> = {};
+    for (const item of tasks) {
+      if (!item.parent) continue;
+      if (!map[item.parent]) map[item.parent] = [];
+      map[item.parent].push(item);
+    }
+    for (const key of Object.keys(map)) {
+      map[key].sort((a, b) => (a.position || '').localeCompare(b.position || ''));
+    }
+    return map;
+  }, [tasks]);
+
+  const filteredTopLevelTasks = useMemo(() => {
+    return tasks
+      .filter((t) => !t.parent)
+      .filter((t) => {
+        if (filter === 'active') return t.status !== 'completed';
+        if (filter === 'completed') return t.status === 'completed';
+        return true;
+      })
+      .sort((a, b) => (a.position || '').localeCompare(b.position || ''));
   }, [tasks, filter]);
 
   const handleCreateTaskNow = async () => {
@@ -88,19 +119,54 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
     }
   };
 
-  const handleToggleTaskNow = async (task: WorkspaceTask) => {
-    if (mutating) return;
+  const handleAddChecklistItem = async (parentTaskId: string) => {
+    const title = (subItemDrafts[parentTaskId] || '').trim();
+    if (mutating || !title) return;
     const listId = activeListId || '@default';
     setMutating(true);
     try {
-      const nextStatus = task.status === 'completed' ? 'needsAction' : 'completed';
+      const created = await createTask(token, listId, {
+        title,
+        parent: parentTaskId,
+      });
+      setSubItemDrafts((prev) => ({ ...prev, [parentTaskId]: '' }));
+      setOpenChecklistTaskIds((prev) => ({ ...prev, [parentTaskId]: true }));
+      setTasks((prev) => [...prev, created]);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile aggiungere voce alla checklist.',
+          'error'
+        );
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleToggleTaskNow = async (task: WorkspaceTask, isSubItem = false) => {
+    if (mutating) return;
+    const listId = activeListId || '@default';
+    const nextStatus = task.status === 'completed' ? 'needsAction' : 'completed';
+    setTasks((prev) =>
+      prev.map((item) => (item.id === task.id ? { ...item, status: nextStatus } : item))
+    );
+    setMutating(true);
+    try {
       await updateTask(token, listId, task.id, { status: nextStatus });
-      onNotify(
-        nextStatus === 'completed' ? 'Attività completata.' : 'Attività riaperta.',
-        'success'
-      );
+      if (!isSubItem) {
+        onNotify(
+          nextStatus === 'completed' ? 'Attività completata.' : 'Attività riaperta.',
+          'success'
+        );
+      }
       await loadTasks();
     } catch (err) {
+      setTasks((prev) =>
+        prev.map((item) => (item.id === task.id ? { ...item, status: task.status } : item))
+      );
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else {
@@ -111,14 +177,18 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
     }
   };
 
-  const handleDeleteTaskNow = async (task: WorkspaceTask) => {
+  const handleDeleteTaskNow = async (task: WorkspaceTask, isSubItem = false) => {
     if (mutating) return;
     const listId = activeListId || '@default';
     setMutating(true);
     try {
       await deleteTask(token, listId, task.id);
-      onNotify('Attività eliminata da Google Tasks.', 'success');
-      await loadTasks();
+      setTasks((prev) =>
+        prev.filter((item) => item.id !== task.id && item.parent !== task.id)
+      );
+      if (!isSubItem) {
+        onNotify('Attività eliminata da Google Tasks.', 'success');
+      }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
@@ -161,7 +231,7 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
 
         <button
           type="button"
-          onClick={loadTasks}
+          onClick={() => void loadTasks()}
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
         >
@@ -208,6 +278,9 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                   type="text"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateTaskNow();
+                  }}
                   placeholder="Aggiungi una nuova attività..."
                   className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
@@ -238,13 +311,16 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
 
             {/* Tasks Rows */}
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              {loading && filteredTasks.length === 0 ? (
+              {loading && filteredTopLevelTasks.length === 0 ? (
                 <div className="space-y-2 p-4">
                   {Array.from({ length: 4 }).map((_, i) => (
-                    <div key={i} className="h-12 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800" />
+                    <div
+                      key={i}
+                      className="h-12 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800"
+                    />
                   ))}
                 </div>
-              ) : filteredTasks.length === 0 ? (
+              ) : filteredTopLevelTasks.length === 0 ? (
                 <div className="px-6 py-14 text-center">
                   <CheckCircle2 className="mx-auto h-10 w-10 text-slate-300 dark:text-slate-700" />
                   <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
@@ -256,59 +332,173 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredTasks.map((t) => {
+                  {filteredTopLevelTasks.map((t) => {
                     const completed = t.status === 'completed';
+                    const checklist = subtasksByParent[t.id] || [];
+                    const completedSubCount = checklist.filter(
+                      (s) => s.status === 'completed'
+                    ).length;
+                    const showChecklistEditor =
+                      Boolean(openChecklistTaskIds[t.id]) || checklist.length > 0;
+
                     return (
                       <div
                         key={t.id}
-                        className="flex items-start justify-between gap-3 px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-slate-800/50"
+                        className="px-4 py-3.5 transition-colors hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
                       >
-                        <div className="flex min-w-0 items-start gap-3">
-                          <button
-                            type="button"
-                            disabled={mutating}
-                            onClick={() => void handleToggleTaskNow(t)}
-                            className="mt-0.5 text-slate-400 hover:text-[#0F6CBD] disabled:opacity-50 dark:hover:text-[#479EF5]"
-                            title={completed ? 'Segna come da completare' : 'Segna come completata'}
-                          >
-                            {completed ? (
-                              <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-                            ) : (
-                              <Circle className="h-5 w-5" />
-                            )}
-                          </button>
-                          <div className="min-w-0">
-                            <p
-                              className={`text-sm font-medium ${
-                                completed
-                                  ? 'text-slate-400 line-through'
-                                  : 'text-slate-900 dark:text-slate-100'
-                              }`}
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex min-w-0 flex-1 items-start gap-3">
+                            <button
+                              type="button"
+                              disabled={mutating}
+                              onClick={() => void handleToggleTaskNow(t)}
+                              className="mt-0.5 text-slate-400 hover:text-[#0F6CBD] disabled:opacity-50 dark:hover:text-[#479EF5]"
+                              title={completed ? 'Segna come da completare' : 'Segna come completata'}
                             >
-                              {t.title}
-                            </p>
-                            {t.notes && (
-                              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                                {t.notes}
-                              </p>
-                            )}
-                            {t.due && (
-                              <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-400">
-                                <Calendar className="h-3 w-3" />
-                                Scadenza: {new Date(t.due).toLocaleDateString('it-IT')}
-                              </p>
-                            )}
+                              {completed ? (
+                                <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <Circle className="h-5 w-5" />
+                              )}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p
+                                  className={`text-sm font-medium ${
+                                    completed
+                                      ? 'text-slate-400 line-through'
+                                      : 'text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {t.title}
+                                </p>
+                                {checklist.length > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+                                    <ListChecks className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                    {completedSubCount}/{checklist.length}
+                                  </span>
+                                )}
+                              </div>
+                              {t.notes && (
+                                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                  {t.notes}
+                                </p>
+                              )}
+                              {t.due && (
+                                <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-400">
+                                  <Calendar className="h-3 w-3" />
+                                  Scadenza: {new Date(t.due).toLocaleDateString('it-IT')}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenChecklistTaskIds((prev) => ({
+                                  ...prev,
+                                  [t.id]: !prev[t.id],
+                                }))
+                              }
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                                showChecklistEditor
+                                  ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                              }`}
+                              title="Aggiungi o gestisci elenco spuntabile"
+                            >
+                              <ListChecks className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Checklist</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={mutating}
+                              onClick={() => void handleDeleteTaskNow(t)}
+                              className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                              title="Elimina attività"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={mutating}
-                          onClick={() => void handleDeleteTaskNow(t)}
-                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
-                          title="Elimina attività"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
+
+                        {/* Inline Checkable Sub-List */}
+                        {showChecklistEditor && (
+                          <div className="ml-8 mt-2.5 space-y-1.5 border-l-2 border-slate-200 pl-3 dark:border-slate-700">
+                            {checklist.map((sub) => {
+                              const subDone = sub.status === 'completed';
+                              return (
+                                <div
+                                  key={sub.id}
+                                  className="group/sub flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-slate-100/70 dark:hover:bg-slate-800/70"
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={mutating}
+                                    onClick={() => void handleToggleTaskNow(sub, true)}
+                                    className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:opacity-60"
+                                  >
+                                    {subDone ? (
+                                      <CheckSquare className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                    ) : (
+                                      <Square className="h-4 w-4 shrink-0 text-slate-400 hover:text-[#0F6CBD]" />
+                                    )}
+                                    <span
+                                      className={`truncate text-xs ${
+                                        subDone
+                                          ? 'text-slate-400 line-through'
+                                          : 'text-slate-700 dark:text-slate-200'
+                                      }`}
+                                    >
+                                      {sub.title}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={mutating}
+                                    onClick={() => void handleDeleteTaskNow(sub, true)}
+                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:text-red-600 group-hover/sub:opacity-100 dark:hover:text-red-400"
+                                    title="Rimuovi voce"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+
+                            <div className="flex items-center gap-1.5 pt-1">
+                              <input
+                                type="text"
+                                value={subItemDrafts[t.id] || ''}
+                                onChange={(e) =>
+                                  setSubItemDrafts((prev) => ({
+                                    ...prev,
+                                    [t.id]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleAddChecklistItem(t.id);
+                                  }
+                                }}
+                                placeholder="Aggiungi voce da spuntare..."
+                                className="min-w-0 flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              />
+                              <button
+                                type="button"
+                                disabled={mutating || !(subItemDrafts[t.id] || '').trim()}
+                                onClick={() => void handleAddChecklistItem(t.id)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                              >
+                                <Plus className="h-3 w-3" />
+                                Aggiungi
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

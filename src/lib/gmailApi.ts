@@ -55,6 +55,8 @@ export interface ParsedMessage {
   isDraft: boolean;
   listId?: string;
   listPost?: string;
+  listUnsubscribe?: string;
+  precedence?: string;
   xGoogleGroupId?: string;
   deliveredTo?: string;
 }
@@ -445,13 +447,24 @@ export function parseGmailMessage(
     isDraft: labelIds.includes('DRAFT'),
     listId: headers['list-id'] || '',
     listPost: headers['list-post'] || '',
+    listUnsubscribe: headers['list-unsubscribe'] || '',
+    precedence: headers['precedence'] || '',
     xGoogleGroupId: headers['x-google-group-id'] || '',
     deliveredTo: headers['delivered-to'] || '',
   };
 }
 
+export interface GroupFilterOptions {
+  userEmail?: string;
+  knownGroupEmails?: string[];
+}
+
+const NEWSLETTER_OR_AUTO_LIST_RE =
+  /\b(noreply|no-reply|donotreply|newsletter|marketing|promo|promotions|notifications?|alerts?|bounce|billing|invoices?|support|helpdesk|mailer|digest|sendgrid|mailchimp|hubspot|klaviyo|amazonses|mandrill|postmark|intercom|zendesk|freshdesk|mailgun)\b/i;
+
 export function extractGroupInfoFromMessage(
-  msg: ParsedMessage
+  msg: ParsedMessage,
+  options?: GroupFilterOptions
 ): { key: string; name: string; email: string; listId?: string; query: string } | null {
   const listIdRaw = (msg.listId || '').trim();
   const listPostRaw = (msg.listPost || '').trim();
@@ -487,6 +500,41 @@ export function extractGroupInfoFromMessage(
     }
   }
 
+  const knownSet = new Set(
+    (options?.knownGroupEmails || []).map((g) => g.trim().toLowerCase()).filter(Boolean)
+  );
+  const isGoogleGroupHeader =
+    Boolean(xGroupId) ||
+    listId.toLowerCase().endsWith('.googlegroups.com') ||
+    email.endsWith('@googlegroups.com');
+  const isKnownGroup = Boolean(email && knownSet.has(email));
+
+  if (!isGoogleGroupHeader && !isKnownGroup) {
+    // Newsletters & marketing automation always carry List-Unsubscribe or bulk/noreply list IDs
+    if (msg.listUnsubscribe && msg.listUnsubscribe.trim().length > 0) {
+      return null;
+    }
+    if (
+      NEWSLETTER_OR_AUTO_LIST_RE.test(listId) ||
+      (email && NEWSLETTER_OR_AUTO_LIST_RE.test(email))
+    ) {
+      return null;
+    }
+
+    // Direct email sent To/Cc user@domain without targeting a group address in To/Cc
+    const userEmailClean = (options?.userEmail || '').trim().toLowerCase();
+    const toLower = (msg.to || '').toLowerCase();
+    const ccLower = (msg.cc || '').toLowerCase();
+    if (userEmailClean && (toLower.includes(userEmailClean) || ccLower.includes(userEmailClean))) {
+      const sentToGroupAddress = Boolean(
+        email && (toLower.includes(email) || ccLower.includes(email))
+      );
+      if (!sentToGroupAddress) {
+        return null;
+      }
+    }
+  }
+
   const display =
     labelName ||
     (email ? email.split('@')[0].replace(/[._-]+/g, ' ') : listId || `Gruppo ${xGroupId}`);
@@ -498,8 +546,8 @@ export function extractGroupInfoFromMessage(
   const query = listId
     ? `list:${listId}`
     : email
-    ? `to:${email} OR cc:${email} OR deliveredto:${email}`
-    : 'list:*';
+    ? `(to:${email} OR cc:${email} OR deliveredto:${email})`
+    : 'list:googlegroups.com';
 
   return {
     key,
@@ -508,6 +556,30 @@ export function extractGroupInfoFromMessage(
     listId: listId || undefined,
     query,
   };
+}
+
+export function isMessageRealGroupThread(
+  msg: ParsedMessage,
+  options?: GroupFilterOptions
+): boolean {
+  const known = (options?.knownGroupEmails || [])
+    .map((g) => g.trim().toLowerCase())
+    .filter(Boolean);
+  if (known.length > 0) {
+    const toLower = (msg.to || '').toLowerCase();
+    const ccLower = (msg.cc || '').toLowerCase();
+    const delLower = (msg.deliveredTo || '').toLowerCase();
+    const lidLower = (msg.listId || '').toLowerCase();
+    const matchesKnown = known.some(
+      (g) =>
+        toLower.includes(g) ||
+        ccLower.includes(g) ||
+        delLower.includes(g) ||
+        lidLower.includes(g.replace('@', '.'))
+    );
+    if (matchesKnown) return true;
+  }
+  return extractGroupInfoFromMessage(msg, options) !== null;
 }
 
 function decodeHtmlEntities(str: string): string {
@@ -701,7 +773,7 @@ export async function listThreads(
   }
 
   const metadataHeadersQuery =
-    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
 
   const metaById = new Map<string, BatchThreadMeta>();
   try {

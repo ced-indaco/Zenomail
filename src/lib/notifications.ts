@@ -1,6 +1,6 @@
 const DESKTOP_NOTIF_PREF_KEY = 'zeno_desktop_notifications';
 const INAPP_ALERT_PREF_KEY = 'zeno_inapp_alerts';
-const BASE_TITLE = 'Zeno — Workspace Mail Client';
+const BASE_TITLE = 'Zeno';
 
 export function isEmbeddedIframe(): boolean {
   try {
