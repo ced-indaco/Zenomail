@@ -39,7 +39,7 @@ service cloud.firestore {
     }
 
     function currentUserEmailHash() {
-      return hashing.sha256(request.auth.token.email.lower().utf8()).toHexString().lower();
+      return hashing.sha256(request.auth.token.email.trim().lower()).toHexString().lower();
     }
 
     function userEmailParts() {
@@ -234,7 +234,8 @@ service cloud.firestore {
       allow get: if isVerifiedUser()
         && isValidNoteId(noteId)
         && (
-          existing().ownerUid == request.auth.uid
+          resource == null
+          || existing().ownerUid == request.auth.uid
           || currentUserEmailHash() in existing().sharedWithHashes
         );
 

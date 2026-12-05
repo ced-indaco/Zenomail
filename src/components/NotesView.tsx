@@ -127,6 +127,28 @@ function clampRows(rows?: number): number {
   return Math.min(24, Math.max(4, Math.round(rows)));
 }
 
+function formatNotesSyncError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  if (!raw) return fallback;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        if (/missing or insufficient permissions/i.test(parsed.error)) {
+          return 'Permessi Firestore insufficienti per le note condivise.';
+        }
+        return parsed.error;
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
+  if (/missing or insufficient permissions/i.test(raw)) {
+    return 'Permessi Firestore insufficienti per le note condivise.';
+  }
+  return raw;
+}
+
 function loadSharedLayouts(userEmail: string): Record<string, SharedLocalLayout> {
   try {
     const raw = localStorage.getItem(`zeno_shared_note_layouts_${normalizeEmailKey(userEmail)}`);
@@ -291,7 +313,10 @@ export const NotesView: React.FC<NotesViewProps> = ({
       onError: (err) => {
         if (notifiedSyncErr) return;
         notifiedSyncErr = true;
-        onNotify(`Sincronizzazione note condivise: ${err.message}`, 'error');
+        onNotify(
+          `Sincronizzazione note condivise: ${formatNotesSyncError(err, 'errore di connessione.')}`,
+          'error'
+        );
       },
     });
     return () => unsub();
@@ -315,7 +340,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
           heightRows: clampRows(changedOwnedShared.heightRows),
         }).catch((err) => {
           onNotify(
-            err instanceof Error ? err.message : 'Errore sincronizzazione nota condivisa.',
+            formatNotesSyncError(err, 'Errore sincronizzazione nota condivisa.'),
             'error'
           );
         });
@@ -368,7 +393,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
           heightRows: clampRows(target.heightRows),
         }).catch((err) => {
           onNotify(
-            err instanceof Error ? err.message : 'Errore sincronizzazione nota condivisa.',
+            formatNotesSyncError(err, 'Errore sincronizzazione nota condivisa.'),
             'error'
           );
         });
@@ -426,7 +451,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
         color: nextColor,
       }).catch((err) => {
         onNotify(
-          err instanceof Error ? err.message : 'Errore aggiornamento nota condivisa.',
+          formatNotesSyncError(err, 'Errore aggiornamento nota condivisa.'),
           'error'
         );
       });
@@ -538,7 +563,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
       );
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile aggiornare la condivisione.',
+        formatNotesSyncError(err, 'Impossibile aggiornare la condivisione.'),
         'error'
       );
     } finally {
