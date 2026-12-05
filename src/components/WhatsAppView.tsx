@@ -122,19 +122,13 @@ function isEphemeralAiStudioHost(urlOrOrigin: string): boolean {
   }
 }
 
-function readCustomGatewayUrl(): string {
-  const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
+function readConfiguredEnvGatewayUrl(): string {
   try {
-    const rawSaved = localStorage.getItem('zeno_wa_gateway_url') || '';
-    const saved = normalizeGatewayBaseUrl(rawSaved) || '';
-    if (saved && isEphemeralAiStudioHost(saved)) {
-      localStorage.removeItem('zeno_wa_gateway_url');
-      return envUrl && !isEphemeralAiStudioHost(envUrl) ? envUrl : '';
-    }
-    if (saved) return saved;
+    localStorage.removeItem('zeno_wa_gateway_url');
   } catch {
     // ignore storage errors
   }
+  const envUrl = normalizeGatewayBaseUrl(import.meta.env.VITE_WHATSAPP_GATEWAY_URL || '') || '';
   return envUrl && !isEphemeralAiStudioHost(envUrl) ? envUrl : '';
 }
 
@@ -197,10 +191,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   );
 
   const [gatewayBase, setGatewayBase] = useState<string>('');
-  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>(() => readCustomGatewayUrl());
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(false);
   const [checkingGateway, setCheckingGateway] = useState<boolean>(true);
-  const [savingGatewayUrl, setSavingGatewayUrl] = useState<boolean>(false);
   const [waState, setWaState] = useState<WaStatusSnapshot>({
     status: 'disconnected',
     qrDataUrl: null,
@@ -234,28 +226,23 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const autoConnectAttemptedRef = useRef(false);
 
-  const detectGateway = useCallback(async (notifyOnFail = false): Promise<boolean> => {
+  const detectGateway = useCallback(async (): Promise<boolean> => {
     setCheckingGateway(true);
     try {
       const sameOriginOk = await probeGatewayHealth('');
       if (sameOriginOk) {
-        try {
-          localStorage.removeItem('zeno_wa_gateway_url');
-        } catch {
-          // ignore
-        }
         setGatewayBase('');
         setGatewaySupported(true);
         return true;
       }
 
-      const customUrl = readCustomGatewayUrl();
+      const envGatewayUrl = readConfiguredEnvGatewayUrl();
       const sameAsOrigin =
-        typeof window !== 'undefined' && customUrl === window.location.origin;
-      if (customUrl && !sameAsOrigin) {
-        const externalOk = await probeGatewayHealth(customUrl);
+        typeof window !== 'undefined' && envGatewayUrl === window.location.origin;
+      if (envGatewayUrl && !sameAsOrigin) {
+        const externalOk = await probeGatewayHealth(envGatewayUrl);
         if (externalOk) {
-          setGatewayBase(customUrl);
+          setGatewayBase(envGatewayUrl);
           setGatewaySupported(true);
           return true;
         }
@@ -263,17 +250,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
       setGatewayBase('');
       setGatewaySupported(false);
-      if (notifyOnFail) {
-        onNotify(
-          'Backend Node.js WhatsApp non attivo su questo dominio.',
-          'error'
-        );
-      }
       return false;
     } finally {
       setCheckingGateway(false);
     }
-  }, [onNotify]);
+  }, []);
 
   const apiUrl = useCallback(
     (path: string) => `${gatewayBase ? gatewayBase : ''}${path}`,
@@ -422,7 +403,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   );
 
   useEffect(() => {
-    void detectGateway(false);
+    void detectGateway();
   }, [detectGateway]);
 
   useEffect(() => {
@@ -493,68 +474,6 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
       );
     } finally {
       setDisconnecting(false);
-    }
-  };
-
-  const handleSaveGatewayUrl = async () => {
-    const normalized = normalizeGatewayBaseUrl(gatewayUrlDraft);
-    if (normalized === null) {
-      onNotify(
-        'Inserisci un URL HTTPS valido del server Node Zeno oppure lascia vuoto.',
-        'error'
-      );
-      return;
-    }
-    if (normalized && isEphemeralAiStudioHost(normalized)) {
-      onNotify(
-        'Gli indirizzi temporanei di AI Studio (ais-pre / ais-dev) non possono essere usati come server esterno da un altro dominio.',
-        'error'
-      );
-      return;
-    }
-
-    setSavingGatewayUrl(true);
-    try {
-      const target = normalized || '';
-      const healthy = await probeGatewayHealth(target);
-      if (!healthy) {
-        onNotify(
-          normalized
-            ? 'Server Node Zeno non raggiungibile da questo browser (verifica che sia avviato e accessibile in HTTPS).'
-            : 'Nessun backend Node.js attivo su questo indirizzo.',
-          'error'
-        );
-        return;
-      }
-      try {
-        if (normalized) {
-          localStorage.setItem('zeno_wa_gateway_url', normalized);
-        } else {
-          localStorage.removeItem('zeno_wa_gateway_url');
-        }
-      } catch {
-        // ignore storage errors
-      }
-      autoConnectAttemptedRef.current = false;
-      setGatewayUrlDraft(normalized);
-      setGatewayBase(normalized);
-      setGatewaySupported(true);
-      onNotify(
-        normalized
-          ? 'Server Node Zeno collegato con successo!'
-          : 'Server locale integrato ripristinato.',
-        'success'
-      );
-    } finally {
-      setSavingGatewayUrl(false);
-    }
-  };
-
-  const handleRetryGateway = async () => {
-    autoConnectAttemptedRef.current = false;
-    const ok = await detectGateway(true);
-    if (ok) {
-      void handleConnect(false);
     }
   };
 
@@ -1212,52 +1131,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                         <ExternalLink className="h-3.5 w-3.5" />
                         <span>Apri WhatsApp Web esterno</span>
                       </a>
-                      <button
-                        type="button"
-                        onClick={() => void handleRetryGateway()}
-                        disabled={connecting || checkingGateway}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                      >
-                        {connecting || checkingGateway ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        )}
-                        Riprova connessione
-                      </button>
                     </div>
-
-                    <details className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-950">
-                      <summary className="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
-                        Collega server Node.js esterno (opzionale)
-                      </summary>
-                      <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-                        Se hai pubblicato Zeno con <code>npm start</code> su Cloud Run, Railway,
-                        Render o VPS, incolla qui il suo URL HTTPS:
-                      </p>
-                      <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-                        <input
-                          type="url"
-                          value={gatewayUrlDraft}
-                          onChange={(e) => setGatewayUrlDraft(e.target.value)}
-                          placeholder="https://server-zeno.tuodominio.it"
-                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                        />
-                        <button
-                          type="button"
-                          disabled={savingGatewayUrl}
-                          onClick={() => void handleSaveGatewayUrl()}
-                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-700"
-                        >
-                          {savingGatewayUrl ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <QrCode className="h-3.5 w-3.5" />
-                          )}
-                          {savingGatewayUrl ? 'Verifica...' : 'Collega URL'}
-                        </button>
-                      </div>
-                    </details>
                   </div>
                 )}
               </div>
