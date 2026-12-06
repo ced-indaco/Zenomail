@@ -6,6 +6,7 @@ import {
   Clock,
   GripHorizontal,
   HardDrive,
+  ImagePlus,
   Italic,
   Link2,
   List,
@@ -40,6 +41,11 @@ import {
   listDriveFiles,
   WorkspaceContact,
 } from '../lib/workspaceApis';
+import {
+  parseDraggedDriveFile,
+  ZENO_DRIVE_MIME,
+  ZenoDraggedDriveFile,
+} from '../lib/zenoDragDrop';
 import { UserAvatar } from './UserAvatar';
 
 export interface ComposeInitialState {
@@ -65,6 +71,12 @@ interface ComposeModalProps {
   userEmail?: string;
   signature: string;
   contacts: WorkspaceContact[];
+  minimized?: boolean;
+  dockIndex?: number;
+  openOrderIndex?: number;
+  zIndex?: number;
+  onMinimizeChange?: (minimized: boolean) => void;
+  onFocus?: () => void;
   onClose: () => void;
   onSent: () => void;
   onDraftChanged?: () => void;
@@ -77,6 +89,8 @@ const DEFAULT_WIDTH = 720;
 const DEFAULT_HEIGHT = 600;
 const MIN_WIDTH = 420;
 const MIN_HEIGHT = 380;
+const DOCK_WIDTH = 264;
+const DOCK_GAP = 10;
 
 export const ComposeModal: React.FC<ComposeModalProps> = ({
   open,
@@ -85,6 +99,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   userEmail,
   signature,
   contacts,
+  minimized,
+  dockIndex = 0,
+  openOrderIndex = 0,
+  zIndex = 40,
+  onMinimizeChange,
+  onFocus,
   onClose,
   onSent,
   onDraftChanged,
@@ -101,14 +121,27 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [bodyVersion, setBodyVersion] = useState(0);
 
   const [isExpanded, setIsExpanded] = useState(false);
-  const [isMinimized, setIsMinimized] = useState(false);
+  const [internalMinimized, setInternalMinimized] = useState(false);
+  const isMinimized = minimized !== undefined ? minimized : internalMinimized;
+  const setMinimizedState = useCallback(
+    (next: boolean) => {
+      if (onMinimizeChange) {
+        onMinimizeChange(next);
+      } else {
+        setInternalMinimized(next);
+      }
+    },
+    [onMinimizeChange]
+  );
+
   const [windowPos, setWindowPos] = useState<{ x: number; y: number } | null>(null);
   const [windowSize, setWindowSize] = useState<{ w: number; h: number }>({
     w: DEFAULT_WIDTH,
     h: DEFAULT_HEIGHT,
   });
   const [isDraggingWindow, setIsDraggingWindow] = useState(false);
-  const [dragOverFiles, setDragOverFiles] = useState(false);
+  const [dragOverType, setDragOverType] = useState<'none' | 'files' | 'drive'>('none');
+  const [dragHoverZone, setDragHoverZone] = useState<'primary' | 'secondary'>('primary');
 
   const [activeField, setActiveField] = useState<'to' | 'cc' | 'bcc' | null>(null);
   const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
@@ -135,7 +168,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const inlineImageInputRef = useRef<HTMLInputElement>(null);
   const dragFilesCounterRef = useRef(0);
+  const openOrderIndexRef = useRef(openOrderIndex);
+  openOrderIndexRef.current = openOrderIndex;
 
   // Refs for serialized auto-save & latest field values
   const activeDraftIdRef = useRef<string | undefined>(undefined);
@@ -239,8 +275,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     if (!open || !initial) return;
     closedOrSentRef.current = false;
     dragFilesCounterRef.current = 0;
-    setDragOverFiles(false);
-    setIsMinimized(false);
+    setDragOverType('none');
     setActiveDraftId(initial.draftId);
     activeDraftIdRef.current = initial.draftId;
     setTo(initial.to || '');
@@ -254,7 +289,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setScheduleOpen(false);
     setDraftStatus(initial.draftId ? 'saved' : 'idle');
 
-    // Position bottom-right on first open if not placed yet
+    // Position bottom-right on first open if not placed yet (cascaded slightly for multi-draft sessions)
     setWindowPos((prev) => {
       if (prev) {
         const clamped = clampWindowRect(prev.x, prev.y, windowSize.w, windowSize.h);
@@ -263,9 +298,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       if (typeof window === 'undefined') return { x: 24, y: 80 };
       const initW = Math.min(DEFAULT_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 32));
       const initH = Math.min(DEFAULT_HEIGHT, Math.max(MIN_HEIGHT, window.innerHeight - 64));
+      const offset = (openOrderIndexRef.current % 5) * 28;
       return {
-        x: Math.max(12, window.innerWidth - initW - 20),
-        y: Math.max(12, window.innerHeight - initH - 16),
+        x: Math.max(12, window.innerWidth - initW - 20 - offset),
+        y: Math.max(12, window.innerHeight - initH - 16 - offset),
       };
     });
 
@@ -515,6 +551,65 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
+  const INLINE_IMAGE_TYPES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/gif',
+    'image/webp',
+  ]);
+
+  const isInlineSupportedImage = (file: File) =>
+    INLINE_IMAGE_TYPES.has((file.type || '').toLowerCase()) ||
+    /\.(png|jpe?g|gif|webp)$/i.test(file.name || '');
+
+  const insertInlineImageFile = async (file: File) => {
+    if (file.size > 10 * 1024 * 1024) {
+      onNotify(`L'immagine "${file.name}" supera i 10 MB.`, 'error');
+      return;
+    }
+    const dataUrl = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.readAsDataURL(file);
+    });
+    if (!dataUrl.startsWith('data:image/') || !editorRef.current) return;
+
+    const img = document.createElement('img');
+    img.src = dataUrl;
+    img.alt = file.name || 'Immagine';
+    img.style.maxWidth = '100%';
+    img.style.height = 'auto';
+    img.style.borderRadius = '6px';
+    img.style.margin = '8px 0';
+    img.style.display = 'block';
+
+    const sel = window.getSelection();
+    if (
+      sel &&
+      sel.rangeCount > 0 &&
+      editorRef.current.contains(sel.getRangeAt(0).commonAncestorContainer)
+    ) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      range.insertNode(img);
+      range.setStartAfter(img);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      const anchor =
+        editorRef.current.querySelector('[data-zeno-sig="1"]') ||
+        editorRef.current.querySelector('[data-zeno-quote="1"]');
+      if (anchor && anchor.parentNode === editorRef.current) {
+        editorRef.current.insertBefore(img, anchor);
+      } else {
+        editorRef.current.appendChild(img);
+      }
+    }
+    setBodyVersion((v) => v + 1);
+  };
+
   const attachFiles = async (files: File[]) => {
     if (files.length === 0) return;
     const loaded: OutgoingAttachment[] = [];
@@ -549,10 +644,99 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
+  const insertDriveLinkHtml = (df: { name: string; webViewLink?: string }) => {
+    if (!editorRef.current) return;
+    const url = df.webViewLink || '';
+    if (!url) {
+      onNotify('Questo file Drive non ha un link condivisibile.', 'error');
+      return;
+    }
+    const p = document.createElement('p');
+    p.textContent = 'File Google Drive: ';
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = df.name;
+    p.appendChild(a);
+
+    const anchor =
+      editorRef.current.querySelector('[data-zeno-sig="1"]') ||
+      editorRef.current.querySelector('[data-zeno-quote="1"]');
+    if (anchor && anchor.parentNode === editorRef.current) {
+      editorRef.current.insertBefore(p, anchor);
+    } else {
+      editorRef.current.appendChild(p);
+    }
+    setBodyVersion((v) => v + 1);
+    onNotify(`Collegamento Drive a "${df.name}" inserito nell'email.`, 'success');
+  };
+
+  const attachDraggedDriveFile = async (df: ZenoDraggedDriveFile, asLinkOnly = false) => {
+    if (asLinkOnly) {
+      insertDriveLinkHtml(df);
+      return;
+    }
+    setAttachingDriveId(df.id);
+    try {
+      const { blob, filename, mimeType } = await downloadDriveFileAsBlob(token, df as DriveFile);
+      if (blob.size > 12 * 1024 * 1024) {
+        onNotify('File > 12 MB: inserisco collegamento Google Drive nel testo.', 'error');
+        insertDriveLinkHtml(df);
+      } else {
+        const base64Content = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const s = String(reader.result || '');
+            const idx = s.indexOf(',');
+            resolve(idx >= 0 ? s.slice(idx + 1) : s);
+          };
+          reader.readAsDataURL(blob);
+        });
+        setAttachments((prev) => [...prev, { filename, mimeType, base64Content }]);
+        onNotify(`"${filename}" allegato da Google Drive.`, 'success');
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile allegare file da Drive.', 'error');
+    } finally {
+      setAttachingDriveId(null);
+    }
+  };
+
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     await attachFiles(files);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleInlineImagesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files) {
+      if (isInlineSupportedImage(file)) {
+        await insertInlineImageFile(file);
+      }
+    }
+    if (inlineImageInputRef.current) inlineImageInputRef.current.value = '';
+  };
+
+  const handleEditorPaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageItems = items.filter((it) => it.type.startsWith('image/'));
+    if (imageItems.length === 0) return;
+    e.preventDefault();
+    for (const it of imageItems) {
+      const file = it.getAsFile();
+      if (file) {
+        await insertInlineImageFile(file);
+      }
+    }
+    onNotify(
+      imageItems.length === 1
+        ? 'Immagine incollata nel corpo email.'
+        : `${imageItems.length} immagini incollate nel corpo email.`,
+      'success'
+    );
   };
 
   const handleGeminiDraft = async (customInstruction?: string, overrideTone?: string) => {
@@ -855,7 +1039,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const resetWindowPosition = () => {
     setIsExpanded(false);
-    setIsMinimized(false);
+    setMinimizedState(false);
     const w = Math.min(DEFAULT_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 32));
     const h = Math.min(DEFAULT_HEIGHT, Math.max(MIN_HEIGHT, window.innerHeight - 64));
     setWindowSize({ w, h });
@@ -876,86 +1060,210 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       ? 'Inoltra messaggio'
       : 'Nuovo messaggio';
 
+  const dockRightPx = 16 + dockIndex * (DOCK_WIDTH + DOCK_GAP);
+
   const windowInlineStyle: React.CSSProperties = isExpanded
     ? {
         top: 16,
         left: 16,
         width: 'calc(100vw - 32px)',
         height: 'calc(100vh - 32px)',
+        zIndex: zIndex + 10,
       }
     : isMinimized
     ? {
-        bottom: 12,
-        right: 20,
-        width: 'min(360px, calc(100vw - 24px))',
+        bottom: 0,
+        right: dockRightPx,
+        width: `min(${DOCK_WIDTH}px, calc(100vw - 24px))`,
+        zIndex,
       }
     : windowPos
     ? {
         left: windowPos.x,
         top: windowPos.y,
-        width: Math.min(windowSize.w, typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w),
-        height: Math.min(windowSize.h, typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h),
+        width: Math.min(
+          windowSize.w,
+          typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w
+        ),
+        height: Math.min(
+          windowSize.h,
+          typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h
+        ),
+        zIndex,
       }
     : {
         right: 20,
         bottom: 16,
-        width: Math.min(windowSize.w, typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w),
-        height: Math.min(windowSize.h, typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h),
+        width: Math.min(
+          windowSize.w,
+          typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w
+        ),
+        height: Math.min(
+          windowSize.h,
+          typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h
+        ),
+        zIndex,
       };
+
+  const handleDroppedFilesWithZone = async (dropped: File[], zone: 'primary' | 'secondary') => {
+    if (dropped.length === 0) return;
+    if (isMinimized) setMinimizedState(false);
+
+    if (zone === 'primary') {
+      const inlineImages: File[] = [];
+      const normalFiles: File[] = [];
+      for (const f of dropped) {
+        if (isInlineSupportedImage(f)) inlineImages.push(f);
+        else normalFiles.push(f);
+      }
+      for (const imgFile of inlineImages) {
+        await insertInlineImageFile(imgFile);
+      }
+      if (inlineImages.length > 0) {
+        onNotify(
+          inlineImages.length === 1
+            ? `Immagine "${inlineImages[0].name}" inserita nel corpo email.`
+            : `${inlineImages.length} immagini inserite nel corpo email.`,
+          'success'
+        );
+      }
+      if (normalFiles.length > 0) {
+        await attachFiles(normalFiles);
+      }
+    } else {
+      await attachFiles(dropped);
+    }
+  };
 
   return (
     <div
       style={windowInlineStyle}
+      onMouseDown={() => onFocus?.()}
       onDragEnter={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        const types = e.dataTransfer?.types;
+        if (types?.includes(ZENO_DRIVE_MIME)) {
           e.preventDefault();
           dragFilesCounterRef.current += 1;
-          setDragOverFiles(true);
+          setDragOverType('drive');
+        } else if (types?.includes('Files')) {
+          e.preventDefault();
+          dragFilesCounterRef.current += 1;
+          setDragOverType('files');
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        const types = e.dataTransfer?.types;
+        if (types?.includes(ZENO_DRIVE_MIME)) {
           e.preventDefault();
           e.dataTransfer.dropEffect = 'copy';
-          if (!dragOverFiles) setDragOverFiles(true);
+          if (dragOverType !== 'drive') setDragOverType('drive');
+        } else if (types?.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (dragOverType !== 'files') setDragOverType('files');
         }
       }}
       onDragLeave={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        const types = e.dataTransfer?.types;
+        if (types?.includes('Files') || types?.includes(ZENO_DRIVE_MIME)) {
           dragFilesCounterRef.current = Math.max(0, dragFilesCounterRef.current - 1);
           if (dragFilesCounterRef.current === 0) {
-            setDragOverFiles(false);
+            setDragOverType('none');
           }
         }
       }}
       onDrop={async (e) => {
+        const driveFile = parseDraggedDriveFile(e.dataTransfer);
+        if (driveFile) {
+          e.preventDefault();
+          dragFilesCounterRef.current = 0;
+          const zone = dragHoverZone;
+          setDragOverType('none');
+          if (isMinimized) setMinimizedState(false);
+          await attachDraggedDriveFile(driveFile, zone === 'secondary');
+          return;
+        }
         if (e.dataTransfer?.types?.includes('Files')) {
           e.preventDefault();
           dragFilesCounterRef.current = 0;
-          setDragOverFiles(false);
+          const zone = dragHoverZone;
+          setDragOverType('none');
           const dropped = Array.from(e.dataTransfer.files || []);
-          if (dropped.length > 0) {
-            if (isMinimized) setIsMinimized(false);
-            await attachFiles(dropped);
-          }
+          await handleDroppedFilesWithZone(dropped, zone);
         }
       }}
-      className={`fixed z-40 flex flex-col overflow-hidden rounded-xl border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
-        isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''
+      className={`fixed flex flex-col overflow-hidden border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
+        isMinimized ? 'rounded-t-xl border-b-0' : 'rounded-xl'
+      } ${isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''} ${
+        isMinimized && dragOverType !== 'none'
+          ? 'ring-2 ring-[#0F6CBD] dark:ring-[#479EF5]'
+          : ''
       }`}
     >
-      {/* Drag-and-drop file attachment overlay */}
-      {dragOverFiles && (
-        <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#0F6CBD] bg-sky-50/92 p-6 text-center backdrop-blur-xs dark:border-[#479EF5] dark:bg-sky-950/90">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0F6CBD] text-white shadow-lg">
-            <Paperclip className="h-6 w-6" />
+      {/* Drag-and-drop overlay when window is open (2 explicit drop zones: inline/attach or attach/link) */}
+      {!isMinimized && dragOverType !== 'none' && (
+        <div className="absolute inset-0 z-50 flex flex-col gap-3 rounded-xl bg-white/90 p-5 backdrop-blur-xs dark:bg-slate-950/90">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (dragHoverZone !== 'primary') setDragHoverZone('primary');
+            }}
+            className={`flex flex-1 flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition-colors ${
+              dragHoverZone === 'primary'
+                ? 'border-[#0F6CBD] bg-sky-50/95 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                : 'border-slate-300 bg-slate-50/70 text-slate-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300'
+            }`}
+          >
+            {dragOverType === 'drive' ? (
+              <>
+                <HardDrive className="h-7 w-7" />
+                <p className="mt-2 font-display text-sm font-bold">
+                  Allega file Google Drive all’email
+                </p>
+                <p className="mt-1 text-xs opacity-80">
+                  Scarica e allega direttamente (o esporta in PDF se Google Doc/Sheet)
+                </p>
+              </>
+            ) : (
+              <>
+                <ImagePlus className="h-7 w-7" />
+                <p className="mt-2 font-display text-sm font-bold">
+                  Inserisci immagine nel testo (o allega altri file)
+                </p>
+                <p className="mt-1 text-xs opacity-80">
+                  Immagini e screenshot PNG/JPG/WebP vengono inseriti inline nel corpo
+                </p>
+              </>
+            )}
           </div>
-          <p className="mt-3 font-display text-sm font-bold text-[#0F6CBD] dark:text-[#479EF5]">
-            Rilascia qui i file per allegarli
-          </p>
-          <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-            Puoi trascinare più file contemporaneamente (max 12 MB ciascuno)
-          </p>
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (dragHoverZone !== 'secondary') setDragHoverZone('secondary');
+            }}
+            className={`flex h-24 shrink-0 items-center justify-center gap-2.5 rounded-xl border-2 border-dashed px-4 text-center transition-colors ${
+              dragHoverZone === 'secondary'
+                ? 'border-[#0F6CBD] bg-sky-50/95 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                : 'border-slate-300 bg-slate-50/70 text-slate-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300'
+            }`}
+          >
+            {dragOverType === 'drive' ? (
+              <>
+                <Link2 className="h-5 w-5" />
+                <span className="font-display text-xs font-bold">
+                  Oppure rilascia qui per inserire il link Google Drive nel testo
+                </span>
+              </>
+            ) : (
+              <>
+                <Paperclip className="h-5 w-5" />
+                <span className="font-display text-xs font-bold">
+                  Oppure rilascia qui per allegare qualsiasi immagine/file come allegato
+                </span>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -963,30 +1271,42 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       <div
         onMouseDown={handleHeaderMouseDown}
         onDoubleClick={() => {
-          if (isMinimized) setIsMinimized(false);
+          if (isMinimized) setMinimizedState(false);
           else setIsExpanded((v) => !v);
         }}
         title={
           isMinimized
-            ? 'Clicca per riaprire la finestra di scrittura'
+            ? 'Clicca per riaprire questa bozza (puoi anche trascinarci file o documenti Drive!)'
             : 'Trascina per spostare liberamente e leggere/cercare le altre email'
         }
-        className={`flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-[#0F6CBD] px-3.5 py-2 text-white dark:border-slate-800 ${
+        className={`flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-[#0F6CBD] px-3 py-2 text-white dark:border-slate-800 ${
           !isExpanded && !isMinimized ? 'cursor-move select-none' : 'cursor-pointer select-none'
         }`}
       >
         <div
           onClick={() => {
-            if (isMinimized) setIsMinimized(false);
+            if (isMinimized) {
+              setMinimizedState(false);
+              onFocus?.();
+            }
           }}
           className="flex min-w-0 flex-1 items-center gap-2"
         >
           {!isExpanded && !isMinimized && (
             <GripHorizontal className="h-4 w-4 shrink-0 text-white/75" />
           )}
-          <span className="truncate font-display text-sm font-semibold">
-            {isMinimized && subject.trim() ? `${modalTitle}: ${subject.trim()}` : modalTitle}
-          </span>
+          <div className="min-w-0 flex-1">
+            <span className="block truncate font-display text-xs font-semibold sm:text-sm">
+              {isMinimized
+                ? subject.trim() || modalTitle
+                : modalTitle}
+            </span>
+            {isMinimized && to.trim() && (
+              <span className="block truncate text-[10px] text-white/80">
+                A: {to.trim()}
+              </span>
+            )}
+          </div>
           {!isMinimized && (
             <span className="hidden items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white/95 sm:inline-flex">
               {draftStatus === 'saving' ? (
@@ -1025,28 +1345,31 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             type="button"
             onClick={() => {
               if (isMinimized) {
-                setIsMinimized(false);
+                setMinimizedState(false);
+                onFocus?.();
               } else {
                 setIsExpanded(false);
-                setIsMinimized(true);
+                setMinimizedState(true);
               }
             }}
             className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
-            title={isMinimized ? 'Ripristina finestra' : 'Riduci in basso per leggere le email'}
+            title={isMinimized ? 'Ripristina finestra' : 'Riduci al dock in basso'}
           >
             <Minus className="h-4 w-4" />
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setIsMinimized(false);
-              setIsExpanded((v) => !v);
-            }}
-            className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
-            title={isExpanded ? 'Torna a finestra mobile' : 'Espandi a schermo intero'}
-          >
-            {isExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-          </button>
+          {!isMinimized && (
+            <button
+              type="button"
+              onClick={() => {
+                setMinimizedState(false);
+                setIsExpanded((v) => !v);
+              }}
+              className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
+              title={isExpanded ? 'Torna a finestra mobile' : 'Espandi a schermo intero'}
+            >
+              {isExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleCloseWithAutoDraft()}
@@ -1155,10 +1478,26 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               className="hidden"
               onChange={handleFilesSelected}
             />
+            <input
+              ref={inlineImageInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={handleInlineImagesSelected}
+            />
           </div>
 
-          {/* Rich formatting + Discard Draft */}
+          {/* Rich formatting + Inline image + Discard Draft */}
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => inlineImageInputRef.current?.click()}
+              className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              title="Inserisci immagine o screenshot nel corpo dell'email"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => execFormat('bold')}
@@ -1620,11 +1959,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             contentEditable
             onFocus={() => setActiveField(null)}
             onInput={() => setBodyVersion((v) => v + 1)}
+            onPaste={handleEditorPaste}
             className="min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
           />
           {attachments.length === 0 && (
             <p className="pointer-events-none mt-4 text-[11px] text-slate-400">
-              Suggerimento: puoi trascinare file qui per allegarli o spostare questa finestra per consultare altre email.
+              Suggerimento: puoi incollare screenshot (Ctrl/Cmd+V), trascinare immagini nel testo, allegare file o trascinarli direttamente da Drive.
             </p>
           )}
         </div>

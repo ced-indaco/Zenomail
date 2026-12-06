@@ -949,12 +949,20 @@ export async function uploadFileToDrive(
   token: string,
   filename: string,
   mimeType: string,
-  blob: Blob
+  blob: Blob,
+  parentFolderId?: string
 ): Promise<DriveFile> {
-  const metadata = {
+  const metadata: {
+    name: string;
+    mimeType: string;
+    parents?: string[];
+  } = {
     name: filename,
     mimeType: mimeType || 'application/octet-stream',
   };
+  if (parentFolderId && parentFolderId !== 'root') {
+    metadata.parents = [parentFolderId];
+  }
   const boundary = `zeno_drive_${Date.now()}`;
   const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
     metadata
@@ -1725,6 +1733,35 @@ export async function createGoogleDoc(
     modifiedTime: new Date().toISOString(),
     webViewLink: `https://docs.google.com/document/d/${encodeURIComponent(res.documentId)}/edit`,
   };
+}
+
+export async function createGoogleDocWithContent(
+  token: string,
+  title: string,
+  textContent: string
+): Promise<GoogleDocSummary> {
+  const doc = await createGoogleDoc(token, title);
+  const cleanText = textContent.replace(/\r\n/g, '\n');
+  if (cleanText.trim()) {
+    await googleApiFetch(
+      token,
+      `https://docs.googleapis.com/v1/documents/${encodeURIComponent(doc.id)}:batchUpdate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [
+            {
+              insertText: {
+                location: { index: 1 },
+                text: cleanText,
+              },
+            },
+          ],
+        }),
+      }
+    );
+  }
+  return doc;
 }
 
 export async function getGoogleDocMetadata(

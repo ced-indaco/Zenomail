@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlarmClock,
   Archive,
   ArrowUpDown,
   CalendarPlus,
@@ -56,6 +57,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import {
@@ -129,7 +131,25 @@ import {
   PaneWidths,
   ReadingPaneLayout,
 } from '../lib/userPreferences';
-import { createTask, listTaskLists, uploadFileToDrive, WorkspaceContact } from '../lib/workspaceApis';
+import {
+  createDriveFolder,
+  createGoogleDocWithContent,
+  createTask,
+  DriveFile,
+  listDriveFiles,
+  listTaskLists,
+  uploadFileToDrive,
+  WorkspaceContact,
+} from '../lib/workspaceApis';
+import {
+  ensureSnoozedLabelId,
+  getSnoozePresets,
+  loadSnoozedEmails,
+  removeSnoozedEmail,
+  saveSnoozedEmail,
+  SnoozedEmailItem,
+} from '../lib/snoozeService';
+import { ZENO_MAIL_MIME, ZenoDraggedMail } from '../lib/zenoDragDrop';
 import {
   AttachmentPreviewModal,
   isPreviewableAttachment,
@@ -184,8 +204,10 @@ interface MailViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
   scheduledRefreshTick?: number;
+  snoozeRefreshTick?: number;
   draftDirtyTick?: number;
   onScheduledChanged?: () => void;
+  onSnoozedChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
@@ -225,6 +247,7 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
+const SNOOZED_FOLDER_ID = '__SNOOZED__';
 const TAG_LABEL_PREFIX = 'Tag/';
 
 const ZENO_TAG_PALETTE: { bg: string; text: string; name: string }[] = [
@@ -312,8 +335,10 @@ export const MailView: React.FC<MailViewProps> = ({
   onNotify,
   refreshTrigger,
   scheduledRefreshTick,
+  snoozeRefreshTick = 0,
   draftDirtyTick = 0,
   onScheduledChanged,
+  onSnoozedChanged,
   openThreadRequest,
   onContactsChanged,
   presenceByEmail,
@@ -375,6 +400,32 @@ export const MailView: React.FC<MailViewProps> = ({
   );
   const [sendingScheduledId, setSendingScheduledId] = useState<string | null>(null);
 
+  const [snoozedItems, setSnoozedItems] = useState<SnoozedEmailItem[]>(() =>
+    loadSnoozedEmails(userEmail || 'default')
+  );
+  const [snoozePickerThreads, setSnoozePickerThreads] = useState<ThreadSummary[] | null>(null);
+  const [snoozeDate, setSnoozeDate] = useState('');
+  const [snoozeTime, setSnoozeTime] = useState('08:30');
+  const [snoozingBusy, setSnoozingBusy] = useState(false);
+
+  const [driveSaveModal, setDriveSaveModal] = useState<{
+    title: string;
+    items: { messageId: string; att: EmailAttachment }[];
+  } | null>(null);
+  const [driveFolders, setDriveFolders] = useState<DriveFile[]>([]);
+  const [loadingDriveFolders, setLoadingDriveFolders] = useState(false);
+  const [selectedDriveFolderId, setSelectedDriveFolderId] = useState<string>('root');
+  const [savingToDriveBusy, setSavingToDriveBusy] = useState(false);
+  const [newDriveFolderName, setNewDriveFolderName] = useState('');
+  const [creatingDriveFolder, setCreatingDriveFolder] = useState(false);
+
+  const [exportingDocThreadId, setExportingDocThreadId] = useState<string | null>(null);
+  const [exportedDocBanner, setExportedDocBanner] = useState<{
+    threadId: string;
+    title: string;
+    webViewLink: string;
+  } | null>(null);
+
   const [autoReadCountdown, setAutoReadCountdown] = useState<number | null>(null);
 
   const [threadSummary, setThreadSummary] = useState<string | null>(null);
@@ -410,6 +461,10 @@ export const MailView: React.FC<MailViewProps> = ({
   useEffect(() => {
     setScheduledJobs(loadScheduledSends(userEmail || 'default'));
   }, [userEmail, refreshTrigger, scheduledRefreshTick]);
+
+  useEffect(() => {
+    setSnoozedItems(loadSnoozedEmails(userEmail || 'default'));
+  }, [userEmail, refreshTrigger, snoozeRefreshTick]);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const panesContainerRef = useRef<HTMLDivElement>(null);
@@ -791,7 +846,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const loadFolderThreads = useCallback(
     async (pageToken?: string, forceNetwork = false) => {
-      if (activeFolder === SCHEDULED_FOLDER_ID) {
+      if (activeFolder === SCHEDULED_FOLDER_ID || activeFolder === SNOOZED_FOLDER_ID) {
         folderAbortRef.current?.abort();
         setLoadingList(false);
         setLoadingMore(false);
@@ -1897,6 +1952,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const activeFolderTitle = useMemo(() => {
     if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
+    if (activeFolder === SNOOZED_FOLDER_ID) return 'Posticipate';
     if (activeFolder === GROUP_ALL_ID) return 'Tutti i Gruppi';
     if (activeFolder.startsWith(GROUP_PREFIX)) {
       const key = activeFolder.slice(GROUP_PREFIX.length);
@@ -2400,14 +2456,229 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const requestSaveAttachmentToDrive = async (messageId: string, att: EmailAttachment) => {
+  const openDriveFolderPicker = async (
+    items: { messageId: string; att: EmailAttachment }[],
+    title: string
+  ) => {
+    if (items.length === 0) return;
+    setDriveSaveModal({ title, items });
+    setSelectedDriveFolderId('root');
+    setNewDriveFolderName('');
+    setLoadingDriveFolders(true);
     try {
-      const blob = await downloadAttachment(token, messageId, att);
-      await uploadFileToDrive(token, att.filename, att.mimeType, blob);
-      onNotify(`"${att.filename}" salvato su Google Drive.`, 'success');
+      const res = await listDriveFiles(token, '', 'folders');
+      setDriveFolders(res.files || []);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile caricare le cartelle di Google Drive.', 'error');
+    } finally {
+      setLoadingDriveFolders(false);
+    }
+  };
+
+  const handleConfirmSaveToDrive = async () => {
+    if (!driveSaveModal || savingToDriveBusy) return;
+    setSavingToDriveBusy(true);
+    const folderId = selectedDriveFolderId === 'root' ? undefined : selectedDriveFolderId;
+    try {
+      let savedCount = 0;
+      for (const entry of driveSaveModal.items) {
+        const blob = await downloadAttachment(token, entry.messageId, entry.att);
+        await uploadFileToDrive(
+          token,
+          entry.att.filename,
+          entry.att.mimeType,
+          blob,
+          folderId
+        );
+        savedCount += 1;
+      }
+      const folderLabel =
+        selectedDriveFolderId === 'root'
+          ? 'Il mio Drive'
+          : driveFolders.find((f) => f.id === selectedDriveFolderId)?.name || 'Drive';
+      onNotify(
+        savedCount === 1
+          ? `"${driveSaveModal.items[0].att.filename}" salvato in ${folderLabel}.`
+          : `${savedCount} allegati salvati in ${folderLabel}.`,
+        'success'
+      );
+      setDriveSaveModal(null);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
       else onNotify(err instanceof Error ? err.message : 'Salvataggio su Drive non riuscito.', 'error');
+    } finally {
+      setSavingToDriveBusy(false);
+    }
+  };
+
+  const handleCreateDriveFolderInModal = async () => {
+    const name = newDriveFolderName.trim();
+    if (!name || creatingDriveFolder) return;
+    setCreatingDriveFolder(true);
+    try {
+      const created = await createDriveFolder(
+        token,
+        name,
+        selectedDriveFolderId !== 'root' ? selectedDriveFolderId : undefined
+      );
+      setDriveFolders((prev) => [created, ...prev]);
+      setSelectedDriveFolderId(created.id);
+      setNewDriveFolderName('');
+      onNotify(`Cartella "${created.name}" creata su Drive.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile creare la cartella su Drive.', 'error');
+    } finally {
+      setCreatingDriveFolder(false);
+    }
+  };
+
+  const requestSaveAttachmentToDrive = (messageId: string, att: EmailAttachment) => {
+    void openDriveFolderPicker([{ messageId, att }], `Salva "${att.filename}" in Google Drive`);
+  };
+
+  const htmlToCleanText = (html: string): string => {
+    if (!html) return '';
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      doc.querySelectorAll('style, script').forEach((n) => n.remove());
+      return (doc.body?.innerText || doc.body?.textContent || '').trim();
+    } catch {
+      return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+  };
+
+  const handleExportThreadToGoogleDoc = async (thread: ThreadSummary) => {
+    if (exportingDocThreadId) return;
+    setExportingDocThreadId(thread.id);
+    try {
+      const full = await resolveFullThreadItem(thread).catch(() => thread);
+      const msgsChronological = [...(full.messages.length > 0 ? full.messages : [full.lastMessage])].sort(
+        (a, b) => a.internalDate - b.internalDate
+      );
+      const subjectTitle = full.lastMessage.subject || 'Conversazione email';
+      const lines: string[] = [
+        subjectTitle,
+        `Esportata da Zeno · ${new Date().toLocaleString('it-IT')}`,
+        `Messaggi nella conversazione: ${msgsChronological.length}`,
+        '============================================================',
+        '',
+      ];
+      for (const m of msgsChronological) {
+        const dt = new Date(m.internalDate).toLocaleString('it-IT');
+        lines.push(`Da: ${m.fromName} <${m.fromEmail}>`);
+        if (m.to) lines.push(`A: ${m.to}`);
+        if (m.cc) lines.push(`Cc: ${m.cc}`);
+        lines.push(`Data: ${dt}`);
+        lines.push('------------------------------------------------------------');
+        const bodyTxt = m.textBody?.trim() || htmlToCleanText(m.htmlBody || '') || m.snippet || '';
+        lines.push(bodyTxt);
+        lines.push('');
+        lines.push('============================================================');
+        lines.push('');
+      }
+      const doc = await createGoogleDocWithContent(
+        token,
+        `Email — ${subjectTitle}`,
+        lines.join('\n')
+      );
+      setExportedDocBanner({
+        threadId: full.id,
+        title: doc.name,
+        webViewLink:
+          doc.webViewLink || `https://docs.google.com/document/d/${encodeURIComponent(doc.id)}/edit`,
+      });
+      onNotify(`Thread esportato in Google Doc "${doc.name}".`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Esportazione in Google Doc non riuscita.', 'error');
+    } finally {
+      setExportingDocThreadId(null);
+    }
+  };
+
+  const openSnoozePicker = (targetThreads: ThreadSummary[]) => {
+    if (targetThreads.length === 0) return;
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    setSnoozeDate(
+      `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(
+        tomorrow.getDate()
+      ).padStart(2, '0')}`
+    );
+    setSnoozeTime('08:30');
+    setSnoozePickerThreads(targetThreads);
+  };
+
+  const handleSnoozeThreadsNow = async (targetThreads: ThreadSummary[], wakeAt: number) => {
+    if (targetThreads.length === 0 || snoozingBusy) return;
+    if (!Number.isFinite(wakeAt) || wakeAt <= Date.now() + 30_000) {
+      onNotify('Scegli una data e ora futura per posticipare.', 'error');
+      return;
+    }
+    setSnoozingBusy(true);
+    try {
+      const labelId = await ensureSnoozedLabelId(token, userEmail || 'default');
+      const idsToHide: string[] = [];
+      for (const t of targetThreads) {
+        await modifyThreadLabels(token, t.id, labelId ? [labelId] : [], ['INBOX']);
+        saveSnoozedEmail(userEmail || 'default', {
+          threadId: t.id,
+          userEmail: (userEmail || 'default').toLowerCase(),
+          subject: t.lastMessage.subject,
+          fromName: t.lastMessage.fromName,
+          fromEmail: t.lastMessage.fromEmail,
+          snippet: t.snippet || t.lastMessage.snippet || '',
+          wakeAt,
+          snoozedAt: Date.now(),
+          gmailLabelId: labelId,
+        });
+        idsToHide.push(t.id);
+      }
+      if (activeFolder === 'INBOX') {
+        applyOptimisticRemoveThreads(idsToHide);
+      }
+      void removeThreadFromCachedFolders(userEmail || 'default', idsToHide);
+      setSnoozedItems(loadSnoozedEmails(userEmail || 'default'));
+      setSnoozePickerThreads(null);
+      onSnoozedChanged?.();
+      const formatted = new Date(wakeAt).toLocaleString('it-IT', {
+        weekday: 'short',
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      onNotify(
+        idsToHide.length === 1
+          ? `Email posticipata fino a ${formatted}.`
+          : `${idsToHide.length} email posticipate fino a ${formatted}.`,
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile posticipare.', 'error');
+    } finally {
+      setSnoozingBusy(false);
+    }
+  };
+
+  const handleWakeSnoozedNow = async (item: SnoozedEmailItem) => {
+    try {
+      await modifyThreadLabels(
+        token,
+        item.threadId,
+        ['INBOX', 'UNREAD'],
+        item.gmailLabelId ? [item.gmailLabelId] : []
+      );
+      removeSnoozedEmail(userEmail || 'default', item.threadId);
+      setSnoozedItems(loadSnoozedEmails(userEmail || 'default'));
+      folderCacheRef.current.clear();
+      onSnoozedChanged?.();
+      onNotify(`"${item.subject}" riportata in Posta in arrivo.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile riportare in arrivo.', 'error');
     }
   };
 
@@ -2977,7 +3248,7 @@ export const MailView: React.FC<MailViewProps> = ({
       onOpenCompose({ mode: 'new', to: '', subject: '' });
       return;
     }
-    if (activeFolder === SCHEDULED_FOLDER_ID) return;
+    if (activeFolder === SCHEDULED_FOLDER_ID || activeFolder === SNOOZED_FOLDER_ID) return;
 
     if (key === 'j' || e.key === 'ArrowDown') {
       if (visibleThreads.length === 0) return;
@@ -3116,6 +3387,11 @@ export const MailView: React.FC<MailViewProps> = ({
       msgs.find((m) => m.isDraft) ||
       (thread.lastMessage.isDraft || activeFolder === 'DRAFT' ? thread.lastMessage : null);
     const lastExportEntry = getOrCreateSyncExportEntry(thread.lastMessage);
+    const allThreadAttachments = msgs.flatMap((m) =>
+      m.attachments
+        .filter((att) => !isAttachmentReferencedInline(att, m.htmlBody))
+        .map((att) => ({ messageId: m.id, att }))
+    );
 
     return (
       <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-4 sm:p-6' : 'p-4 sm:p-5'}>
@@ -3352,7 +3628,22 @@ export const MailView: React.FC<MailViewProps> = ({
                 title="Trasforma questa email in attività Google Tasks"
               >
                 <CheckSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                Crea attività
+                Crea Task
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onScheduleFromEmail(
+                    thread.lastMessage.subject,
+                    `Rif. email da ${thread.lastMessage.fromName}: ${thread.lastMessage.snippet}`,
+                    thread.lastMessage.fromEmail
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Fissa una riunione Google Meet con il mittente"
+              >
+                <Video className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                Fissa Meet
               </button>
               <button
                 type="button"
@@ -3368,20 +3659,46 @@ export const MailView: React.FC<MailViewProps> = ({
                 )}
                 Estrai evento
               </button>
+              {allThreadAttachments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openDriveFolderPicker(
+                      allThreadAttachments,
+                      `Salva ${allThreadAttachments.length} allegat${
+                        allThreadAttachments.length === 1 ? 'o' : 'i'
+                      } in Google Drive`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  title="Scegli una cartella Google Drive e salva tutti gli allegati"
+                >
+                  <HardDriveUpload className="h-3.5 w-3.5" />
+                  Salva in Drive ({allThreadAttachments.length})
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() =>
-                  onScheduleFromEmail(
-                    thread.lastMessage.subject,
-                    `Rif. email da ${thread.lastMessage.fromName}: ${thread.lastMessage.snippet}`,
-                    thread.lastMessage.fromEmail
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                title="Pianifica riunione in Google Calendar con il mittente"
+                disabled={exportingDocThreadId === thread.id}
+                onClick={() => void handleExportThreadToGoogleDoc(thread)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Esporta l'intera conversazione in un nuovo Google Doc formattato"
               >
-                <CalendarPlus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                Riunione
+                {exportingDocThreadId === thread.id ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                )}
+                Esporta Doc
+              </button>
+              <button
+                type="button"
+                onClick={() => openSnoozePicker([liveThread])}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Posticipa questa email a più tardi"
+              >
+                <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                Posticipa
               </button>
               <button
                 type="button"
@@ -3398,6 +3715,32 @@ export const MailView: React.FC<MailViewProps> = ({
               </button>
             </div>
           </div>
+
+          {exportedDocBanner && exportedDocBanner.threadId === thread.id && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-3 py-2 text-xs dark:border-sky-900/60 dark:bg-sky-950/40">
+              <span className="font-medium text-slate-800 dark:text-slate-100">
+                Google Doc creato: <strong>{exportedDocBanner.title}</strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={exportedDocBanner.webViewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 font-semibold text-white hover:bg-[#0c5aa0]"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Apri Google Doc
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setExportedDocBanner(null)}
+                  className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Gemini Thread Summary Card */}
@@ -3908,6 +4251,20 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={targetThreadIds.length === 0}
+            onClick={() => {
+              const selected = visibleThreads.filter((t) => targetThreadIds.includes(t.id));
+              if (selected.length > 0) openSnoozePicker(selected);
+            }}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+            title="Posticipa email selezionate"
+          >
+            <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            <span className="hidden lg:inline">Posticipa</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={targetThreadIds.length === 0}
             onClick={() => requestSpam(targetThreadIds)}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
             title="Segna come posta indesiderata"
@@ -4334,6 +4691,26 @@ export const MailView: React.FC<MailViewProps> = ({
                   </span>
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveFolder(SNOOZED_FOLDER_ID)}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                  activeFolder === SNOOZED_FOLDER_ID
+                    ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                    : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <AlarmClock className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="truncate">Posticipate</span>
+                </span>
+                {snoozedItems.length > 0 && (
+                  <span className="ml-2 font-mono text-[11px] font-semibold text-amber-600 tabular-nums dark:text-amber-400">
+                    {snoozedItems.length}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -4734,6 +5111,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   <option value={SCHEDULED_FOLDER_ID}>
                     Programmate ({scheduledJobs.length})
                   </option>
+                  <option value={SNOOZED_FOLDER_ID}>
+                    Posticipate ({snoozedItems.length})
+                  </option>
                   <option value={GROUP_ALL_ID}>Gruppi — Tutti</option>
                   {allGroups.map((g) => (
                     <option key={g.key} value={`${GROUP_PREFIX}${g.key}`}>
@@ -4934,6 +5314,91 @@ export const MailView: React.FC<MailViewProps> = ({
                     </div>
                   ))
                 )
+              ) : activeFolder === SNOOZED_FOLDER_ID ? (
+                snoozedItems.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+                    <AlarmClock className="h-10 w-10 text-slate-300 dark:text-slate-700" />
+                    <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      Nessuna email posticipata
+                    </p>
+                    <p className="mt-1 max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                      Quando posticipi un’email con <strong>Posticipa</strong>, sparirà dalla Posta in arrivo fino all’ora scelta.
+                    </p>
+                  </div>
+                ) : (
+                  snoozedItems.map((item) => (
+                    <div
+                      key={item.threadId}
+                      className="space-y-2 bg-white px-4 py-3.5 dark:bg-slate-900"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              setLoadingThread(true);
+                              setSelectedThreadId(item.threadId);
+                              selectedThreadIdRef.current = item.threadId;
+                              const full = await getThread(token, item.threadId);
+                              setActiveThread(full);
+                            } catch (err) {
+                              if (err instanceof WorkspaceAuthError) onAuthExpired();
+                              else onNotify('Impossibile aprire la conversazione.', 'error');
+                            } finally {
+                              setLoadingThread(false);
+                            }
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="truncate text-xs font-bold text-slate-900 hover:text-[#0F6CBD] dark:text-white dark:hover:text-[#479EF5]">
+                            {item.fromName || item.fromEmail}
+                          </p>
+                          <p className="mt-0.5 truncate text-xs font-medium text-slate-700 dark:text-slate-200">
+                            {item.subject}
+                          </p>
+                          {item.snippet && (
+                            <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {item.snippet}
+                            </p>
+                          )}
+                        </button>
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-700 tabular-nums dark:bg-amber-950/50 dark:text-amber-300">
+                          <AlarmClock className="h-3 w-3" />
+                          {new Date(item.wakeAt).toLocaleString('it-IT', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleWakeSnoozedNow(item)}
+                          className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                        >
+                          <Inbox className="h-3 w-3" />
+                          Riporta in arrivo ora
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const full = await getThread(token, item.threadId);
+                              openSnoozePicker([full]);
+                            } catch {
+                              onNotify('Impossibile modificare orario.', 'error');
+                            }
+                          }}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          Cambia orario
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )
               ) : loadingList && visibleThreads.length === 0 ? (
                 <div className="space-y-2 p-3">
                   {Array.from({ length: 8 }).map((_, idx) => (
@@ -4979,6 +5444,15 @@ export const MailView: React.FC<MailViewProps> = ({
                           );
                           const fullThread = threadCacheRef.current.get(itemCacheKey(t.id));
                           const exportMsg = fullThread?.lastMessage || t.lastMessage;
+                          const mailPayload: ZenoDraggedMail = {
+                            threadIds: dragIds,
+                            threadId: t.id,
+                            subject: exportMsg.subject,
+                            fromName: exportMsg.fromName,
+                            fromEmail: exportMsg.fromEmail,
+                            snippet: exportMsg.snippet || t.snippet || '',
+                          };
+                          e.dataTransfer.setData(ZENO_MAIL_MIME, JSON.stringify(mailPayload));
                           const entry = getOrCreateSyncExportEntry(exportMsg);
                           const fmt = preferredDragFormatRef.current;
                           const exportUrl = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
@@ -5787,6 +6261,18 @@ export const MailView: React.FC<MailViewProps> = ({
               <span>Archivio</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              openSnoozePicker([th]);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <AlarmClock className="h-3.5 w-3.5 text-amber-600" />
+            <span>Posticipa email...</span>
+          </button>
           {userFolderLabels.map((lbl) => (
             <button
               key={lbl.id}
@@ -5862,6 +6348,210 @@ export const MailView: React.FC<MailViewProps> = ({
         onAuthExpired={onAuthExpired}
         onNotify={onNotify}
       />
+
+      {/* Snooze Picker Modal */}
+      {snoozePickerThreads && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !snoozingBusy) setSnoozePickerThreads(null);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <AlarmClock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Posticipa fino a...
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={snoozingBusy}
+                onClick={() => setSnoozePickerThreads(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-1.5">
+              {getSnoozePresets().map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={snoozingBusy}
+                  onClick={() => void handleSnoozeThreadsNow(snoozePickerThreads, preset.wakeAt)}
+                  className="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:hover:border-[#479EF5] dark:hover:bg-sky-950/40"
+                >
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    {preset.label}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                    {preset.sublabel}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Oppure scegli data e ora
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  value={snoozeDate}
+                  onChange={(e) => setSnoozeDate(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <input
+                  type="time"
+                  value={snoozeTime}
+                  onChange={(e) => setSnoozeTime(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={snoozingBusy || !snoozeDate || !snoozeTime}
+                  onClick={() => {
+                    const targetMs = new Date(`${snoozeDate}T${snoozeTime}:00`).getTime();
+                    void handleSnoozeThreadsNow(snoozePickerThreads, targetMs);
+                  }}
+                  className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                >
+                  {snoozingBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Conferma
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Save Attachments to Drive Folder Picker Modal */}
+      {driveSaveModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !savingToDriveBusy) setDriveSaveModal(null);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div className="flex min-w-0 items-center gap-2">
+                <HardDriveUpload className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <h3 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
+                  {driveSaveModal.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={savingToDriveBusy}
+                onClick={() => setDriveSaveModal(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3">
+              <p className="mb-2 text-xs text-slate-600 dark:text-slate-300">
+                Scegli la cartella di destinazione su Google Drive:
+              </p>
+              <div className="zeno-scroll max-h-56 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDriveFolderId('root')}
+                  className={`flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
+                    selectedDriveFolderId === 'root'
+                      ? 'bg-[#0F6CBD] font-semibold text-white'
+                      : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <FolderOpen className="h-4 w-4 shrink-0" />
+                  <span>Il mio Drive (Cartella principale)</span>
+                </button>
+                {loadingDriveFolders ? (
+                  <div className="flex items-center justify-center py-4 text-xs text-slate-500">
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    Caricamento cartelle...
+                  </div>
+                ) : (
+                  driveFolders.map((folder) => (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      onClick={() => setSelectedDriveFolderId(folder.id)}
+                      className={`flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
+                        selectedDriveFolderId === folder.id
+                          ? 'bg-[#0F6CBD] font-semibold text-white'
+                          : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Folder className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{folder.name}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div className="mt-2.5 flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newDriveFolderName}
+                  onChange={(e) => setNewDriveFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleCreateDriveFolderInModal();
+                    }
+                  }}
+                  placeholder="+ Nuova cartella..."
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={!newDriveFolderName.trim() || creatingDriveFolder}
+                  onClick={() => void handleCreateDriveFolderInModal()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  {creatingDriveFolder ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FolderPlus className="h-3.5 w-3.5" />
+                  )}
+                  Crea
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-center justify-end gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={savingToDriveBusy}
+                onClick={() => setDriveSaveModal(null)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                disabled={savingToDriveBusy}
+                onClick={() => void handleConfirmSaveToDrive()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                {savingToDriveBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <HardDriveUpload className="h-3.5 w-3.5" />
+                )}
+                Salva qui ({driveSaveModal.items.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

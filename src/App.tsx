@@ -3,6 +3,7 @@ import { User } from 'firebase/auth';
 import {
   Bell,
   BellOff,
+  CalendarCheck,
   CalendarOff,
   Check,
   ChevronDown,
@@ -34,11 +35,13 @@ import {
 } from './lib/workspaceAuth';
 import {
   ChatAppNotConfiguredError,
+  createTask,
   listChatMessages,
   listChatSpaces,
   listContacts,
   listDirectoryPeople,
   listEvents,
+  listTaskLists,
   WorkspaceContact,
 } from './lib/workspaceApis';
 import {
@@ -46,11 +49,14 @@ import {
   getInboxStatus,
   getVacationSettings,
   listThreads,
+  modifyThreadLabels,
   sendDraft,
   sendEmail,
   WorkspaceAuthError,
 } from './lib/gmailApi';
 import { getDueScheduledSends, removeScheduledSend } from './lib/scheduledSend';
+import { getDueSnoozedEmails, removeSnoozedEmail } from './lib/snoozeService';
+import { parseDraggedMail, ZENO_MAIL_MIME } from './lib/zenoDragDrop';
 import {
   getLastSignedInEmail,
   loadDriveUserPreferences,
@@ -109,6 +115,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { UserAvatar } from './components/UserAvatar';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
+import { MyDayPanel } from './components/MyDayPanel';
 
 type ActiveModule =
   | 'mail'
@@ -143,6 +150,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
+  const [snoozeRefreshTick, setSnoozeRefreshTick] = useState(0);
   const [draftDirtyTick, setDraftDirtyTick] = useState(0);
   const [openThreadRequest, setOpenThreadRequest] = useState<{
     threadId: string;
@@ -173,8 +181,15 @@ export default function App() {
   const [discoveredPresenceEmails, setDiscoveredPresenceEmails] = useState<string[]>([]);
   const [presenceTick, setPresenceTick] = useState(0);
 
-  const [composeInitial, setComposeInitial] = useState<ComposeInitialState | null>(null);
-  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeSessions, setComposeSessions] = useState<
+    {
+      id: string;
+      initial: ComposeInitialState;
+      isMinimized: boolean;
+      zOrder: number;
+    }[]
+  >([]);
+  const composeZCounterRef = useRef(45);
   const [draftEventFromMail, setDraftEventFromMail] = useState<{
     summary: string;
     description: string;
@@ -193,6 +208,14 @@ export default function App() {
   const [loadingContacts, setLoadingContacts] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [geminiOpen, setGeminiOpen] = useState(false);
+  const [myDayOpen, setMyDayOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('zeno_myday_open') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [navDropHoverId, setNavDropHoverId] = useState<ActiveModule | null>(null);
   const [activeMailContext, setActiveMailContext] = useState<{
     subject: string;
     summaryText: string;
@@ -216,6 +239,7 @@ export default function App() {
   const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
   const chatUnavailableRef = useRef(false);
   const sendingScheduledIdsRef = useRef<Set<string>>(new Set());
+  const wakingSnoozeIdsRef = useRef<Set<string>>(new Set());
   const autoAbsenceTypeRef = useRef<AutoAbsenceType>(autoAbsenceType);
   const autoAbsenceUntilRef = useRef<number>(autoAbsenceUntil);
   const oooAbsencePrefRef = useRef<'ferie' | 'malattia' | 'other'>(preferences.oooAbsenceType);
@@ -1017,6 +1041,67 @@ export default function App() {
     };
   }, [token, needsAuth, user?.email, handleAuthExpired, notify]);
 
+  useEffect(() => {
+    const cleanEmail = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !cleanEmail) return;
+
+    let cancelled = false;
+
+    const processDueSnoozes = async () => {
+      const due = getDueSnoozedEmails(cleanEmail);
+      if (due.length === 0) return;
+
+      for (const item of due) {
+        if (cancelled) break;
+        if (wakingSnoozeIdsRef.current.has(item.threadId)) continue;
+        wakingSnoozeIdsRef.current.add(item.threadId);
+        try {
+          await modifyThreadLabels(
+            token,
+            item.threadId,
+            ['INBOX', 'UNREAD'],
+            item.gmailLabelId ? [item.gmailLabelId] : []
+          );
+          removeSnoozedEmail(cleanEmail, item.threadId);
+          if (!cancelled) {
+            setRefreshTrigger((n) => n + 1);
+            setSnoozeRefreshTick((n) => n + 1);
+            const title = `Email posticipata tornata in arrivo: ${item.subject}`;
+            notify(title, 'success');
+            if (getInAppAlertsEnabled()) {
+              playNotificationChime();
+            }
+            if (
+              getNotificationPermission() === 'granted' &&
+              getDesktopNotificationsEnabled()
+            ) {
+              sendDesktopNotification('Email posticipata in arrivo', item.subject, () =>
+                setActiveModule('mail')
+              );
+            }
+          }
+        } catch (err) {
+          if (err instanceof WorkspaceAuthError) {
+            handleAuthExpired();
+            break;
+          }
+        } finally {
+          wakingSnoozeIdsRef.current.delete(item.threadId);
+        }
+      }
+    };
+
+    void processDueSnoozes();
+    const timer = window.setInterval(() => {
+      void processDueSnoozes();
+    }, 15_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [token, needsAuth, user?.email, handleAuthExpired, notify]);
+
   const chatUnreadCount = Object.values(chatUnreadBySpace).reduce((sum, n) => sum + n, 0);
 
   useEffect(() => {
@@ -1107,9 +1192,41 @@ export default function App() {
     setNeedsAuth(true);
   };
 
-  const handleOpenCompose = (initial: ComposeInitialState) => {
-    setComposeInitial(initial);
-    setComposeOpen(true);
+  const handleOpenCompose = useCallback((initial: ComposeInitialState) => {
+    setComposeSessions((prev) => {
+      if (initial.draftId) {
+        const existingIdx = prev.findIndex((s) => s.initial.draftId === initial.draftId);
+        if (existingIdx >= 0) {
+          composeZCounterRef.current += 1;
+          const nextZ = composeZCounterRef.current;
+          return prev.map((s, idx) =>
+            idx === existingIdx ? { ...s, isMinimized: false, zOrder: nextZ } : s
+          );
+        }
+      }
+      composeZCounterRef.current += 1;
+      const newSession = {
+        id: `compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        initial,
+        isMinimized: false,
+        zOrder: composeZCounterRef.current,
+      };
+      const base = prev.length >= 4 ? prev.slice(1) : prev;
+      return [...base, newSession];
+    });
+  }, []);
+
+  const handleToggleMyDay = () => {
+    setMyDayOpen((prev) => {
+      const next = !prev;
+      if (next) setGeminiOpen(false);
+      try {
+        localStorage.setItem('zeno_myday_open', next ? 'true' : 'false');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -1222,11 +1339,31 @@ export default function App() {
           )}
         </form>
 
-        {/* Zone 3: Gemini + PWA Install + Account */}
+        {/* Zone 3: Gemini + MyDay + PWA Install + Account */}
         <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => setGeminiOpen((v) => !v)}
+            onClick={handleToggleMyDay}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              myDayOpen
+                ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+            }`}
+            title="Mostra o nascondi la barra laterale La mia giornata (impegni e attività di oggi)"
+          >
+            <CalendarCheck className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span className="hidden md:inline">La mia giornata</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setGeminiOpen((v) => {
+                const next = !v;
+                if (next) setMyDayOpen(false);
+                return next;
+              });
+            }}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
               geminiOpen
                 ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
@@ -1494,14 +1631,72 @@ export default function App() {
               const active = activeModule === item.id;
               const badgeCount =
                 item.id === 'mail' ? unreadCount : item.id === 'chat' ? chatUnreadCount : 0;
+              const isDropModule = item.id === 'tasks' || item.id === 'calendar';
+              const isDropHover = navDropHoverId === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveModule(item.id)}
-                  title={item.title}
+                  onDragOver={
+                    isDropModule
+                      ? (e) => {
+                          if (e.dataTransfer?.types?.includes(ZENO_MAIL_MIME)) {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'copy';
+                            if (navDropHoverId !== item.id) setNavDropHoverId(item.id);
+                          }
+                        }
+                      : undefined
+                  }
+                  onDragLeave={
+                    isDropModule
+                      ? () => {
+                          if (navDropHoverId === item.id) setNavDropHoverId(null);
+                        }
+                      : undefined
+                  }
+                  onDrop={
+                    isDropModule
+                      ? async (e) => {
+                          const mail = parseDraggedMail(e.dataTransfer);
+                          setNavDropHoverId(null);
+                          if (!mail || !token) return;
+                          e.preventDefault();
+                          if (item.id === 'calendar') {
+                            setDraftEventFromMail({
+                              summary: mail.subject,
+                              description: `Rif. email da ${mail.fromName || mail.fromEmail}: ${mail.snippet}`,
+                              attendees: mail.fromEmail,
+                            });
+                            setActiveModule('calendar');
+                            notify('Email pronta per pianificazione in Calendar.', 'success');
+                          } else if (item.id === 'tasks') {
+                            try {
+                              const lists = await listTaskLists(token);
+                              const defaultListId = lists[0]?.id || '@default';
+                              await createTask(token, defaultListId, {
+                                title: mail.subject,
+                                notes: `Da: ${mail.fromName} <${mail.fromEmail}>\n\n${mail.snippet}`,
+                              });
+                              notify(`Attività "${mail.subject}" creata in Google Tasks.`, 'success');
+                            } catch (err) {
+                              if (err instanceof WorkspaceAuthError) handleAuthExpired();
+                              else notify('Impossibile creare attività in Google Tasks.', 'error');
+                            }
+                          }
+                        }
+                      : undefined
+                  }
+                  title={
+                    isDropModule
+                      ? `${item.title} (puoi anche trascinare un’email qui sopra)`
+                      : item.title
+                  }
                   className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                    active
+                    isDropHover
+                      ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/60 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                      : active
                       ? 'border-l-2 border-[#0F6CBD] bg-white font-semibold text-[#0F6CBD] shadow-sm dark:border-[#479EF5] dark:bg-slate-800 dark:text-[#479EF5]'
                       : 'font-medium text-slate-700 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
                   }`}
@@ -1786,8 +1981,13 @@ export default function App() {
               onNotify={notify}
               refreshTrigger={refreshTrigger}
               scheduledRefreshTick={scheduledRefreshTick}
+              snoozeRefreshTick={snoozeRefreshTick}
               draftDirtyTick={draftDirtyTick}
               onScheduledChanged={() => setScheduledRefreshTick((n) => n + 1)}
+              onSnoozedChanged={() => {
+                setSnoozeRefreshTick((n) => n + 1);
+                void pollInboxUnread();
+              }}
               openThreadRequest={openThreadRequest}
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
@@ -1996,6 +2196,34 @@ export default function App() {
           )}
         </main>
 
+        {myDayOpen && (
+          <MyDayPanel
+            token={token}
+            onClose={() => {
+              setMyDayOpen(false);
+              try {
+                localStorage.setItem('zeno_myday_open', 'false');
+              } catch {
+                // ignore
+              }
+            }}
+            onOpenCalendar={() => setActiveModule('calendar')}
+            onOpenTasks={() => setActiveModule('tasks')}
+            onScheduleFromEmail={(summary, description, attendees, extra) => {
+              setDraftEventFromMail({
+                summary,
+                description,
+                attendees,
+                ...(extra || {}),
+              });
+              setActiveModule('calendar');
+            }}
+            onMeetCallStarted={() => setManualMeetCallUntilMs(Date.now() + 45 * 60_000)}
+            onAuthExpired={handleAuthExpired}
+            onNotify={notify}
+          />
+        )}
+
         {geminiOpen && (
           <GeminiPanel
             token={token}
@@ -2027,21 +2255,60 @@ export default function App() {
         )}
       </div>
 
-      {/* Compose Window */}
-      <ComposeModal
-        open={composeOpen}
-        initial={composeInitial}
-        token={token}
-        userEmail={userEmail}
-        signature={preferences.signature}
-        contacts={contacts}
-        onClose={() => setComposeOpen(false)}
-        onSent={() => setRefreshTrigger((n) => n + 1)}
-        onDraftChanged={() => setDraftDirtyTick((n) => n + 1)}
-        onScheduled={() => setScheduledRefreshTick((n) => n + 1)}
-        onAuthExpired={handleAuthExpired}
-        onNotify={notify}
-      />
+      {/* Multi-draft Dockable Compose Windows */}
+      {(() => {
+        const minimizedSessions = composeSessions.filter((s) => s.isMinimized);
+        return composeSessions.map((session, idx) => {
+          const dockIdx = session.isMinimized
+            ? minimizedSessions.findIndex((m) => m.id === session.id)
+            : 0;
+          return (
+            <ComposeModal
+              key={session.id}
+              open={true}
+              initial={session.initial}
+              token={token}
+              userEmail={userEmail}
+              signature={preferences.signature}
+              contacts={contacts}
+              minimized={session.isMinimized}
+              dockIndex={Math.max(0, dockIdx)}
+              openOrderIndex={idx}
+              zIndex={session.zOrder}
+              onMinimizeChange={(nextMin) => {
+                setComposeSessions((prev) =>
+                  prev.map((s) => {
+                    if (s.id !== session.id) return s;
+                    if (!nextMin) {
+                      composeZCounterRef.current += 1;
+                      return { ...s, isMinimized: false, zOrder: composeZCounterRef.current };
+                    }
+                    return { ...s, isMinimized: true };
+                  })
+                );
+              }}
+              onFocus={() => {
+                setComposeSessions((prev) => {
+                  const maxZ = Math.max(...prev.map((s) => s.zOrder), 45);
+                  const target = prev.find((s) => s.id === session.id);
+                  if (!target || target.zOrder === maxZ) return prev;
+                  composeZCounterRef.current = Math.max(composeZCounterRef.current + 1, maxZ + 1);
+                  const nextZ = composeZCounterRef.current;
+                  return prev.map((s) => (s.id === session.id ? { ...s, zOrder: nextZ } : s));
+                });
+              }}
+              onClose={() =>
+                setComposeSessions((prev) => prev.filter((s) => s.id !== session.id))
+              }
+              onSent={() => setRefreshTrigger((n) => n + 1)}
+              onDraftChanged={() => setDraftDirtyTick((n) => n + 1)}
+              onScheduled={() => setScheduledRefreshTick((n) => n + 1)}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          );
+        });
+      })()}
 
       {/* Settings Modal */}
       <SettingsModal

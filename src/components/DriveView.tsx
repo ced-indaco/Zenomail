@@ -12,6 +12,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  GripVertical,
   HardDrive,
   Home,
   Italic,
@@ -44,6 +45,7 @@ import {
 } from '../lib/workspaceApis';
 import { askGeminiAssist } from '../lib/geminiClient';
 import { OutgoingAttachment, WorkspaceAuthError } from '../lib/gmailApi';
+import { ZENO_DRIVE_MIME, ZenoDraggedDriveFile } from '../lib/zenoDragDrop';
 import { DriveShareModal } from './DriveShareModal';
 
 interface DriveViewProps {
@@ -650,19 +652,44 @@ export const DriveView: React.FC<DriveViewProps> = ({
                     return (
                       <tr
                         key={file.id}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50"
+                        draggable={!isFolder}
+                        onDragStart={(e) => {
+                          if (isFolder) return;
+                          e.dataTransfer.effectAllowed = 'copy';
+                          const payload: ZenoDraggedDriveFile = {
+                            id: file.id,
+                            name: file.name,
+                            mimeType: file.mimeType,
+                            webViewLink: file.webViewLink,
+                            size: file.size,
+                          };
+                          e.dataTransfer.setData(ZENO_DRIVE_MIME, JSON.stringify(payload));
+                        }}
+                        title={
+                          isFolder
+                            ? undefined
+                            : 'Clicca per aprire · Oppure trascina su una bozza email aperta per allegarlo/linkarlo'
+                        }
+                        className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/50 ${
+                          !isFolder ? 'cursor-grab active:cursor-grabbing' : ''
+                        }`}
                       >
                         <td className="px-4 py-2.5">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenInZeno(file)}
-                            className="flex items-center gap-2.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
-                          >
-                            <FileTypeIcon mime={file.mimeType} />
-                            <span className="max-w-xs truncate font-semibold text-slate-900 dark:text-slate-100">
-                              {file.name}
-                            </span>
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            {!isFolder && (
+                              <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-300 dark:text-slate-600" />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenInZeno(file)}
+                              className="flex items-center gap-2.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                            >
+                              <FileTypeIcon mime={file.mimeType} />
+                              <span className="max-w-xs truncate font-semibold text-slate-900 dark:text-slate-100">
+                                {file.name}
+                              </span>
+                            </button>
+                          </div>
                         </td>
                         <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">
                           {getFileTypeLabel(file.mimeType)}
