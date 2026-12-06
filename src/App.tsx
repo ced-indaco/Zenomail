@@ -101,6 +101,7 @@ import { MeetView } from './components/MeetView';
 import { NotesView } from './components/NotesView';
 import { GroupsView } from './components/GroupsView';
 import { SheetsView } from './components/SheetsView';
+import { DocsView } from './components/DocsView';
 import { PstViewer } from './components/PstViewer';
 import { WhatsAppView } from './components/WhatsAppView';
 import { ComposeInitialState, ComposeModal } from './components/ComposeModal';
@@ -117,6 +118,7 @@ type ActiveModule =
   | 'tasks'
   | 'drive'
   | 'sheets'
+  | 'docs'
   | 'notes'
   | 'chat'
   | 'meet'
@@ -1158,6 +1160,7 @@ export default function App() {
     { id: 'tasks', label: 'Attività', title: 'Google Tasks' },
     { id: 'drive', label: 'Drive', title: 'Google Drive' },
     { id: 'sheets', label: 'Fogli', title: 'Google Sheets (Editor)' },
+    { id: 'docs', label: 'Docs', title: 'Google Docs (Editor)' },
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
@@ -1814,6 +1817,15 @@ export default function App() {
                   subject: '',
                 });
               }}
+              onOpenThreadInMail={(threadId) => {
+                setActiveModule('mail');
+                setOpenThreadRequest({ threadId, nonce: Date.now() });
+              }}
+              onSearchInMail={(query) => {
+                setSearchDraft(query);
+                setSearchQuery(query);
+                setActiveModule('mail');
+              }}
               presenceByEmail={presenceByEmail}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
@@ -1851,6 +1863,7 @@ export default function App() {
           {activeModule === 'drive' && (
             <DriveView
               token={token}
+              contacts={contacts}
               onAttachToCompose={({ subject, linkHtml, attachment }) => {
                 handleOpenCompose({
                   mode: 'new',
@@ -1867,6 +1880,17 @@ export default function App() {
 
           {activeModule === 'sheets' && (
             <SheetsView
+              token={token}
+              contacts={contacts}
+              searchQuery={searchQuery}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+              refreshTrigger={refreshTrigger}
+            />
+          )}
+
+          {activeModule === 'docs' && (
+            <DocsView
               token={token}
               contacts={contacts}
               searchQuery={searchQuery}

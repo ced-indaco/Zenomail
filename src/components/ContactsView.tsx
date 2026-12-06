@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Building2,
+  ChevronRight,
   FileSpreadsheet,
+  Inbox,
   Loader2,
   Mail,
   Pencil,
@@ -23,7 +25,7 @@ import {
   parseVcfContacts,
 } from '../lib/contactImporter';
 import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
-import { WorkspaceAuthError } from '../lib/gmailApi';
+import { listThreads, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
@@ -34,6 +36,8 @@ interface ContactsViewProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onComposeTo: (email: string, name?: string) => void;
+  onOpenThreadInMail?: (threadId: string) => void;
+  onSearchInMail?: (query: string) => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
@@ -45,6 +49,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   loading,
   onRefresh,
   onComposeTo,
+  onOpenThreadInMail,
+  onSearchInMail,
   onAuthExpired,
   onNotify,
   presenceByEmail,
@@ -54,6 +60,11 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [selected, setSelected] = useState<WorkspaceContact | null>(null);
   const [showNew, setShowNew] = useState(false);
   const [editTarget, setEditTarget] = useState<ContactEditTarget | null>(null);
+
+  // Recent exchanged emails with selected contact
+  const [recentThreads, setRecentThreads] = useState<ThreadSummary[]>([]);
+  const [loadingThreads, setLoadingThreads] = useState(false);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
 
   const [givenName, setGivenName] = useState('');
   const [familyName, setFamilyName] = useState('');
@@ -76,6 +87,61 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const importFileInputRef = useRef<HTMLInputElement>(null);
 
   const [mutating, setMutating] = useState(false);
+
+  const selectedEmail = (selected?.email || '').trim();
+
+  const fetchRecentContactThreads = useCallback(
+    async (contactEmail: string, signal?: AbortSignal) => {
+      const cleanEmail = contactEmail.trim();
+      if (!cleanEmail) {
+        setRecentThreads([]);
+        setThreadsError(null);
+        return;
+      }
+      setLoadingThreads(true);
+      setThreadsError(null);
+      try {
+        const res = await listThreads(token, {
+          q: `(from:${cleanEmail} OR to:${cleanEmail})`,
+          maxResults: 8,
+          signal,
+        });
+        if (!signal?.aborted) {
+          setRecentThreads(res.threads);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (!signal?.aborted) {
+          setThreadsError(
+            err instanceof Error
+              ? err.message
+              : 'Impossibile caricare le ultime email scambiate.'
+          );
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingThreads(false);
+        }
+      }
+    },
+    [token, onAuthExpired]
+  );
+
+  useEffect(() => {
+    if (!selectedEmail) {
+      setRecentThreads([]);
+      setThreadsError(null);
+      setLoadingThreads(false);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchRecentContactThreads(selectedEmail, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [selectedEmail, fetchRecentContactThreads]);
 
   const existingEmailSet = useMemo(() => {
     const s = new Set<string>();
@@ -512,6 +578,144 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Recent Exchanged Emails */}
+              {selected.email && (
+                <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Inbox className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                        Ultime email scambiate
+                      </h3>
+                      {!loadingThreads && recentThreads.length > 0 && (
+                        <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+                          {recentThreads.length}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingThreads}
+                        onClick={() => void fetchRecentContactThreads(selected.email)}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        title="Aggiorna email scambiate"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${loadingThreads ? 'animate-spin' : ''}`}
+                        />
+                        Aggiorna
+                      </button>
+                      {onSearchInMail && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSearchInMail(
+                              `(from:${selected.email.trim()} OR to:${selected.email.trim()})`
+                            )
+                          }
+                          className="text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                        >
+                          Vedi tutte in Posta
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {loadingThreads ? (
+                    <div className="space-y-2">
+                      {Array.from({ length: 3 }).map((_, idx) => (
+                        <div
+                          key={idx}
+                          className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800"
+                        />
+                      ))}
+                    </div>
+                  ) : threadsError ? (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
+                      <p>{threadsError}</p>
+                      <button
+                        type="button"
+                        onClick={() => void fetchRecentContactThreads(selected.email)}
+                        className="mt-1.5 font-semibold underline"
+                      >
+                        Riprova
+                      </button>
+                    </div>
+                  ) : recentThreads.length === 0 ? (
+                    <p className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                      Nessuno scambio email recente trovato con questo contatto.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 overflow-hidden rounded-lg border border-slate-200 bg-slate-50/40 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
+                      {recentThreads.map((t) => {
+                        const last = t.lastMessage;
+                        const contactLower = selected.email.trim().toLowerCase();
+                        const isFromContact =
+                          (last.fromEmail || '').trim().toLowerCase() === contactLower;
+                        const dateLabel = last.internalDate
+                          ? new Date(last.internalDate).toLocaleDateString('it-IT', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : '';
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              if (onOpenThreadInMail) {
+                                onOpenThreadInMail(t.id);
+                              } else {
+                                onComposeTo(selected.email, selected.name);
+                              }
+                            }}
+                            className="flex w-full items-start justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-white dark:hover:bg-slate-800/70"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                {t.isUnread && (
+                                  <span
+                                    className="h-2 w-2 shrink-0 rounded-full bg-[#0F6CBD] dark:bg-[#479EF5]"
+                                    title="Non letto"
+                                  />
+                                )}
+                                <p
+                                  className={`truncate text-xs ${
+                                    t.isUnread
+                                      ? 'font-bold text-slate-900 dark:text-white'
+                                      : 'font-semibold text-slate-800 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {last.subject || '(Senza oggetto)'}
+                                </p>
+                                {t.messageCount > 1 && (
+                                  <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+                                    {t.messageCount}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                <span className="font-medium text-slate-600 dark:text-slate-300">
+                                  {isFromContact ? 'Ricevuta' : 'Inviata'}
+                                </span>
+                                {(last.snippet || t.snippet) &&
+                                  ` · ${last.snippet || t.snippet}`}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1 pt-0.5 text-[11px] text-slate-400">
+                              <span className="font-mono tabular-nums">{dateLabel}</span>
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selected.source === 'personal' && (
                 <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800">

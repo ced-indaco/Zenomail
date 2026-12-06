@@ -522,3 +522,288 @@ html[data-theme="plastix-ceramix"] [data-email-paper="1"] {
     transform: none !important;
   }
 }
+
+/* ==========================================================================
+   Universal 3D Tactile Buttons & Crisp Demarcation Lines (All Other Themes)
+   Preserves each theme's unique color palette and corner rounding.
+   ========================================================================== */
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) {
+  --zeno-border-crisp: color-mix(in srgb, var(--zeno-border) 68%, #475569);
+  --zeno-divider-crisp: color-mix(in srgb, var(--zeno-border) 78%, #64748b);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) {
+  --zeno-border-crisp: color-mix(in srgb, var(--zeno-border) 72%, #94a3b8);
+  --zeno-divider-crisp: color-mix(in srgb, var(--zeno-border) 82%, #64748b);
+}
+
+/* Crisp Architectural Demarcation Lines */
+html:not([data-theme="plastix-ceramix"]) header {
+  border-bottom: 1.5px solid var(--zeno-border-crisp);
+}
+
+html:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] {
+  border-right: 1.5px solid var(--zeno-border-crisp);
+}
+
+html:not([data-theme="plastix-ceramix"]) aside,
+html:not([data-theme="plastix-ceramix"]) [role="dialog"] > div,
+html:not([data-theme="plastix-ceramix"]) [role="dialog"].rounded-xl {
+  border-width: 1.5px;
+  border-color: var(--zeno-border-crisp);
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-200,
+html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-300 {
+  border-color: var(--zeno-border-crisp);
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-100,
+html:not([data-theme="plastix-ceramix"]):not(.dark) .divide-slate-200 > :not(:last-child),
+html:not([data-theme="plastix-ceramix"]):not(.dark) .divide-slate-100 > :not(:last-child) {
+  border-color: var(--zeno-divider-crisp);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) .dark\:border-slate-800,
+html.dark:not([data-theme="plastix-ceramix"]) .dark\:border-slate-700 {
+  border-color: var(--zeno-border-crisp);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) .dark\:divide-slate-800 > :not(:last-child),
+html.dark:not([data-theme="plastix-ceramix"]) .dark\:divide-slate-700 > :not(:last-child) {
+  border-color: var(--zeno-divider-crisp);
+}
+
+/* Active Workspace Navigation Keycap Bevel */
+html:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] > div > button {
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+  background: linear-gradient(180deg, var(--zeno-surface) 0%, var(--zeno-elevated) 100%);
+  border: 1.5px solid var(--zeno-border-crisp);
+  border-left: 3.5px solid var(--zeno-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.07),
+    0 2px 0 color-mix(in srgb, var(--zeno-border) 58%, #475569);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zeno-elevated) 90%, #ffffff) 0%,
+    var(--zeno-surface) 100%
+  );
+  border: 1.5px solid var(--zeno-border-crisp);
+  border-left: 3.5px solid var(--zeno-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.48),
+    0 2px 0 rgba(0, 0, 0, 0.52);
+}
+
+/* Primary Theme Accent Tactile 3D Buttons */
+html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\],
+html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zeno-accent) 82%, #ffffff) 0%,
+    var(--zeno-accent) 56%,
+    var(--zeno-accent-hover) 100%
+  );
+  border: 1.5px solid color-mix(in srgb, var(--zeno-accent-hover) 70%, #000000);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.24),
+    0 2px 0 color-mix(in srgb, var(--zeno-accent-hover) 68%, #000000);
+  transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\]:hover {
+  filter: brightness(1.05);
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\]:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.28),
+    0 1px 0 color-mix(in srgb, var(--zeno-accent-hover) 68%, #000000);
+}
+
+/* Emerald & Red Tactile 3D Buttons */
+html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600,
+html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600 {
+  background: linear-gradient(180deg, #10b981 0%, #059669 58%, #047857 100%);
+  border: 1.5px solid #064e3b;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.24),
+    0 2px 0 #064e3b;
+  transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600:hover {
+  filter: brightness(1.05);
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.28),
+    0 1px 0 #064e3b;
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-red-600,
+html:not([data-theme="plastix-ceramix"]) a.bg-red-600 {
+  background: linear-gradient(180deg, #ef4444 0%, #dc2626 58%, #b91c1c 100%);
+  border: 1.5px solid #7f1d1d;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.3),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.24),
+    0 2px 0 #7f1d1d;
+  transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]) button.bg-red-600:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]) a.bg-red-600:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.28),
+    0 1px 0 #7f1d1d;
+}
+
+/* Secondary & Bordered Action Buttons (Light Themes) */
+html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button,
+html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50),
+html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]) {
+  background: linear-gradient(
+    180deg,
+    var(--zeno-surface) 0%,
+    color-mix(in srgb, var(--zeno-elevated) 78%, var(--zeno-border)) 100%
+  );
+  border: 1.5px solid var(--zeno-border-crisp);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.07),
+    0 2px 0 color-mix(in srgb, var(--zeno-border) 58%, #475569);
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50):hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]):hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffffff 0%, var(--zeno-elevated) 100%);
+  border-color: color-mix(in srgb, var(--zeno-border) 50%, #334155);
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 3px rgba(15, 23, 42, 0.12),
+    0 1px 0 color-mix(in srgb, var(--zeno-border) 58%, #475569);
+}
+
+/* Soft Accent Bordered Action Buttons (Condividi, Importa, Riassumi) */
+html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zeno-accent) 7%, #ffffff) 0%,
+    color-mix(in srgb, var(--zeno-accent) 16%, #ffffff) 100%
+  );
+  border: 1.5px solid color-mix(in srgb, var(--zeno-accent) 42%, var(--zeno-border));
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.9),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.05),
+    0 2px 0 color-mix(in srgb, var(--zeno-accent) 32%, #475569);
+  transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 3px rgba(15, 23, 42, 0.12),
+    0 1px 0 color-mix(in srgb, var(--zeno-accent) 32%, #475569);
+}
+
+/* Secondary & Bordered Action Buttons (Dark Themes) */
+html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]),
+html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zeno-elevated) 90%, #ffffff) 0%,
+    var(--zeno-surface) 100%
+  );
+  border: 1.5px solid var(--zeno-border-crisp);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.45),
+    0 2px 0 rgba(0, 0, 0, 0.55);
+  transition: filter 0.14s ease, border-color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.5),
+    0 1px 0 rgba(0, 0, 0, 0.55);
+}
+
+/* Recessed Inputs, Selects & Textareas */
+html:not([data-theme="plastix-ceramix"]):not(.dark) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html:not([data-theme="plastix-ceramix"]):not(.dark) select,
+html:not([data-theme="plastix-ceramix"]):not(.dark) textarea {
+  border-width: 1.5px;
+  border-color: var(--zeno-border-crisp);
+  box-shadow: inset 0 1.5px 2px rgba(15, 23, 42, 0.06);
+}
+
+html.dark:not([data-theme="plastix-ceramix"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html.dark:not([data-theme="plastix-ceramix"]) select,
+html.dark:not([data-theme="plastix-ceramix"]) textarea {
+  border-width: 1.5px;
+  border-color: var(--zeno-border-crisp);
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.35);
+}
+
+html:not([data-theme="plastix-ceramix"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html:not([data-theme="plastix-ceramix"]) select:focus,
+html:not([data-theme="plastix-ceramix"]) textarea:focus {
+  border-color: var(--zeno-accent);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    0 0 0 2px color-mix(in srgb, var(--zeno-accent) 22%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-theme="plastix-ceramix"]) * {
+    transition-duration: 0.01ms !important;
+  }
+  html:not([data-theme="plastix-ceramix"]) button:active,
+  html:not([data-theme="plastix-ceramix"]) a:active {
+    transform: none !important;
+  }
+}
+

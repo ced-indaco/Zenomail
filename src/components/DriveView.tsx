@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify';
 import {
   Bold,
   Check,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -10,7 +11,9 @@ import {
   FileSpreadsheet,
   FileText,
   Folder,
+  FolderPlus,
   HardDrive,
+  Home,
   Italic,
   Languages,
   Link2,
@@ -22,12 +25,14 @@ import {
   RefreshCw,
   Save,
   Search,
+  Share2,
   Sparkles,
   Underline,
   X,
 } from 'lucide-react';
 import {
   createDriveDocument,
+  createDriveFolder,
   downloadDriveFileAsBlob,
   DriveEditScopeError,
   DriveFile,
@@ -35,12 +40,15 @@ import {
   listDriveFiles,
   readDriveFileInApp,
   updateDriveDocument,
+  WorkspaceContact,
 } from '../lib/workspaceApis';
 import { askGeminiAssist } from '../lib/geminiClient';
 import { OutgoingAttachment, WorkspaceAuthError } from '../lib/gmailApi';
+import { DriveShareModal } from './DriveShareModal';
 
 interface DriveViewProps {
   token: string;
+  contacts?: WorkspaceContact[];
   onAttachToCompose: (opts: {
     subject: string;
     linkHtml?: string;
@@ -137,6 +145,7 @@ function serializeCsvRows(rows: string[][]): string {
 
 export const DriveView: React.FC<DriveViewProps> = ({
   token,
+  contacts = [],
   onAttachToCompose,
   onAuthExpired,
   onNotify,
@@ -148,8 +157,16 @@ export const DriveView: React.FC<DriveViewProps> = ({
   const [filterType, setFilterType] = useState<
     'all' | 'docs' | 'sheets' | 'slides' | 'pdf' | 'folders'
   >('all');
+  const [folderStack, setFolderStack] = useState<{ id: string; name: string }[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
+
+  // Sharing modal target (works for both files and folders)
+  const [shareTarget, setShareTarget] = useState<DriveFile | null>(null);
+
+  // New folder modal state
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
 
   // In-App Viewer / Editor modal state
   const [viewerFile, setViewerFile] = useState<DriveFile | null>(null);
@@ -171,6 +188,9 @@ export const DriveView: React.FC<DriveViewProps> = ({
 
   const [mutating, setMutating] = useState(false);
 
+  const currentFolderId =
+    folderStack.length > 0 ? folderStack[folderStack.length - 1].id : undefined;
+
   const cleanupViewerUrl = useCallback(() => {
     setViewerObjectUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -188,7 +208,13 @@ export const DriveView: React.FC<DriveViewProps> = ({
     async (pageToken?: string) => {
       if (!pageToken) setLoading(true);
       try {
-        const res = await listDriveFiles(token, submittedSearch, filterType, pageToken);
+        const res = await listDriveFiles(
+          token,
+          submittedSearch,
+          filterType,
+          pageToken,
+          currentFolderId
+        );
         if (pageToken) {
           setFiles((prev) => [...prev, ...res.files]);
         } else {
@@ -205,7 +231,7 @@ export const DriveView: React.FC<DriveViewProps> = ({
         setLoading(false);
       }
     },
-    [token, submittedSearch, filterType, onAuthExpired, onNotify]
+    [token, submittedSearch, filterType, currentFolderId, onAuthExpired, onNotify]
   );
 
   useEffect(() => {
@@ -214,15 +240,13 @@ export const DriveView: React.FC<DriveViewProps> = ({
 
   const handleOpenInZeno = async (file: DriveFile) => {
     if (file.mimeType === 'application/vnd.google-apps.folder') {
-      if (file.webViewLink) {
-        const a = document.createElement('a');
-        a.href = file.webViewLink;
-        a.target = '_blank';
-        a.rel = 'noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
+      setSearch('');
+      setSubmittedSearch('');
+      setFilterType('all');
+      setFolderStack((prev) => {
+        if (prev.some((f) => f.id === file.id)) return prev;
+        return [...prev, { id: file.id, name: file.name }];
+      });
       return;
     }
 
@@ -450,6 +474,27 @@ export const DriveView: React.FC<DriveViewProps> = ({
     }
   };
 
+  const handleCreateFolderNow = async () => {
+    const cleanName = newFolderName.trim();
+    if (!cleanName || mutating) return;
+    setMutating(true);
+    try {
+      const created = await createDriveFolder(token, cleanName, currentFolderId);
+      onNotify(`Cartella "${created.name}" creata su Google Drive.`, 'success');
+      setNewFolderOpen(false);
+      setNewFolderName('');
+      await loadFiles();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Creazione cartella non riuscita.', 'error');
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
       {/* Header Toolbar */}
@@ -462,6 +507,16 @@ export const DriveView: React.FC<DriveViewProps> = ({
           >
             <Plus className="h-4 w-4" />
             Nuovo documento
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setNewFolderOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            title="Crea nuova cartella su Google Drive"
+          >
+            <FolderPlus className="h-3.5 w-3.5 text-amber-500" />
+            Nuova cartella
           </button>
 
           <div className="flex items-center gap-2">
@@ -528,6 +583,38 @@ export const DriveView: React.FC<DriveViewProps> = ({
       {/* File Table */}
       <div className="zeno-scroll flex-1 overflow-auto p-4 sm:p-6">
         <div className="mx-auto max-w-6xl overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          {folderStack.length > 0 && !submittedSearch && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+              <button
+                type="button"
+                onClick={() => setFolderStack([])}
+                className="inline-flex items-center gap-1 rounded px-2 py-1 font-semibold text-slate-600 hover:bg-white hover:text-[#0F6CBD] dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+              >
+                <Home className="h-3.5 w-3.5" />
+                Il mio Drive
+              </button>
+              {folderStack.map((crumb, idx) => {
+                const isLast = idx === folderStack.length - 1;
+                return (
+                  <React.Fragment key={crumb.id}>
+                    <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                    <button
+                      type="button"
+                      disabled={isLast}
+                      onClick={() => setFolderStack((prev) => prev.slice(0, idx + 1))}
+                      className={`max-w-[200px] truncate rounded px-2 py-1 ${
+                        isLast
+                          ? 'font-bold text-slate-900 dark:text-white'
+                          : 'font-medium text-slate-600 hover:bg-white hover:text-[#0F6CBD] dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {crumb.name}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
           {loading && files.length === 0 ? (
             <div className="space-y-2 p-4">
               {Array.from({ length: 8 }).map((_, i) => (
@@ -594,7 +681,30 @@ export const DriveView: React.FC<DriveViewProps> = ({
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
-                            {!isFolder && (
+                            <button
+                              type="button"
+                              onClick={() => setShareTarget(file)}
+                              className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                              title={
+                                isFolder
+                                  ? 'Condividi cartella su Google Drive'
+                                  : 'Condividi file su Google Drive'
+                              }
+                            >
+                              <Share2 className="h-3 w-3" />
+                              Condividi
+                            </button>
+                            {isFolder ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenInZeno(file)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                title="Apri cartella dentro Zeno"
+                              >
+                                <Folder className="h-3 w-3 text-amber-500" />
+                                Apri
+                              </button>
+                            ) : (
                               <>
                                 <button
                                   type="button"
@@ -841,6 +951,14 @@ export const DriveView: React.FC<DriveViewProps> = ({
                 )}
                 <button
                   type="button"
+                  onClick={() => setShareTarget(viewerFile)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  Condividi
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleDownload(viewerFile)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
@@ -1084,6 +1202,90 @@ export const DriveView: React.FC<DriveViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* New Folder Modal */}
+      {newFolderOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleCreateFolderNow();
+            }}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="h-4 w-4 text-amber-500" />
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Nuova cartella Google Drive
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Nome cartella
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder="Es. Progetti Clienti 2026"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+              >
+                Annulla
+              </button>
+              <button
+                type="submit"
+                disabled={!newFolderName.trim() || mutating}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                {mutating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Crea cartella
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Share File or Folder Modal */}
+      {shareTarget && (
+        <DriveShareModal
+          open={shareTarget !== null}
+          onClose={() => setShareTarget(null)}
+          fileId={shareTarget.id}
+          fileName={shareTarget.name}
+          directUrl={
+            shareTarget.webViewLink ||
+            (shareTarget.mimeType === 'application/vnd.google-apps.folder'
+              ? `https://drive.google.com/drive/folders/${encodeURIComponent(shareTarget.id)}`
+              : `https://drive.google.com/file/d/${encodeURIComponent(shareTarget.id)}/view`)
+          }
+          isFolder={shareTarget.mimeType === 'application/vnd.google-apps.folder'}
+          token={token}
+          contacts={contacts}
+          accentVariant="blue"
+          onAuthExpired={onAuthExpired}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

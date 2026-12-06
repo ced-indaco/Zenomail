@@ -92,7 +92,7 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: true,
-          type: 'module',
+          type: 'classic',
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -105,8 +105,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -116,10 +116,10 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
-        fs: path.resolve(__dirname, 'src/shims/fs.ts'),
-        zlib: path.resolve(__dirname, 'src/shims/zlib.ts'),
-        string_decoder: path.resolve(__dirname, 'src/shims/string_decoder.ts'),
+        '@': path.resolve(import.meta.dirname, '.'),
+        fs: path.resolve(import.meta.dirname, 'src/shims/fs.ts'),
+        zlib: path.resolve(import.meta.dirname, 'src/shims/zlib.ts'),
+        string_decoder: path.resolve(import.meta.dirname, 'src/shims/string_decoder.ts'),
         buffer: 'buffer/',
       },
     },

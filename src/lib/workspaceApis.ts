@@ -663,9 +663,14 @@ export async function listDriveFiles(
   token: string,
   query = '',
   filterType: 'all' | 'docs' | 'sheets' | 'slides' | 'pdf' | 'folders' = 'all',
-  pageToken?: string
+  pageToken?: string,
+  parentFolderId?: string
 ): Promise<{ files: DriveFile[]; nextPageToken?: string }> {
   const qParts: string[] = ['trashed = false'];
+  if (parentFolderId && !query.trim()) {
+    const escapedParent = parentFolderId.replace(/'/g, "\\'");
+    qParts.push(`'${escapedParent}' in parents`);
+  }
   if (query.trim()) {
     const escaped = query.trim().replace(/'/g, "\\'");
     qParts.push(`name contains '${escaped}'`);
@@ -685,7 +690,7 @@ export async function listDriveFiles(
   const params = new URLSearchParams({
     q: qParts.join(' and '),
     pageSize: '40',
-    orderBy: 'modifiedTime desc',
+    orderBy: 'folder,modifiedTime desc',
     fields:
       'nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,iconLink,owners,shared)',
     supportsAllDrives: 'true',
@@ -701,6 +706,29 @@ export async function listDriveFiles(
     files: res.files || [],
     nextPageToken: res.nextPageToken,
   };
+}
+
+export async function createDriveFolder(
+  token: string,
+  name: string,
+  parentFolderId?: string
+): Promise<DriveFile> {
+  const cleanName = name.trim() || 'Nuova cartella';
+  const body: Record<string, unknown> = {
+    name: cleanName,
+    mimeType: 'application/vnd.google-apps.folder',
+  };
+  if (parentFolderId) {
+    body.parents = [parentFolderId];
+  }
+  return googleApiFetch<DriveFile>(
+    token,
+    'https://www.googleapis.com/drive/v3/files?fields=id,name,mimeType,modifiedTime,webViewLink,owners,shared&supportsAllDrives=true',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
 }
 
 export async function downloadDriveFileAsBlob(
@@ -1644,6 +1672,84 @@ export async function getGoogleSpreadsheetMetadata(
 }
 
 // ==========================================
+// GOOGLE DOCS API v1
+// ==========================================
+
+export interface GoogleDocSummary {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  owners?: { displayName?: string; emailAddress?: string }[];
+  shared?: boolean;
+}
+
+export async function listGoogleDocs(
+  token: string,
+  searchQuery = '',
+  pageToken?: string
+): Promise<{ files: GoogleDocSummary[]; nextPageToken?: string }> {
+  const res = await listDriveFiles(token, searchQuery, 'docs', pageToken);
+  return {
+    files: res.files.map((f) => ({
+      id: f.id,
+      name: f.name,
+      modifiedTime: f.modifiedTime,
+      webViewLink:
+        f.webViewLink || `https://docs.google.com/document/d/${encodeURIComponent(f.id)}/edit`,
+      owners: f.owners,
+      shared: f.shared,
+    })),
+    nextPageToken: res.nextPageToken,
+  };
+}
+
+export async function createGoogleDoc(
+  token: string,
+  title: string
+): Promise<GoogleDocSummary> {
+  const cleanTitle = title.trim() || `Documento ${new Date().toLocaleDateString('it-IT')}`;
+  const res = await googleApiFetch<{
+    documentId: string;
+    title?: string;
+  }>(token, 'https://docs.googleapis.com/v1/documents', {
+    method: 'POST',
+    body: JSON.stringify({
+      title: cleanTitle,
+    }),
+  });
+
+  return {
+    id: res.documentId,
+    name: res.title || cleanTitle,
+    modifiedTime: new Date().toISOString(),
+    webViewLink: `https://docs.google.com/document/d/${encodeURIComponent(res.documentId)}/edit`,
+  };
+}
+
+export async function getGoogleDocMetadata(
+  token: string,
+  documentId: string
+): Promise<{ id: string; title: string; documentUrl: string; revisionId?: string }> {
+  const res = await googleApiFetch<{
+    documentId: string;
+    title?: string;
+    revisionId?: string;
+  }>(
+    token,
+    `https://docs.googleapis.com/v1/documents/${encodeURIComponent(
+      documentId
+    )}?fields=documentId,title,revisionId`
+  );
+  return {
+    id: res.documentId,
+    title: res.title || 'Documento senza titolo',
+    documentUrl: `https://docs.google.com/document/d/${encodeURIComponent(res.documentId)}/edit`,
+    revisionId: res.revisionId,
+  };
+}
+
+// ==========================================
 // GOOGLE DRIVE SHARING / PERMISSIONS API v3
 // ==========================================
 
@@ -1674,7 +1780,7 @@ export async function listDrivePermissions(
   if (res.status === 401) throw new WorkspaceAuthError();
   if (res.status === 403 || res.status === 404) {
     let msg =
-      'Permessi insufficienti per gestire la condivisione di questo file da Zeno (scope drive.file). Puoi gestire la condivisione direttamente su Google.';
+      'Permessi insufficienti per gestire la condivisione da Zeno (se hai appena aggiornato Zeno, esci e riaccedi con Google per abilitare i permessi Drive completi). Puoi comunque gestire la condivisione su Google.';
     try {
       const errBody = await res.json();
       if (errBody?.error?.message) msg = `${errBody.error.message}`;
@@ -1730,11 +1836,11 @@ export async function createDrivePermission(
   if (res.status === 401) throw new WorkspaceAuthError();
   if (res.status === 403) {
     throw new DriveEditScopeError(
-      'Questo foglio non è modificabile nei permessi da Zeno (scope drive.file). Usa "Apri su Google" per condividere il file.'
+      'Permessi non sufficienti per modificare la condivisione da Zeno (esci e riaccedi con Google per attivare i permessi Drive completi). In alternativa usa "Apri su Google".'
     );
   }
   if (!res.ok) {
-    let errMsg = `Impossibile condividere il file (${res.status}).`;
+    let errMsg = `Impossibile condividere l’elemento (${res.status}).`;
     try {
       const errBody = await res.json();
       if (errBody?.error?.message) errMsg = errBody.error.message;
