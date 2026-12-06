@@ -1730,4 +1730,178 @@ export function detectActiveVacationStatus(
   };
 }
 
+// ==========================================
+// NEWSLETTER UNSUBSCRIBE PARSER & GMAIL FILTERS (1-CLICK RULES)
+// ==========================================
+
+export interface ParsedListUnsubscribe {
+  httpsUrl?: string;
+  mailto?: {
+    to: string;
+    subject: string;
+    body: string;
+    rawUri: string;
+  };
+}
+
+export function parseListUnsubscribe(headerValue?: string | null): ParsedListUnsubscribe {
+  if (!headerValue || !headerValue.trim()) return {};
+
+  const candidates: string[] = [];
+  const bracketMatches = headerValue.matchAll(/<([^>]+)>/g);
+  for (const m of bracketMatches) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  if (candidates.length === 0) {
+    for (const token of headerValue.split(/[,\s]+/)) {
+      const clean = token.trim();
+      if (clean) candidates.push(clean);
+    }
+  }
+
+  const out: ParsedListUnsubscribe = {};
+
+  for (const raw of candidates) {
+    const lower = raw.toLowerCase();
+    if (!out.httpsUrl && (lower.startsWith('https://') || lower.startsWith('http://'))) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          out.httpsUrl = parsed.toString();
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    } else if (!out.mailto && lower.startsWith('mailto:')) {
+      const withoutScheme = raw.slice(7);
+      const qIdx = withoutScheme.indexOf('?');
+      const toPartRaw = qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme;
+      const queryPart = qIdx >= 0 ? withoutScheme.slice(qIdx + 1) : '';
+      let toEmail = toPartRaw.trim();
+      try {
+        toEmail = decodeURIComponent(toEmail).trim();
+      } catch {
+        // keep raw
+      }
+      if (toEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail)) {
+        const params = new URLSearchParams(queryPart);
+        const subject = (params.get('subject') || params.get('Subject') || 'Unsubscribe').trim();
+        const body = (
+          params.get('body') ||
+          params.get('Body') ||
+          'Please unsubscribe this email address from your mailing list.'
+        ).trim();
+        out.mailto = {
+          to: toEmail,
+          subject: subject || 'Unsubscribe',
+          body,
+          rawUri: raw,
+        };
+      }
+    }
+  }
+
+  return out;
+}
+
+export interface GmailFilterCriteria {
+  from?: string;
+  to?: string;
+  subject?: string;
+  query?: string;
+  negatedQuery?: string;
+  hasAttachment?: boolean;
+  excludeChats?: boolean;
+}
+
+export interface GmailFilterAction {
+  addLabelIds?: string[];
+  removeLabelIds?: string[];
+  forward?: string;
+}
+
+export interface GmailFilter {
+  id: string;
+  criteria: GmailFilterCriteria;
+  action: GmailFilterAction;
+}
+
+export async function listGmailFilters(token: string): Promise<GmailFilter[]> {
+  try {
+    const res = await gmailFetch<{ filter?: GmailFilter[] }>(token, '/settings/filters');
+    return res.filter || [];
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/insufficient|permission|scope|403/i.test(msg)) {
+      throw new Error(
+        'Permesso impostazioni Gmail non autorizzato. Esci e rientra con Google per abilitare la gestione delle regole.'
+      );
+    }
+    throw err;
+  }
+}
+
+export async function createGmailFilter(
+  token: string,
+  payload: {
+    criteria: GmailFilterCriteria;
+    action: GmailFilterAction;
+  }
+): Promise<GmailFilter> {
+  const criteria: GmailFilterCriteria = {};
+  if (payload.criteria.from?.trim()) criteria.from = payload.criteria.from.trim();
+  if (payload.criteria.to?.trim()) criteria.to = payload.criteria.to.trim();
+  if (payload.criteria.subject?.trim()) criteria.subject = payload.criteria.subject.trim();
+  if (payload.criteria.query?.trim()) criteria.query = payload.criteria.query.trim();
+  if (payload.criteria.negatedQuery?.trim()) criteria.negatedQuery = payload.criteria.negatedQuery.trim();
+  if (payload.criteria.hasAttachment) criteria.hasAttachment = true;
+  if (payload.criteria.excludeChats) criteria.excludeChats = true;
+
+  const action: GmailFilterAction = {};
+  const addIds = (payload.action.addLabelIds || []).filter(Boolean);
+  const removeIds = (payload.action.removeLabelIds || []).filter(Boolean);
+  if (addIds.length > 0) action.addLabelIds = Array.from(new Set(addIds));
+  if (removeIds.length > 0) action.removeLabelIds = Array.from(new Set(removeIds));
+  if (payload.action.forward?.trim()) action.forward = payload.action.forward.trim();
+
+  if (!action.addLabelIds && !action.removeLabelIds && !action.forward) {
+    throw new Error('Seleziona almeno un’azione per la regola Gmail.');
+  }
+
+  try {
+    return await gmailFetch<GmailFilter>(token, '/settings/filters', {
+      method: 'POST',
+      body: JSON.stringify({ criteria, action }),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/already exists/i.test(msg)) {
+      throw new Error('Esiste già una regola Gmail identica per questi criteri.');
+    }
+    if (/insufficient|permission|scope|403/i.test(msg)) {
+      throw new Error(
+        'Permesso impostazioni Gmail non autorizzato. Esci e rientra con Google per creare regole automatiche.'
+      );
+    }
+    throw err;
+  }
+}
+
+export async function deleteGmailFilter(token: string, filterId: string): Promise<void> {
+  try {
+    await gmailFetch(token, `/settings/filters/${encodeURIComponent(filterId)}`, {
+      method: 'DELETE',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/insufficient|permission|scope|403/i.test(msg)) {
+      throw new Error(
+        'Permesso impostazioni Gmail non autorizzato. Esci e rientra con Google per eliminare la regola.'
+      );
+    }
+    throw err;
+  }
+}
+
+
 

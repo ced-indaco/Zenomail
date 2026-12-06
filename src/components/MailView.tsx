@@ -3,6 +3,7 @@ import {
   AlarmClock,
   Archive,
   ArrowUpDown,
+  BellOff,
   CalendarPlus,
   Check,
   CheckSquare,
@@ -17,6 +18,7 @@ import {
   FileDown,
   FileEdit,
   FileText,
+  Filter,
   Folder,
   FolderInput,
   FolderOpen,
@@ -61,8 +63,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  createGmailFilter,
   createLabel,
   deleteDraft,
+  deleteGmailFilter,
   deleteLabel,
   DiscoveredGroup,
   downloadAttachment,
@@ -74,16 +78,20 @@ import {
   getSingleMessageAsThread,
   getThread,
   GmailCategory,
+  GmailFilter,
   GmailLabel,
   hasHistoryUpdatesSince,
   isMessageRealGroupThread,
+  listGmailFilters,
   listLabels,
   listMessages,
   listThreads,
   modifyMessageLabels,
   modifyThreadLabels,
   OutgoingAttachment,
+  ParsedListUnsubscribe,
   ParsedMessage,
+  parseListUnsubscribe,
   sendDraft,
   sendEmail,
   ThreadSummary,
@@ -425,6 +433,38 @@ export const MailView: React.FC<MailViewProps> = ({
     title: string;
     webViewLink: string;
   } | null>(null);
+
+  const [ruleModal, setRuleModal] = useState<{
+    threadId: string;
+    fromName: string;
+    fromEmail: string;
+    subject: string;
+  } | null>(null);
+  const [ruleMatchMode, setRuleMatchMode] = useState<'exact' | 'domain' | 'subject'>('exact');
+  const [ruleTargetLabelId, setRuleTargetLabelId] = useState<string>('');
+  const [ruleNewLabelName, setRuleNewLabelName] = useState<string>('');
+  const [ruleSkipInbox, setRuleSkipInbox] = useState<boolean>(false);
+  const [ruleMarkRead, setRuleMarkRead] = useState<boolean>(false);
+  const [ruleStar, setRuleStar] = useState<boolean>(false);
+  const [ruleMoveToTrash, setRuleMoveToTrash] = useState<boolean>(false);
+  const [ruleApplyNow, setRuleApplyNow] = useState<boolean>(true);
+  const [ruleSaving, setRuleSaving] = useState<boolean>(false);
+  const [showExistingRules, setShowExistingRules] = useState<boolean>(false);
+  const [existingRules, setExistingRules] = useState<GmailFilter[]>([]);
+  const [loadingRules, setLoadingRules] = useState<boolean>(false);
+  const [rulesError, setRulesError] = useState<string | null>(null);
+  const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+
+  const [unsubscribeModal, setUnsubscribeModal] = useState<{
+    threadId: string;
+    fromName: string;
+    fromEmail: string;
+    subject: string;
+    parsed: ParsedListUnsubscribe;
+  } | null>(null);
+  const [unsubscribeArchiveNow, setUnsubscribeArchiveNow] = useState<boolean>(true);
+  const [unsubscribingBusy, setUnsubscribingBusy] = useState<boolean>(false);
 
   const [autoReadCountdown, setAutoReadCountdown] = useState<number | null>(null);
 
@@ -2682,6 +2722,215 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const openRuleModal = (
+    target: { threadId: string; fromName: string; fromEmail: string; subject: string },
+    preset?: 'archive' | 'trash'
+  ) => {
+    setRuleModal(target);
+    setRuleMatchMode('exact');
+    setRuleTargetLabelId('');
+    setRuleNewLabelName('');
+    setRuleSkipInbox(preset === 'archive');
+    setRuleMarkRead(preset === 'trash');
+    setRuleStar(false);
+    setRuleMoveToTrash(preset === 'trash');
+    setRuleApplyNow(true);
+    setShowExistingRules(false);
+    setRulesError(null);
+    setConfirmDeleteRuleId(null);
+  };
+
+  const handleLoadExistingRules = async () => {
+    setLoadingRules(true);
+    setRulesError(null);
+    try {
+      const list = await listGmailFilters(token);
+      setExistingRules(list);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else setRulesError(err instanceof Error ? err.message : 'Impossibile caricare le regole Gmail.');
+    } finally {
+      setLoadingRules(false);
+    }
+  };
+
+  const handleDeleteExistingRule = async (filterId: string) => {
+    if (deletingRuleId) return;
+    setDeletingRuleId(filterId);
+    try {
+      await deleteGmailFilter(token, filterId);
+      setExistingRules((prev) => prev.filter((f) => f.id !== filterId));
+      setConfirmDeleteRuleId(null);
+      onNotify('Regola Gmail eliminata.', 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile eliminare la regola.', 'error');
+    } finally {
+      setDeletingRuleId(null);
+    }
+  };
+
+  const handleCreateRuleSubmit = async () => {
+    if (!ruleModal || ruleSaving) return;
+    const cleanEmail = (ruleModal.fromEmail || '').trim().toLowerCase();
+    const atIdx = cleanEmail.indexOf('@');
+    const domain = atIdx >= 0 ? cleanEmail.slice(atIdx + 1) : '';
+    const cleanSubject = (ruleModal.subject || '').replace(/^(Re:|Fwd:|R:|I:)\s*/i, '').trim();
+
+    if (!cleanEmail && ruleMatchMode !== 'subject') {
+      onNotify('Indirizzo mittente non disponibile per questa regola.', 'error');
+      return;
+    }
+    if (ruleMatchMode === 'domain' && !domain) {
+      onNotify('Dominio mittente non valido.', 'error');
+      return;
+    }
+
+    const creatingNewLabel = Boolean(ruleNewLabelName.trim());
+    if (
+      !ruleMoveToTrash &&
+      !ruleTargetLabelId &&
+      !creatingNewLabel &&
+      !ruleSkipInbox &&
+      !ruleMarkRead &&
+      !ruleStar
+    ) {
+      onNotify('Seleziona almeno un’azione (etichetta, archivia, segna letta o cestino).', 'error');
+      return;
+    }
+
+    setRuleSaving(true);
+    try {
+      let resolvedLabelId = ruleTargetLabelId;
+      let resolvedLabelDisplay = '';
+      if (!ruleMoveToTrash && creatingNewLabel) {
+        const created = await createLabel(token, ruleNewLabelName.trim());
+        resolvedLabelId = created.id;
+        resolvedLabelDisplay = created.name;
+        await loadLabelsAndFolders();
+      } else if (resolvedLabelId) {
+        resolvedLabelDisplay = getTagDisplayName(labelById.get(resolvedLabelId)?.name || resolvedLabelId);
+      }
+
+      const criteria: { from?: string; subject?: string } = {};
+      if (ruleMatchMode === 'domain' && domain) {
+        criteria.from = `@${domain}`;
+      } else {
+        criteria.from = cleanEmail;
+        if (ruleMatchMode === 'subject' && cleanSubject) {
+          criteria.subject = cleanSubject;
+        }
+      }
+
+      const addLabelIds: string[] = [];
+      const removeLabelIds: string[] = [];
+      if (ruleMoveToTrash) {
+        addLabelIds.push('TRASH');
+        removeLabelIds.push('INBOX');
+      } else {
+        if (resolvedLabelId) addLabelIds.push(resolvedLabelId);
+        if (ruleStar) addLabelIds.push('STARRED');
+        if (ruleSkipInbox) removeLabelIds.push('INBOX');
+        if (ruleMarkRead) removeLabelIds.push('UNREAD');
+      }
+
+      const createdFilter = await createGmailFilter(token, {
+        criteria,
+        action: { addLabelIds, removeLabelIds },
+      });
+      setExistingRules((prev) => [createdFilter, ...prev]);
+
+      if (ruleApplyNow && ruleModal.threadId) {
+        try {
+          if (ruleMoveToTrash) {
+            await trashItem(ruleModal.threadId);
+            applyOptimisticRemoveThreads([ruleModal.threadId]);
+          } else {
+            await mutateItemLabels(ruleModal.threadId, addLabelIds, removeLabelIds);
+            if (ruleSkipInbox && activeFolder === 'INBOX') {
+              applyOptimisticRemoveThreads([ruleModal.threadId]);
+            } else {
+              patchThreadFlagsLocally([ruleModal.threadId], {
+                addLabelIds,
+                removeLabelIds,
+                isUnread: ruleMarkRead ? false : undefined,
+                isStarred: ruleStar ? true : undefined,
+              });
+            }
+          }
+          if (resolvedLabelId) invalidateTargetFolderCaches(resolvedLabelId);
+        } catch {
+          // filter created even if immediate thread update failed
+        }
+      }
+
+      const targetDesc = ruleMoveToTrash
+        ? 'nel Cestino'
+        : resolvedLabelDisplay
+        ? `in "${resolvedLabelDisplay}"`
+        : ruleSkipInbox
+        ? 'in Archivio'
+        : 'automaticamente';
+      onNotify(
+        `Regola creata: le future email da ${criteria.from} verranno gestite ${targetDesc}.`,
+        'success'
+      );
+      setRuleModal(null);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Impossibile creare la regola Gmail.', 'error');
+    } finally {
+      setRuleSaving(false);
+    }
+  };
+
+  const openUnsubscribeModal = (
+    thread: ThreadSummary,
+    msg: ParsedMessage,
+    parsed: ParsedListUnsubscribe
+  ) => {
+    setUnsubscribeArchiveNow(true);
+    setUnsubscribeModal({
+      threadId: thread.id,
+      fromName: msg.fromName || msg.fromEmail,
+      fromEmail: msg.fromEmail,
+      subject: msg.subject,
+      parsed,
+    });
+  };
+
+  const handleConfirmUnsubscribeMailto = async () => {
+    if (!unsubscribeModal?.parsed.mailto || unsubscribingBusy) return;
+    const { to, subject, body } = unsubscribeModal.parsed.mailto;
+    setUnsubscribingBusy(true);
+    try {
+      await sendEmail(token, {
+        to,
+        subject,
+        htmlBody: `<p>${escapeHtmlText(body)}</p>`,
+      });
+      if (unsubscribeArchiveNow && unsubscribeModal.threadId) {
+        requestArchive([unsubscribeModal.threadId]);
+      }
+      onNotify(`Richiesta di disiscrizione inviata a ${to}.`, 'success');
+      setUnsubscribeModal(null);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Invio richiesta di disiscrizione non riuscito.', 'error');
+    } finally {
+      setUnsubscribingBusy(false);
+    }
+  };
+
+  const handleUnsubscribeLinkClicked = () => {
+    if (!unsubscribeModal) return;
+    if (unsubscribeArchiveNow && unsubscribeModal.threadId) {
+      requestArchive([unsubscribeModal.threadId]);
+    }
+    onNotify('Pagina di disiscrizione aperta in una nuova scheda.', 'success');
+    setUnsubscribeModal(null);
+  };
+
   const openGmailAttachmentPreview = (msg: ParsedMessage, clickedAtt: EmailAttachment) => {
     const previewables = msg.attachments.filter((a) =>
       isPreviewableAttachment(a.filename, a.mimeType)
@@ -3392,6 +3641,16 @@ export const MailView: React.FC<MailViewProps> = ({
         .filter((att) => !isAttachmentReferencedInline(att, m.htmlBody))
         .map((att) => ({ messageId: m.id, att }))
     );
+    const unsubscribeSource = (() => {
+      const ordered = [...msgs].sort((a, b) => b.internalDate - a.internalDate);
+      for (const m of ordered) {
+        const parsed = parseListUnsubscribe(m.listUnsubscribe);
+        if (parsed.httpsUrl || parsed.mailto) {
+          return { msg: m, parsed };
+        }
+      }
+      return null;
+    })();
 
     return (
       <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-4 sm:p-6' : 'p-4 sm:p-5'}>
@@ -3700,6 +3959,39 @@ export const MailView: React.FC<MailViewProps> = ({
                 <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                 Posticipa
               </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openRuleModal({
+                    threadId: liveThread.id,
+                    fromName: thread.lastMessage.fromName || thread.lastMessage.fromEmail,
+                    fromEmail: thread.lastMessage.fromEmail,
+                    subject: thread.lastMessage.subject,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Crea una regola automatica Gmail 1-click per questo mittente"
+              >
+                <Filter className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Crea regola
+              </button>
+              {unsubscribeSource && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openUnsubscribeModal(
+                      liveThread,
+                      unsubscribeSource.msg,
+                      unsubscribeSource.parsed
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                  title="Disiscriviti da questa newsletter"
+                >
+                  <BellOff className="h-3.5 w-3.5" />
+                  Disiscriviti
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() =>
@@ -6273,6 +6565,23 @@ export const MailView: React.FC<MailViewProps> = ({
             <AlarmClock className="h-3.5 w-3.5 text-amber-600" />
             <span>Posticipa email...</span>
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              openRuleModal({
+                threadId: th.id,
+                fromName: th.lastMessage.fromName || th.lastMessage.fromEmail,
+                fromEmail: th.lastMessage.fromEmail,
+                subject: th.lastMessage.subject,
+              });
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Filter className="h-3.5 w-3.5 text-[#0F6CBD]" />
+            <span>Crea regola automatica...</span>
+          </button>
           {userFolderLabels.map((lbl) => (
             <button
               key={lbl.id}
@@ -6548,6 +6857,455 @@ export const MailView: React.FC<MailViewProps> = ({
                 )}
                 Salva qui ({driveSaveModal.items.length})
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1-Click Gmail Rule Modal */}
+      {ruleModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !ruleSaving) setRuleModal(null);
+          }}
+        >
+          <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Filter className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Regola automatica Gmail 1-click
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={ruleSaving}
+                onClick={() => setRuleModal(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="zeno-scroll max-h-[75vh] space-y-4 overflow-y-auto px-5 py-4 text-xs">
+              {/* Criteria */}
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  1. Quando arriva un’email che corrisponde a:
+                </p>
+                <div className="grid gap-1.5">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950">
+                    <input
+                      type="radio"
+                      name="ruleMatchMode"
+                      checked={ruleMatchMode === 'exact'}
+                      onChange={() => setRuleMatchMode('exact')}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      Mittente esatto:
+                    </span>
+                    <span className="truncate font-mono text-[11px] text-[#0F6CBD] dark:text-[#479EF5]">
+                      {ruleModal.fromEmail}
+                    </span>
+                  </label>
+                  {ruleModal.fromEmail.includes('@') && (
+                    <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950">
+                      <input
+                        type="radio"
+                        name="ruleMatchMode"
+                        checked={ruleMatchMode === 'domain'}
+                        onChange={() => setRuleMatchMode('domain')}
+                        className="accent-[#0F6CBD]"
+                      />
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                        Tutto il dominio:
+                      </span>
+                      <span className="truncate font-mono text-[11px] text-[#0F6CBD] dark:text-[#479EF5]">
+                        @{ruleModal.fromEmail.split('@')[1]}
+                      </span>
+                    </label>
+                  )}
+                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950">
+                    <input
+                      type="radio"
+                      name="ruleMatchMode"
+                      checked={ruleMatchMode === 'subject'}
+                      onChange={() => setRuleMatchMode('subject')}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      Mittente + oggetto:
+                    </span>
+                    <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      “{ruleModal.subject.replace(/^(Re:|Fwd:|R:|I:)\s*/i, '').trim()}”
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Actions */}
+              <div className="space-y-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  2. Esegui automaticamente queste azioni:
+                </p>
+
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    Applica cartella o etichetta Gmail
+                  </label>
+                  <select
+                    disabled={ruleMoveToTrash || Boolean(ruleNewLabelName.trim())}
+                    value={ruleTargetLabelId}
+                    onChange={(e) => setRuleTargetLabelId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">— Nessuna etichetta aggiuntiva —</option>
+                    {userFolderLabels.length > 0 && (
+                      <optgroup label="Cartelle">
+                        {userFolderLabels.map((lbl) => (
+                          <option key={lbl.id} value={lbl.id}>
+                            {lbl.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {userTagLabels.length > 0 && (
+                      <optgroup label="Tag">
+                        {userTagLabels.map((lbl) => (
+                          <option key={lbl.id} value={lbl.id}>
+                            {getTagDisplayName(lbl.name)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  <input
+                    type="text"
+                    disabled={ruleMoveToTrash}
+                    value={ruleNewLabelName}
+                    onChange={(e) => setRuleNewLabelName(e.target.value)}
+                    placeholder="Oppure crea nuova etichetta al volo (es. Fatture, Newsletter)..."
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/50">
+                    <input
+                      type="checkbox"
+                      disabled={ruleMoveToTrash}
+                      checked={ruleSkipInbox || ruleMoveToTrash}
+                      onChange={(e) => setRuleSkipInbox(e.target.checked)}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span>Salta Posta in arrivo (Archivia automaticamente)</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/50">
+                    <input
+                      type="checkbox"
+                      disabled={ruleMoveToTrash}
+                      checked={ruleMarkRead}
+                      onChange={(e) => setRuleMarkRead(e.target.checked)}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span>Segna automaticamente come già letta</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/50">
+                    <input
+                      type="checkbox"
+                      disabled={ruleMoveToTrash}
+                      checked={ruleStar}
+                      onChange={(e) => setRuleStar(e.target.checked)}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span>Aggiungi subito ai Speciali (Stella)</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-rose-700 hover:bg-rose-50/70 dark:text-rose-300 dark:hover:bg-rose-950/30">
+                    <input
+                      type="checkbox"
+                      checked={ruleMoveToTrash}
+                      onChange={(e) => setRuleMoveToTrash(e.target.checked)}
+                      className="accent-rose-600"
+                    />
+                    <span className="font-medium">Sposta sempre nel Cestino (ignora mittente)</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border-t border-slate-100 px-1 pt-2 text-slate-700 dark:border-slate-800 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={ruleApplyNow}
+                      onChange={(e) => setRuleApplyNow(e.target.checked)}
+                      className="accent-[#0F6CBD]"
+                    />
+                    <span className="font-medium">Applica subito anche a questa email aperta</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Active Gmail Rules Inspector */}
+              <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !showExistingRules;
+                    setShowExistingRules(next);
+                    if (next) void handleLoadExistingRules();
+                  }}
+                  className="flex items-center gap-1.5 text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                >
+                  {showExistingRules ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  Gestisci regole Gmail attive
+                </button>
+
+                {showExistingRules && (
+                  <div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950">
+                    {loadingRules ? (
+                      <div className="flex items-center justify-center py-3 text-[11px] text-slate-500">
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        Caricamento regole Gmail...
+                      </div>
+                    ) : rulesError ? (
+                      <p className="px-2 py-1 text-[11px] text-rose-600 dark:text-rose-400">
+                        {rulesError}
+                      </p>
+                    ) : existingRules.length === 0 ? (
+                      <p className="px-2 py-2 text-center text-[11px] text-slate-500">
+                        Nessuna regola automatica attiva su questo account.
+                      </p>
+                    ) : (
+                      existingRules.map((flt) => {
+                        const critParts = [
+                          flt.criteria.from ? `Da: ${flt.criteria.from}` : '',
+                          flt.criteria.to ? `A: ${flt.criteria.to}` : '',
+                          flt.criteria.subject ? `Oggetto: ${flt.criteria.subject}` : '',
+                          flt.criteria.query ? `Query: ${flt.criteria.query}` : '',
+                        ].filter(Boolean);
+                        const addNames = (flt.action.addLabelIds || []).map((id) =>
+                          id === 'TRASH'
+                            ? 'Cestino'
+                            : id === 'STARRED'
+                            ? 'Speciali'
+                            : getTagDisplayName(labelById.get(id)?.name || id)
+                        );
+                        const remNames = (flt.action.removeLabelIds || []).map((id) =>
+                          id === 'INBOX'
+                            ? 'Salta Posta in arrivo'
+                            : id === 'UNREAD'
+                            ? 'Segna letta'
+                            : getTagDisplayName(labelById.get(id)?.name || id)
+                        );
+                        const actionSummary = [...addNames, ...remNames].join(' · ') || 'Azione personalizzata';
+
+                        return (
+                          <div
+                            key={flt.id}
+                            className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                {critParts.join(' · ') || 'Criterio personalizzato'}
+                              </p>
+                              <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                                → {actionSummary}
+                              </p>
+                            </div>
+                            {confirmDeleteRuleId === flt.id ? (
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingRuleId === flt.id}
+                                  onClick={() => void handleDeleteExistingRule(flt.id)}
+                                  className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                                >
+                                  {deletingRuleId === flt.id ? '...' : 'Elimina'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteRuleId(null)}
+                                  className="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteRuleId(flt.id)}
+                                className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                                title="Elimina questa regola"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={ruleSaving}
+                onClick={() => setRuleModal(null)}
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                disabled={ruleSaving}
+                onClick={() => void handleCreateRuleSubmit()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                {ruleSaving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                Attiva regola Gmail
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Newsletter Unsubscribe Confirmation Modal */}
+      {unsubscribeModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !unsubscribingBusy) setUnsubscribeModal(null);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <BellOff className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Disiscriviti dalla newsletter
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={unsubscribingBusy}
+                onClick={() => setUnsubscribeModal(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-3 text-xs text-slate-600 dark:text-slate-300">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950">
+                <p className="font-semibold text-slate-800 dark:text-slate-100">
+                  {unsubscribeModal.fromName}
+                </p>
+                <p className="truncate font-mono text-[11px] text-slate-500">
+                  {unsubscribeModal.fromEmail}
+                </p>
+              </div>
+
+              {unsubscribeModal.parsed.mailto && (
+                <div className="rounded-lg border border-rose-200/80 bg-rose-50/50 p-3 dark:border-rose-900/50 dark:bg-rose-950/20">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    Disiscrizione automatica via email
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Verrà inviata un’email di disiscrizione a{' '}
+                    <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                      {unsubscribeModal.parsed.mailto.to}
+                    </span>
+                    .
+                  </p>
+                </div>
+              )}
+
+              {unsubscribeModal.parsed.httpsUrl && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    Pagina ufficiale di disiscrizione
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    {unsubscribeModal.parsed.httpsUrl}
+                  </p>
+                </div>
+              )}
+
+              <label className="flex cursor-pointer items-center gap-2 pt-1 text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={unsubscribeArchiveNow}
+                  onChange={(e) => setUnsubscribeArchiveNow(e.target.checked)}
+                  className="accent-[#0F6CBD]"
+                />
+                <span>Archivia subito questa email dalla Posta in arrivo</span>
+              </label>
+
+              <button
+                type="button"
+                disabled={unsubscribingBusy}
+                onClick={() => {
+                  const target = {
+                    threadId: unsubscribeModal.threadId,
+                    fromName: unsubscribeModal.fromName,
+                    fromEmail: unsubscribeModal.fromEmail,
+                    subject: unsubscribeModal.subject,
+                  };
+                  setUnsubscribeModal(null);
+                  openRuleModal(target, 'trash');
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 py-1.5 text-[11px] font-medium text-slate-600 hover:border-[#0F6CBD] hover:text-[#0F6CBD] dark:border-slate-700 dark:text-slate-300"
+              >
+                <Filter className="h-3.5 w-3.5" />
+                Oppure crea una regola per cestinare sempre questo mittente
+              </button>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={unsubscribingBusy}
+                onClick={() => setUnsubscribeModal(null)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Annulla
+              </button>
+              {unsubscribeModal.parsed.httpsUrl && (
+                <a
+                  href={unsubscribeModal.parsed.httpsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={handleUnsubscribeLinkClicked}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Apri link disiscrizione
+                </a>
+              )}
+              {unsubscribeModal.parsed.mailto && (
+                <button
+                  type="button"
+                  disabled={unsubscribingBusy}
+                  onClick={() => void handleConfirmUnsubscribeMailto()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {unsubscribingBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <BellOff className="h-3.5 w-3.5" />
+                  )}
+                  Invia disiscrizione
+                </button>
+              )}
             </div>
           </div>
         </div>
