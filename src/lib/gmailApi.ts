@@ -641,10 +641,38 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&#39;/g, "'");
 }
 
+export const ZENO_TAG_LABEL_PREFIX = 'Tag/';
+
+export const ZENO_TAG_PALETTE: { bg: string; text: string; name: string }[] = [
+  { bg: '#4986e7', text: '#ffffff', name: 'Blu' },
+  { bg: '#16a765', text: '#ffffff', name: 'Verde' },
+  { bg: '#f2c960', text: '#000000', name: 'Giallo' },
+  { bg: '#ff7537', text: '#ffffff', name: 'Arancio' },
+  { bg: '#fb4c2f', text: '#ffffff', name: 'Rosso' },
+  { bg: '#a479e2', text: '#ffffff', name: 'Viola' },
+  { bg: '#b694e8', text: '#000000', name: 'Lavanda' },
+  { bg: '#a4c2f4', text: '#000000', name: 'Azzurro' },
+];
+
+export function getTagDisplayName(rawName: string): string {
+  return rawName.startsWith(ZENO_TAG_LABEL_PREFIX)
+    ? rawName.slice(ZENO_TAG_LABEL_PREFIX.length)
+    : rawName;
+}
+
 let cachedLabelsByToken: { token: string; labels: GmailLabel[]; fetchedAt: number } | null = null;
 
-export async function listLabels(token: string, hydrateCounts = false): Promise<GmailLabel[]> {
+export function invalidateLabelsCache(): void {
+  cachedLabelsByToken = null;
+}
+
+export async function listLabels(
+  token: string,
+  hydrateCounts = false,
+  forceRefresh = false
+): Promise<GmailLabel[]> {
   if (
+    !forceRefresh &&
     cachedLabelsByToken &&
     cachedLabelsByToken.token === token &&
     Date.now() - cachedLabelsByToken.fetchedAt < 60_000
@@ -678,6 +706,25 @@ export async function listLabels(token: string, hydrateCounts = false): Promise<
   return result;
 }
 
+export async function hydrateUserLabelsCounts(
+  token: string,
+  labels: GmailLabel[]
+): Promise<GmailLabel[]> {
+  const userList = labels.filter((l) => l.type === 'user').slice(0, 60);
+  if (userList.length === 0) return labels;
+  const hydrated = await runWithConcurrency(userList, 4, async (l) => {
+    try {
+      return await gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(l.id)}`);
+    } catch {
+      return l;
+    }
+  });
+  const map = new Map<string, GmailLabel>();
+  for (const l of labels) map.set(l.id, l);
+  for (const h of hydrated) map.set(h.id, h);
+  return Array.from(map.values());
+}
+
 export async function createLabel(
   token: string,
   name: string,
@@ -703,6 +750,34 @@ export async function createLabel(
           labelListVisibility: 'labelShow',
           messageListVisibility: 'show',
         }),
+      });
+    }
+    throw err;
+  }
+}
+
+export async function updateLabel(
+  token: string,
+  labelId: string,
+  patch: {
+    name?: string;
+    color?: { backgroundColor: string; textColor: string } | null;
+  }
+): Promise<GmailLabel> {
+  cachedLabelsByToken = null;
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.color !== undefined) body.color = patch.color;
+  try {
+    return await gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(labelId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    if (patch.color && patch.name) {
+      return gmailFetch<GmailLabel>(token, `/labels/${encodeURIComponent(labelId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: patch.name }),
       });
     }
     throw err;

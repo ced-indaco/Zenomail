@@ -76,6 +76,7 @@ import {
   extractGroupInfoFromMessage,
   findDraftIdByMessageId,
   getSingleMessageAsThread,
+  getTagDisplayName,
   getThread,
   GmailCategory,
   GmailFilter,
@@ -98,6 +99,8 @@ import {
   trashMessage,
   trashThread,
   WorkspaceAuthError,
+  ZENO_TAG_LABEL_PREFIX,
+  ZENO_TAG_PALETTE,
 } from '../lib/gmailApi';
 import {
   clearMailCacheForUser,
@@ -219,6 +222,7 @@ interface MailViewProps {
   openThreadRequest?: { threadId: string; nonce: number } | null;
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
+  onOpenRulesModule?: () => void;
 }
 
 type SystemFolderKey =
@@ -256,24 +260,7 @@ const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
 const SNOOZED_FOLDER_ID = '__SNOOZED__';
-const TAG_LABEL_PREFIX = 'Tag/';
-
-const ZENO_TAG_PALETTE: { bg: string; text: string; name: string }[] = [
-  { bg: '#4986e7', text: '#ffffff', name: 'Blu' },
-  { bg: '#16a765', text: '#ffffff', name: 'Verde' },
-  { bg: '#f2c960', text: '#000000', name: 'Giallo' },
-  { bg: '#ff7537', text: '#ffffff', name: 'Arancio' },
-  { bg: '#fb4c2f', text: '#ffffff', name: 'Rosso' },
-  { bg: '#a479e2', text: '#ffffff', name: 'Viola' },
-  { bg: '#b694e8', text: '#000000', name: 'Lavanda' },
-  { bg: '#a4c2f4', text: '#000000', name: 'Azzurro' },
-];
-
-function getTagDisplayName(rawName: string): string {
-  return rawName.startsWith(TAG_LABEL_PREFIX)
-    ? rawName.slice(TAG_LABEL_PREFIX.length)
-    : rawName;
-}
+const TAG_LABEL_PREFIX = ZENO_TAG_LABEL_PREFIX;
 
 async function blobToBase64String(blob: Blob): Promise<string> {
   const ab = await blob.arrayBuffer();
@@ -350,6 +337,7 @@ export const MailView: React.FC<MailViewProps> = ({
   openThreadRequest,
   onContactsChanged,
   presenceByEmail,
+  onOpenRulesModule,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -7151,28 +7139,45 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
-              <button
-                type="button"
-                disabled={ruleSaving}
-                onClick={() => setRuleModal(null)}
-                className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-              >
-                Annulla
-              </button>
-              <button
-                type="button"
-                disabled={ruleSaving}
-                onClick={() => void handleCreateRuleSubmit()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
-              >
-                {ruleSaving ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Check className="h-3.5 w-3.5" />
-                )}
-                Attiva regola Gmail
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+              {onOpenRulesModule ? (
+                <button
+                  type="button"
+                  disabled={ruleSaving}
+                  onClick={() => {
+                    setRuleModal(null);
+                    onOpenRulesModule();
+                  }}
+                  className="text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                >
+                  Apri sezione Regole &amp; Tag →
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={ruleSaving}
+                  onClick={() => setRuleModal(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Annulla
+                </button>
+                <button
+                  type="button"
+                  disabled={ruleSaving}
+                  onClick={() => void handleCreateRuleSubmit()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                >
+                  {ruleSaving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                  Attiva regola Gmail
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -104,6 +104,7 @@ import { TasksView } from './components/TasksView';
 import { DriveView } from './components/DriveView';
 import { ChatView } from './components/ChatView';
 import { MeetView } from './components/MeetView';
+import { RulesView } from './components/RulesView';
 import { NotesView } from './components/NotesView';
 import { GroupsView } from './components/GroupsView';
 import { SheetsView } from './components/SheetsView';
@@ -129,6 +130,7 @@ type ActiveModule =
   | 'notes'
   | 'chat'
   | 'meet'
+  | 'rules'
   | 'pst'
   | 'whatsapp';
 
@@ -1281,6 +1283,7 @@ export default function App() {
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
+    { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
   ];
 
   const toolNavItems: {
@@ -1991,6 +1994,7 @@ export default function App() {
               openThreadRequest={openThreadRequest}
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
+              onOpenRulesModule={() => setActiveModule('rules')}
             />
           </div>
 
@@ -2169,6 +2173,22 @@ export default function App() {
                 });
               }}
               onMeetCallStarted={() => setManualMeetCallUntilMs(Date.now() + 45 * 60_000)}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'rules' && (
+            <RulesView
+              token={token}
+              searchQuery={searchQuery}
+              refreshTrigger={refreshTrigger}
+              onSearchInMail={(query) => {
+                setSearchDraft(query);
+                setSearchQuery(query);
+                setActiveModule('mail');
+              }}
+              onLabelsChanged={() => setRefreshTrigger((n) => n + 1)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
