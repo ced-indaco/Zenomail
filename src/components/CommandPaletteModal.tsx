@@ -419,7 +419,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       section: 'Temi',
       title: `Tema: ${t.name}`,
       subtitle: t.id === currentThemeId ? 'Attivo ora' : 'Applica tema grafico',
-      keywords: `tema colori stile aspetto ${t.name} ${t.mode}`,
+      keywords: `tema colori stile aspetto ${t.name} ${t.isDark ? 'dark scuro' : 'light chiaro'}`,
       icon: (
         <span
           className="h-3.5 w-3.5 shrink-0 rounded-full border border-slate-300 dark:border-slate-600"
@@ -504,7 +504,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     const matchedContacts: PaletteItem[] = contacts
       .filter((c) => {
         if (!c.email) return false;
-        const hay = `${c.name || ''} ${c.email} ${c.company || ''}`.toLowerCase();
+        const hay = `${c.name || ''} ${c.email} ${c.organization || ''}`.toLowerCase();
         return matchesText(hay);
       })
       .slice(0, 5)
@@ -512,7 +512,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         id: `contact-${c.email}`,
         section: 'Contatti',
         title: c.name ? `Scrivi a ${c.name}` : `Scrivi a ${c.email}`,
-        subtitle: c.company ? `${c.email} · ${c.company}` : c.email,
+        subtitle: c.organization ? `${c.email} · ${c.organization}` : c.email,
         icon: <Users className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
         onSelect: run(() => onOpenCompose(c.email, c.name)),
       }));

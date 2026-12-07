@@ -91,6 +91,12 @@ interface ComposeModalProps {
   onDraftChanged?: () => void;
   onScheduled?: () => void;
   onFollowUpChanged?: () => void;
+  onQueueSend?: (data: {
+    payload: ComposePayload;
+    followUpDays?: number;
+    activeDraftId?: string;
+    sessionInitial: ComposeInitialState;
+  }) => void;
   onAuthExpired: () => void;
   onNotify: (message: string, type?: 'success' | 'error') => void;
   isMobile?: boolean;
@@ -121,6 +127,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   onDraftChanged,
   onScheduled,
   onFollowUpChanged,
+  onQueueSend,
   onAuthExpired,
   onNotify,
   isMobile = false,
@@ -132,6 +139,31 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [subject, setSubject] = useState('');
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
   const [bodyVersion, setBodyVersion] = useState(0);
+
+  const userOrgDomain = useMemo(() => {
+    if (!userEmail) return null;
+    const parts = userEmail.split('@');
+    return parts.length > 1 ? parts[1].toLowerCase().trim() : null;
+  }, [userEmail]);
+
+  const externalRecipients = useMemo(() => {
+    if (!userOrgDomain) return [];
+    const extractMails = (raw: string): string[] => {
+      if (!raw) return [];
+      const matches =
+        raw.match(/<([^>]+)>|([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g) || [];
+      return matches
+        .map((m) => m.replace(/[<>]/g, '').trim().toLowerCase())
+        .filter((e) => e.includes('@'));
+    };
+    const all = [...extractMails(to), ...extractMails(cc), ...extractMails(bcc)];
+    const unique = Array.from(new Set(all));
+    return unique.filter((email) => {
+      const parts = email.split('@');
+      if (parts.length < 2) return false;
+      return parts[1].toLowerCase().trim() !== userOrgDomain;
+    });
+  }, [to, cc, bcc, userOrgDomain]);
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [internalMinimized, setInternalMinimized] = useState(false);
@@ -945,6 +977,34 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       autoSaveTimerRef.current = null;
     }
     const payload = buildCurrentPayload();
+
+    if (onQueueSend) {
+      setSubmitting(true);
+      try {
+        await draftSaveChainRef.current;
+        closedOrSentRef.current = true;
+        onQueueSend({
+          payload,
+          followUpDays: followUpEnabled ? followUpDays : undefined,
+          activeDraftId: activeDraftIdRef.current,
+          sessionInitial: {
+            ...initial,
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            initialBodyHtml: payload.htmlBody,
+            initialAttachments: payload.attachments,
+            draftId: activeDraftIdRef.current,
+          },
+        });
+        onClose();
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     setSubmitting(true);
     try {
       // Wait for any in-flight auto-save before sending so draftId is up-to-date
@@ -2165,6 +2225,26 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               className="w-full bg-transparent text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
           </div>
+
+          {/* External Recipient Warning (enterprise safety badge) */}
+          {externalRecipients.length > 0 && (
+            <div className="flex items-center gap-2 bg-amber-50/90 px-4 py-1.5 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                <span className="font-semibold">Destinatario esterno:</span>
+                <span className="truncate opacity-90">
+                  {externalRecipients.length === 1
+                    ? externalRecipients[0]
+                    : `${externalRecipients.length} destinatari esterni (${externalRecipients.slice(0, 3).join(', ')}${
+                        externalRecipients.length > 3 ? '...' : ''
+                      })`}
+                </span>
+              </div>
+              <span className="shrink-0 text-[10px] text-amber-700/80 dark:text-amber-400/80">
+                Verifica prima di inviare dati riservati
+              </span>
+            </div>
+          )}
 
           {/* Contacts & Directory Autocomplete Dropdown */}
           {suggestions.length > 0 && (

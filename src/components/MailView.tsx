@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClock,
+  AlertTriangle,
   Archive,
   ArrowLeft,
   ArrowUpDown,
@@ -29,6 +30,7 @@ import {
   GripHorizontal,
   GripVertical,
   HardDriveUpload,
+  Hourglass,
   Inbox,
   Keyboard,
   LayoutGrid,
@@ -164,6 +166,12 @@ import {
   saveSnoozedEmail,
   SnoozedEmailItem,
 } from '../lib/snoozeService';
+import {
+  FollowUpItem,
+  loadFollowUps,
+  removeFollowUp,
+  updateFollowUp,
+} from '../lib/followUpService';
 import { ZENO_MAIL_MIME, ZenoDraggedMail } from '../lib/zenoDragDrop';
 import {
   AttachmentPreviewModal,
@@ -234,6 +242,9 @@ interface MailViewProps {
   onScheduledChanged?: () => void;
   onSnoozedChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
+  targetFolderRequest?: { folderId: string; nonce: number } | null;
+  followUps?: FollowUpItem[];
+  onFollowUpsChanged?: () => void;
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onOpenRulesModule?: () => void;
@@ -275,6 +286,7 @@ const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
 const SNOOZED_FOLDER_ID = '__SNOOZED__';
+const FOLLOWUP_FOLDER_ID = '__FOLLOWUPS__';
 const TAG_LABEL_PREFIX = ZENO_TAG_LABEL_PREFIX;
 
 async function blobToBase64String(blob: Blob): Promise<string> {
@@ -353,6 +365,9 @@ export const MailView: React.FC<MailViewProps> = ({
   onScheduledChanged,
   onSnoozedChanged,
   openThreadRequest,
+  targetFolderRequest,
+  followUps: followUpsProp,
+  onFollowUpsChanged,
   onContactsChanged,
   presenceByEmail,
   onOpenRulesModule,
@@ -419,6 +434,17 @@ export const MailView: React.FC<MailViewProps> = ({
   const [snoozedItems, setSnoozedItems] = useState<SnoozedEmailItem[]>(() =>
     loadSnoozedEmails(userEmail || 'default')
   );
+  const [followUpItems, setFollowUpItems] = useState<FollowUpItem[]>(() =>
+    followUpsProp || loadFollowUps(userEmail || 'default')
+  );
+
+  useEffect(() => {
+    if (followUpsProp) {
+      setFollowUpItems(followUpsProp);
+    } else {
+      setFollowUpItems(loadFollowUps(userEmail || 'default'));
+    }
+  }, [followUpsProp, userEmail, refreshTrigger]);
   const [snoozePickerThreads, setSnoozePickerThreads] = useState<ThreadSummary[] | null>(null);
   const [snoozeDate, setSnoozeDate] = useState('');
   const [snoozeTime, setSnoozeTime] = useState('08:30');
@@ -916,7 +942,11 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const loadFolderThreads = useCallback(
     async (pageToken?: string, forceNetwork = false) => {
-      if (activeFolder === SCHEDULED_FOLDER_ID || activeFolder === SNOOZED_FOLDER_ID) {
+      if (
+        activeFolder === SCHEDULED_FOLDER_ID ||
+        activeFolder === SNOOZED_FOLDER_ID ||
+        activeFolder === FOLLOWUP_FOLDER_ID
+      ) {
         folderAbortRef.current?.abort();
         setLoadingList(false);
         setLoadingMore(false);
@@ -2058,6 +2088,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const activeFolderTitle = useMemo(() => {
     if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
     if (activeFolder === SNOOZED_FOLDER_ID) return 'Posticipate';
+    if (activeFolder === FOLLOWUP_FOLDER_ID) return 'In attesa di risposta (Follow-up)';
     if (activeFolder === GROUP_ALL_ID) return 'Tutti i Gruppi';
     if (activeFolder.startsWith(GROUP_PREFIX)) {
       const key = activeFolder.slice(GROUP_PREFIX.length);
@@ -3585,7 +3616,12 @@ export const MailView: React.FC<MailViewProps> = ({
       onOpenCompose({ mode: 'new', to: '', subject: '' });
       return;
     }
-    if (activeFolder === SCHEDULED_FOLDER_ID || activeFolder === SNOOZED_FOLDER_ID) return;
+    if (
+      activeFolder === SCHEDULED_FOLDER_ID ||
+      activeFolder === SNOOZED_FOLDER_ID ||
+      activeFolder === FOLLOWUP_FOLDER_ID
+    )
+      return;
 
     if (key === 'j' || e.key === 'ArrowDown') {
       if (visibleThreads.length === 0) return;
@@ -4713,6 +4749,12 @@ export const MailView: React.FC<MailViewProps> = ({
     if (isMobile) setMobileFoldersOpen(false);
   };
 
+  useEffect(() => {
+    if (targetFolderRequest?.folderId) {
+      selectFolderFromAside(targetFolderRequest.folderId);
+    }
+  }, [targetFolderRequest]);
+
   return (
     <div
       ref={containerRef}
@@ -5383,6 +5425,26 @@ export const MailView: React.FC<MailViewProps> = ({
                   </span>
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => selectFolderFromAside(FOLLOWUP_FOLDER_ID)}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                  activeFolder === FOLLOWUP_FOLDER_ID
+                    ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                    : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <Hourglass className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="truncate">In attesa</span>
+                </span>
+                {followUpItems.filter((i) => i.status === 'waiting' || i.status === 'due').length > 0 && (
+                  <span className="ml-2 font-mono text-[11px] font-semibold text-amber-600 tabular-nums dark:text-amber-400">
+                    {followUpItems.filter((i) => i.status === 'waiting' || i.status === 'due').length}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -5791,6 +5853,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   <option value={SNOOZED_FOLDER_ID}>
                     Posticipate ({snoozedItems.length})
                   </option>
+                  <option value={FOLLOWUP_FOLDER_ID}>
+                    In attesa ({followUpItems.filter((i) => i.status === 'waiting' || i.status === 'due').length})
+                  </option>
                   <option value={GROUP_ALL_ID}>Gruppi — Tutti</option>
                   {allGroups.map((g) => (
                     <option key={g.key} value={`${GROUP_PREFIX}${g.key}`}>
@@ -6098,6 +6163,181 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
                     </div>
                   ))
+                )
+              ) : activeFolder === FOLLOWUP_FOLDER_ID ? (
+                followUpItems.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+                    <Hourglass className="h-10 w-10 text-slate-300 dark:text-slate-700" />
+                    <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      Nessun follow-up attivo
+                    </p>
+                    <p className="mt-1 max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                      Quando invii un’email con il pulsante <strong>Follow-up</strong>, Zeno monitorerà la conversazione e ti avviserà se il destinatario non risponde entro la scadenza.
+                    </p>
+                  </div>
+                ) : (
+                  followUpItems.map((item) => {
+                    const isDue = item.status === 'due';
+                    const isReplied = item.status === 'replied';
+                    const daysRemaining = Math.ceil(
+                      (item.remindAt - Date.now()) / (24 * 60 * 60 * 1000)
+                    );
+                    return (
+                      <div
+                        key={item.id}
+                        className={`space-y-2.5 px-4 py-3.5 transition-colors ${
+                          isDue
+                            ? 'bg-amber-50/70 dark:bg-amber-950/20'
+                            : isReplied
+                            ? 'bg-emerald-50/40 dark:bg-emerald-950/20'
+                            : 'bg-white dark:bg-slate-900'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                setLoadingThread(true);
+                                setSelectedThreadId(item.threadId);
+                                const full = await getThread(token, item.threadId);
+                                setActiveThread(full);
+                              } catch (err) {
+                                if (err instanceof WorkspaceAuthError) onAuthExpired();
+                                else onNotify('Impossibile aprire conversazione.', 'error');
+                              } finally {
+                                setLoadingThread(false);
+                              }
+                            }}
+                            className="flex-1 min-w-0 text-left hover:underline"
+                          >
+                            <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                              A: {item.to}
+                            </p>
+                            <p className="mt-0.5 truncate text-xs font-medium text-slate-700 dark:text-slate-200">
+                              {item.subject}
+                            </p>
+                            {item.snippet && (
+                              <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                {item.snippet}
+                              </p>
+                            )}
+                          </button>
+
+                          <div className="flex shrink-0 flex-col items-end gap-1">
+                            {isReplied ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 font-display text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300">
+                                <Check className="h-3 w-3" />
+                                Risposta ricevuta
+                              </span>
+                            ) : isDue ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-red-100 px-2 py-0.5 font-display text-[10px] font-bold text-red-800 dark:bg-red-950/80 dark:text-red-300">
+                                <AlertTriangle className="h-3 w-3" />
+                                Scaduto: nessuna risposta
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-display text-[10px] font-bold text-amber-800 dark:bg-amber-950/80 dark:text-amber-300">
+                                <Hourglass className="h-3 w-3" />
+                                In attesa ({daysRemaining <= 0 ? 'oggi' : `${daysRemaining}g rimasti`})
+                              </span>
+                            )}
+                            <span className="text-[10px] text-slate-400">
+                              Scadenza: {new Date(item.remindAt).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' })}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Actions Bar */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                setLoadingThread(true);
+                                setSelectedThreadId(item.threadId);
+                                const full = await getThread(token, item.threadId);
+                                setActiveThread(full);
+                              } catch (err) {
+                                if (err instanceof WorkspaceAuthError) onAuthExpired();
+                                else onNotify('Impossibile aprire conversazione.', 'error');
+                              } finally {
+                                setLoadingThread(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                          >
+                            <MailOpen className="h-3 w-3" />
+                            Apri discussione
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const recipientName = item.to.split('<')[0].replace(/"/g, '').trim();
+                              onOpenCompose({
+                                mode: 'reply',
+                                to: item.to,
+                                subject: item.subject.startsWith('Re:') ? item.subject : `Re: ${item.subject}`,
+                                threadId: item.threadId,
+                                initialBodyText: `Gentile ${recipientName || 'destinatario'},\n\nti scrivo per fare un breve punto della situazione e verificare se hai avuto modo di esaminare la mia precedente email.\n\nResto a completa disposizione per qualsiasi necessità o chiarimento.\n\nCordiali saluti`,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            title="Apri bozza di sollecito cortese"
+                          >
+                            <Send className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                            Sollecita
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextRemind = Math.max(Date.now(), item.remindAt) + 2 * 24 * 60 * 60 * 1000;
+                              updateFollowUp(userEmail || 'default', item.id, {
+                                remindAt: nextRemind,
+                                status: 'waiting',
+                                notifiedDue: false,
+                              });
+                              onFollowUpsChanged?.();
+                              setFollowUpItems(loadFollowUps(userEmail || 'default'));
+                              onNotify('Scadenza promemoria posticipata di 2 giorni.', 'success');
+                            }}
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            +2 giorni
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateFollowUp(userEmail || 'default', item.id, { status: 'dismissed' });
+                              onFollowUpsChanged?.();
+                              setFollowUpItems(loadFollowUps(userEmail || 'default'));
+                              onNotify('Follow-up contrassegnato come gestito.', 'success');
+                            }}
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:border-slate-700 dark:bg-slate-800 dark:text-emerald-400"
+                            title="Segna come completato / risposta gestita"
+                          >
+                            Risolto
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              removeFollowUp(userEmail || 'default', item.id);
+                              onFollowUpsChanged?.();
+                              setFollowUpItems(loadFollowUps(userEmail || 'default'));
+                              onNotify('Follow-up rimosso.', 'success');
+                            }}
+                            className="ml-auto rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                            title="Elimina promemoria follow-up"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
                 )
               ) : loadingList && visibleThreads.length === 0 ? (
                 <div className="space-y-2 p-3">

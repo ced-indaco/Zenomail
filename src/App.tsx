@@ -63,6 +63,8 @@ import {
   WorkspaceContact,
 } from './lib/workspaceApis';
 import {
+  ComposePayload,
+  deleteDraft,
   detectActiveVacationStatus,
   getInboxStatus,
   getVacationSettings,
@@ -136,6 +138,18 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
 import { GeminiView } from './components/GeminiView';
 import { MyDayPanel } from './components/MyDayPanel';
+import {
+  CommandPaletteModal,
+  PaletteModuleId,
+} from './components/CommandPaletteModal';
+import {
+  FollowUpItem,
+  getFollowUpPresets,
+  loadFollowUps,
+  saveFollowUp,
+  syncFollowUpsWithGmail,
+  updateFollowUp,
+} from './lib/followUpService';
 
 type ActiveModule =
   | 'mail'
@@ -259,6 +273,26 @@ export default function App() {
       (getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled()) ||
       getInAppAlertsEnabled()
   );
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [followUps, setFollowUps] = useState<FollowUpItem[]>(() =>
+    loadFollowUps(getLastSignedInEmail() || '')
+  );
+  const [targetFolderRequest, setTargetFolderRequest] = useState<{
+    folderId: string;
+    nonce: number;
+  } | null>(null);
+
+  interface PendingSendItem {
+    id: string;
+    payload: ComposePayload;
+    followUpDays?: number;
+    activeDraftId?: string;
+    sessionInitial: ComposeInitialState;
+    secondsLeft: number;
+  }
+  const [pendingSend, setPendingSend] = useState<PendingSendItem | null>(null);
+  const pendingSendRef = useRef<PendingSendItem | null>(null);
+  pendingSendRef.current = pendingSend;
   const prevUnreadCountRef = useRef<number | null>(null);
   const drivePrefsFileIdRef = useRef<string | null>(null);
   const loadedEmailRef = useRef<string>('');
@@ -366,6 +400,132 @@ export default function App() {
     loadedEmailRef.current = '';
     setAuthError('La sessione Google Workspace è scaduta. Accedi nuovamente per continuare.');
   }, []);
+
+  // Global keyboard shortcut for Command Palette (Ctrl+K / ⌘K)
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, []);
+
+  // Undo Send (Annulla Invio) Handlers
+  const handleCancelPendingSend = useCallback(() => {
+    const current = pendingSendRef.current;
+    if (!current) return;
+    composeZCounterRef.current += 1;
+    setComposeSessions((prev) => [
+      ...prev,
+      {
+        id: `compose-restored-${Date.now()}`,
+        initial: current.sessionInitial,
+        isMinimized: false,
+        zOrder: composeZCounterRef.current,
+      },
+    ]);
+    setPendingSend(null);
+    notify('Invio annullato. La bozza è ancora disponibile.', 'success');
+  }, [notify]);
+
+  const handleDispatchPendingSendImmediate = useCallback(async () => {
+    const current = pendingSendRef.current;
+    const curToken = tokenRef.current;
+    if (!current || !curToken) return;
+    setPendingSend(null);
+    try {
+      const res = await sendEmail(curToken, current.payload);
+      if (current.activeDraftId) {
+        await deleteDraft(curToken, current.activeDraftId).catch(() => {});
+        setDraftDirtyTick((n) => n + 1);
+      }
+      if (current.followUpDays && res?.threadId && userEmailRef.current) {
+        const preset =
+          getFollowUpPresets().find((p) => p.days === current.followUpDays) ||
+          getFollowUpPresets()[2];
+        const remindAt = preset
+          ? preset.remindAt
+          : Date.now() + current.followUpDays * 24 * 60 * 60 * 1000;
+        const uEmail = userEmailRef.current;
+        saveFollowUp(uEmail, {
+          id: `fup-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          userEmail: uEmail,
+          threadId: res.threadId,
+          sentMessageId: res.id,
+          to: current.payload.to,
+          subject: current.payload.subject || '(senza oggetto)',
+          snippet: current.payload.htmlBody.replace(/<[^>]+>/g, ' ').slice(0, 140),
+          sentAt: Date.now(),
+          remindAt,
+          status: 'waiting',
+          createdAt: Date.now(),
+        });
+        setFollowUps(loadFollowUps(uEmail));
+        notify(
+          `Email inviata · Follow-up attivo (promemoria tra ${current.followUpDays} ${
+            current.followUpDays === 1 ? 'giorno' : 'giorni'
+          }).`,
+          'success'
+        );
+      } else {
+        notify('Email inviata tramite Google Workspace.', 'success');
+      }
+      setRefreshTrigger((n) => n + 1);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        handleAuthExpired();
+      } else {
+        notify(err instanceof Error ? err.message : 'Invio non riuscito.', 'error');
+      }
+    }
+  }, [notify, handleAuthExpired]);
+
+  // Countdown timer for Undo Send
+  useEffect(() => {
+    if (!pendingSend) return;
+    if (pendingSend.secondsLeft <= 1) {
+      void handleDispatchPendingSendImmediate();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPendingSend((prev) => (prev ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [pendingSend, handleDispatchPendingSendImmediate]);
+
+  // Background Follow-up Monitor (syncs thread replies and detects overdue reminders)
+  useEffect(() => {
+    if (!token || !user?.email) return;
+    const uEmail = user.email.toLowerCase().trim();
+    setFollowUps(loadFollowUps(uEmail));
+
+    const syncLoop = async () => {
+      try {
+        const { items, newlyDue } = await syncFollowUpsWithGmail(token, uEmail);
+        setFollowUps(items);
+        for (const f of newlyDue) {
+          playNotificationChime();
+          sendDesktopNotification(
+            'Zeno Mail · Follow-up scaduto',
+            `Nessuna risposta da ${f.to} per "${f.subject}".`
+          );
+          notify(`Follow-up scaduto: nessuna risposta da ${f.to}`, 'error');
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) handleAuthExpired();
+      }
+    };
+
+    const interval = window.setInterval(syncLoop, 45_000);
+    const timeout = window.setTimeout(syncLoop, 4_000);
+    return () => {
+      window.clearInterval(interval);
+      window.clearTimeout(timeout);
+    };
+  }, [token, user?.email, notify, handleAuthExpired]);
 
   const persistPreferences = useCallback((next: UserPreferences) => {
     const email = userEmailRef.current;
@@ -1456,9 +1616,18 @@ export default function App() {
                   value={searchDraft}
                   onChange={(e) => setSearchDraft(e.target.value)}
                   placeholder="Cerca email, mittenti o allegati (es. from:nome has:attachment)..."
-                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
+                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-14 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
                 />
-                {searchDraft && (
+                {!searchDraft ? (
+                  <button
+                    type="button"
+                    onClick={() => setCommandPaletteOpen(true)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-500 hover:border-slate-400 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                    title="Command Palette (Ctrl+K o ⌘K)"
+                  >
+                    ⌘K
+                  </button>
+                ) : (
                   <button
                     type="button"
                     onClick={() => {
@@ -1477,19 +1646,30 @@ export default function App() {
             {/* Zone 3: Mobile Search + Gemini + MyDay + PWA Install + Account */}
             <div className={`flex items-center shrink-0 ${isMobile ? 'gap-1.5' : 'gap-2.5'}`}>
               {isMobile && (
-                <button
-                  type="button"
-                  onClick={() => setMobileSearchOpen(true)}
-                  className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors ${
-                    searchQuery
-                      ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                  }`}
-                  title="Cerca nelle email"
-                  aria-label="Cerca nelle email"
-                >
-                  <Search className="h-4 w-4" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setCommandPaletteOpen(true)}
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    title="Command Palette (Ctrl+K)"
+                    aria-label="Command Palette"
+                  >
+                    <Terminal className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileSearchOpen(true)}
+                    className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors ${
+                      searchQuery
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                    }`}
+                    title="Cerca nelle email"
+                    aria-label="Cerca nelle email"
+                  >
+                    <Search className="h-4 w-4" />
+                  </button>
+                </>
               )}
           <button
             type="button"
@@ -2203,6 +2383,13 @@ export default function App() {
                 void pollInboxUnread();
               }}
               openThreadRequest={openThreadRequest}
+              targetFolderRequest={targetFolderRequest}
+              followUps={followUps}
+              onFollowUpsChanged={() => {
+                if (user?.email) {
+                  setFollowUps(loadFollowUps(user.email));
+                }
+              }}
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
               onOpenRulesModule={() => setActiveModule('rules')}
@@ -2583,6 +2770,21 @@ export default function App() {
               onSent={() => setRefreshTrigger((n) => n + 1)}
               onDraftChanged={() => setDraftDirtyTick((n) => n + 1)}
               onScheduled={() => setScheduledRefreshTick((n) => n + 1)}
+              onFollowUpChanged={() => {
+                if (user?.email) {
+                  setFollowUps(loadFollowUps(user.email));
+                }
+              }}
+              onQueueSend={(queueData) => {
+                setPendingSend({
+                  id: `ps-${Date.now()}`,
+                  payload: queueData.payload,
+                  followUpDays: queueData.followUpDays,
+                  activeDraftId: queueData.activeDraftId,
+                  sessionInitial: queueData.sessionInitial,
+                  secondsLeft: 5,
+                });
+              }}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -2917,6 +3119,101 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Undo Send (Annulla Invio) Floating Countdown Pill */}
+      {pendingSend && (
+        <div
+          role="alert"
+          className={`fixed z-50 flex items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs text-white shadow-2xl dark:border-slate-600 ${
+            isMobile
+              ? 'bottom-20 left-4 right-4 justify-between'
+              : 'bottom-6 left-1/2 -translate-x-1/2'
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="relative flex h-2 w-2 shrink-0">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75"></span>
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500"></span>
+            </span>
+            <span className="truncate">
+              Invio a <strong>{pendingSend.payload.to}</strong> tra {pendingSend.secondsLeft}s...
+            </span>
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCancelPendingSend}
+              className="rounded-lg bg-amber-500 px-3 py-1 font-bold text-slate-950 transition-colors hover:bg-amber-400"
+            >
+              Annulla invio
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDispatchPendingSendImmediate()}
+              className="text-[11px] text-slate-400 underline hover:text-white"
+            >
+              Invia subito
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Universal Command Palette (Ctrl+K / ⌘K) */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        token={token || ''}
+        contacts={contacts}
+        followUps={followUps}
+        currentThemeId={preferences.themeId}
+        myDayOpen={myDayOpen}
+        onNavigateModule={(mod) => {
+          setActiveModule(mod as ActiveModule);
+          if (mod === 'gemini') setGeminiOpen(false);
+        }}
+        onOpenCompose={(to, name) => {
+          handleOpenCompose({
+            mode: 'new',
+            to: to ? (name ? `${name} <${to}>` : to) : '',
+            subject: '',
+          });
+        }}
+        onOpenNewCalendarEvent={() => {
+          setActiveModule('calendar');
+          setDraftEventFromMail({
+            summary: 'Nuovo evento',
+            description: '',
+            attendees: '',
+          });
+        }}
+        onOpenThreadInMail={(threadId) => {
+          setActiveModule('mail');
+          setOpenThreadRequest({ threadId, nonce: Date.now() });
+        }}
+        onOpenFollowUpsFolder={() => {
+          setActiveModule('mail');
+          setTargetFolderRequest({ folderId: '__FOLLOWUPS__', nonce: Date.now() });
+        }}
+        onSearchInMail={(query) => {
+          setActiveModule('mail');
+          setSearchDraft(query);
+          setSearchQuery(query);
+        }}
+        onToggleMyDay={handleToggleMyDay}
+        onToggleGeminiPanel={() => {
+          setGeminiOpen((prev) => {
+            const next = !prev;
+            if (next) setMyDayOpen(false);
+            return next;
+          });
+        }}
+        onOpenSettings={(section) => {
+          setSettingsFocusSection(section || 'general');
+          setSettingsOpen(true);
+        }}
+        onSelectTheme={(themeId) => updatePreferences({ themeId })}
+        onAuthExpired={handleAuthExpired}
+      />
 
       {/* Toast Notification */}
       {toast && (
