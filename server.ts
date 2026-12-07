@@ -17,6 +17,10 @@ import {
   handleWaSendMessage,
   handleWaStatus,
 } from './lib/whatsappGateway.ts';
+import {
+  handleOsmGeocodeRequest,
+  handleOsmReverseGeocodeRequest,
+} from './lib/osmGeocodeHandler.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +88,23 @@ async function startServer() {
       req.headers.authorization,
       req.body as GeminiAssistBody
     );
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/geocode', async (req, res) => {
+    const result = await handleOsmGeocodeRequest({
+      q: typeof req.query.q === 'string' ? req.query.q : undefined,
+      lat: typeof req.query.lat === 'string' ? req.query.lat : undefined,
+      lon: typeof req.query.lon === 'string' ? req.query.lon : undefined,
+    });
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/reverse-geocode', async (req, res) => {
+    const result = await handleOsmReverseGeocodeRequest({
+      lat: typeof req.query.lat === 'string' ? req.query.lat : undefined,
+      lon: typeof req.query.lon === 'string' ? req.query.lon : undefined,
+    });
     res.status(result.status).json(result.payload);
   });
 

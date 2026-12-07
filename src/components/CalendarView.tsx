@@ -1434,7 +1434,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       type="button"
                       onClick={() =>
                         setOsmMapTarget({
-                          address: location.trim() || summary.trim() || 'Italia',
+                          address: location.trim(),
                           mode: 'form',
                         })
                       }

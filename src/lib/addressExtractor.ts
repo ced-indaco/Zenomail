@@ -14,10 +14,37 @@ export interface OsmGeocodeResult {
   lon: number;
   displayName: string;
   type?: string;
+  source?: 'nominatim' | 'photon';
+  distanceKm?: number;
   boundingBox?: [number, number, number, number]; // [south, north, west, east]
 }
 
-const nominatimCache = new Map<string, OsmGeocodeResult[]>();
+export interface GeoBiasCoords {
+  lat: number;
+  lon: number;
+}
+
+const geocodeCache = new Map<string, OsmGeocodeResult[]>();
+
+export function computeDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function formatDistanceItalian(km: number): string {
+  if (km < 1) {
+    return `${Math.max(10, Math.round(km * 1000))} m`;
+  }
+  if (km < 100) {
+    return `${km.toFixed(1).replace('.', ',')} km`;
+  }
+  return `${Math.round(km)} km`;
+}
 
 function htmlToPlainText(input: string): string {
   return input
@@ -214,64 +241,182 @@ export async function extractAddressesWithGemini(
   }
 }
 
-export async function geocodeWithNominatim(query: string): Promise<OsmGeocodeResult[]> {
-  const clean = query.trim();
-  if (!clean) return [];
-  const cacheKey = clean.toLowerCase();
-  const cached = nominatimCache.get(cacheKey);
-  if (cached) return cached;
-
+async function queryPhotonFallback(
+  query: string,
+  biasCoords?: GeoBiasCoords
+): Promise<OsmGeocodeResult[]> {
+  const simplified = query
+    .replace(/\(\s*[A-Z]{2}\s*\)/g, ' ')
+    .replace(/\b(?:n\.?|nr\.?)\s*(?=\d)/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
   const params = new URLSearchParams({
-    q: clean,
-    format: 'jsonv2',
-    addressdetails: '1',
-    limit: '4',
+    q: simplified || query,
+    limit: '5',
   });
-
-  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-    headers: {
-      Accept: 'application/json',
-      'Accept-Language': 'it,en;q=0.8',
-    },
-  });
-
-  if (!res.ok) {
-    throw new Error(`Ricerca mappa OpenStreetMap non disponibile (${res.status}).`);
+  if (biasCoords) {
+    params.set('lat', biasCoords.lat.toFixed(5));
+    params.set('lon', biasCoords.lon.toFixed(5));
   }
 
-  const rawList = (await res.json()) as Array<{
-    lat: string;
-    lon: string;
-    display_name: string;
-    type?: string;
-    boundingbox?: [string, string, string, string];
-  }>;
+  const res = await fetch(`https://photon.komoot.io/api/?${params.toString()}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as {
+    features?: Array<{
+      geometry?: { coordinates?: [number, number] };
+      properties?: {
+        name?: string;
+        street?: string;
+        housenumber?: string;
+        postcode?: string;
+        city?: string;
+        town?: string;
+        village?: string;
+        state?: string;
+        country?: string;
+        osm_value?: string;
+      };
+    }>;
+  };
 
-  const parsed: OsmGeocodeResult[] = (rawList || [])
-    .map((item) => {
-      const lat = Number(item.lat);
-      const lon = Number(item.lon);
+  return (data.features || [])
+    .map((f) => {
+      const coords = f.geometry?.coordinates;
+      if (!coords || coords.length < 2) return null;
+      const lon = Number(coords[0]);
+      const lat = Number(coords[1]);
       if (Number.isNaN(lat) || Number.isNaN(lon)) return null;
-      const bb =
-        item.boundingbox && item.boundingbox.length === 4
-          ? (item.boundingbox.map(Number) as [number, number, number, number])
-          : undefined;
+      const p = f.properties || {};
+      const streetLine = [p.street, p.housenumber].filter(Boolean).join(' ');
+      const cityLine = [p.postcode, p.city || p.town || p.village].filter(Boolean).join(' ');
+      const label = Array.from(
+        new Set(
+          [p.name, streetLine && streetLine !== p.name ? streetLine : '', cityLine, p.state, p.country]
+            .map((x) => (x || '').trim())
+            .filter(Boolean)
+        )
+      ).join(', ');
       return {
         lat,
         lon,
-        displayName: item.display_name || clean,
-        type: item.type,
-        boundingBox: bb,
-      } as OsmGeocodeResult;
+        displayName: label || query,
+        type: p.osm_value,
+        source: 'photon' as const,
+        distanceKm: biasCoords ? computeDistanceKm(biasCoords.lat, biasCoords.lon, lat, lon) : undefined,
+      };
     })
-    .filter((x): x is OsmGeocodeResult => x !== null);
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+}
 
-  nominatimCache.set(cacheKey, parsed);
-  return parsed;
+export async function geocodeWithNominatim(
+  query: string,
+  biasCoords?: GeoBiasCoords
+): Promise<OsmGeocodeResult[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+
+  const cacheKey = `${clean.toLowerCase()}@${
+    biasCoords ? `${biasCoords.lat.toFixed(2)},${biasCoords.lon.toFixed(2)}` : 'none'
+  }`;
+  const cached = geocodeCache.get(cacheKey);
+  if (cached) return cached;
+
+  const params = new URLSearchParams({ q: clean });
+  if (biasCoords) {
+    params.set('lat', biasCoords.lat.toFixed(5));
+    params.set('lon', biasCoords.lon.toFixed(5));
+  }
+
+  try {
+    const res = await fetch(`/api/geocode?${params.toString()}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { results?: OsmGeocodeResult[] };
+      if (Array.isArray(data.results)) {
+        const list = data.results.map((item) => ({
+          ...item,
+          distanceKm:
+            typeof item.distanceKm === 'number'
+              ? item.distanceKm
+              : biasCoords
+                ? computeDistanceKm(biasCoords.lat, biasCoords.lon, item.lat, item.lon)
+                : undefined,
+        }));
+        if (list.length > 0) {
+          geocodeCache.set(cacheKey, list);
+          return list;
+        }
+      }
+    }
+  } catch {
+    // Fall back to direct Photon lookup below
+  }
+
+  const fallback = await queryPhotonFallback(clean, biasCoords).catch(() => []);
+  if (fallback.length > 0) {
+    geocodeCache.set(cacheKey, fallback);
+  }
+  return fallback;
+}
+
+export async function reverseGeocodeCoords(lat: number, lon: number): Promise<string> {
+  try {
+    const params = new URLSearchParams({
+      lat: lat.toFixed(6),
+      lon: lon.toFixed(6),
+    });
+    const res = await fetch(`/api/reverse-geocode?${params.toString()}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { displayName?: string };
+      if (data.displayName) return data.displayName;
+    }
+  } catch {
+    // try photon direct reverse fallback
+  }
+
+  try {
+    const res = await fetch(
+      `https://photon.komoot.io/reverse?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        features?: Array<{
+          properties?: {
+            name?: string;
+            street?: string;
+            housenumber?: string;
+            postcode?: string;
+            city?: string;
+            town?: string;
+            village?: string;
+            country?: string;
+          };
+        }>;
+      };
+      const p = data.features?.[0]?.properties;
+      if (p) {
+        const streetLine = [p.street, p.housenumber].filter(Boolean).join(' ');
+        const cityLine = [p.postcode, p.city || p.town || p.village].filter(Boolean).join(' ');
+        const label = Array.from(
+          new Set([p.name, streetLine, cityLine, p.country].filter(Boolean))
+        ).join(', ');
+        if (label) return label;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
 }
 
 export function buildOsmEmbedUrl(lat: number, lon: number, zoomSteps = 16): string {
-  // Approximate degree delta from zoom level (16 ~ street detail, 14 ~ district, 18 ~ building)
   const clampedZoom = Math.max(10, Math.min(18, zoomSteps));
   const deltaLat = 180 / Math.pow(2, clampedZoom - 1) / 3.5;
   const deltaLon = 360 / Math.pow(2, clampedZoom - 1) / 3.5;
@@ -291,6 +436,22 @@ export function buildOsmDirectUrl(lat: number, lon: number, zoom = 16): string {
   )}#map=${Math.max(10, Math.min(19, zoom))}/${lat.toFixed(6)}/${lon.toFixed(6)}`;
 }
 
+export function buildOsmDirectionsUrl(from: GeoBiasCoords, to: GeoBiasCoords): string {
+  return `https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=${from.lat.toFixed(
+    6
+  )}%2C${from.lon.toFixed(6)}%3B${to.lat.toFixed(6)}%2C${to.lon.toFixed(6)}`;
+}
+
 export function buildGoogleMapsDirectUrl(query: string): string {
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query.trim())}`;
+}
+
+export function buildGoogleMapsDirectionsUrl(
+  from: GeoBiasCoords | null,
+  toQuery: string
+): string {
+  if (!from) return buildGoogleMapsDirectUrl(toQuery);
+  return `https://www.google.com/maps/dir/?api=1&origin=${from.lat.toFixed(6)},${from.lon.toFixed(
+    6
+  )}&destination=${encodeURIComponent(toQuery.trim())}`;
 }
