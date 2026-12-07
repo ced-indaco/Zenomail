@@ -85,6 +85,7 @@ interface ComposeModalProps {
   onScheduled?: () => void;
   onAuthExpired: () => void;
   onNotify: (message: string, type?: 'success' | 'error') => void;
+  isMobile?: boolean;
 }
 
 const DEFAULT_WIDTH = 720;
@@ -113,6 +114,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   onScheduled,
   onAuthExpired,
   onNotify,
+  isMobile = false,
 }) => {
   const [to, setTo] = useState('');
   const [cc, setCc] = useState('');
@@ -1070,7 +1072,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   // Draggable Header Mouse Handler
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isExpanded || isMinimized) return;
+    if (isMobile || isExpanded || isMinimized) return;
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
 
@@ -1159,7 +1161,22 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const dockRightPx = 16 + dockIndex * (DOCK_WIDTH + DOCK_GAP);
 
-  const windowInlineStyle: React.CSSProperties = isExpanded
+  const windowInlineStyle: React.CSSProperties = isMobile
+    ? isMinimized
+      ? {
+          bottom: 'calc(64px + env(safe-area-inset-bottom, 0px))',
+          left: 12,
+          right: 12,
+          zIndex: zIndex + 5,
+        }
+      : {
+          top: 0,
+          left: 0,
+          width: '100vw',
+          height: '100dvh',
+          zIndex: zIndex + 15,
+        }
+    : isExpanded
     ? {
         top: 16,
         left: 16,
@@ -1290,7 +1307,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         }
       }}
       className={`fixed flex flex-col overflow-hidden border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
-        isMinimized ? 'rounded-t-xl border-b-0' : 'rounded-xl'
+        isMobile
+          ? isMinimized
+            ? 'rounded-xl'
+            : 'pt-safe pb-safe rounded-none border-0'
+          : isMinimized
+          ? 'rounded-t-xl border-b-0'
+          : 'rounded-xl'
       } ${isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''} ${
         isMinimized && dragOverType !== 'none'
           ? 'ring-2 ring-[#0F6CBD] dark:ring-[#479EF5]'
@@ -1389,7 +1412,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           }}
           className="flex min-w-0 flex-1 items-center gap-2"
         >
-          {!isExpanded && !isMinimized && (
+          {!isMobile && !isExpanded && !isMinimized && (
             <GripHorizontal className="h-4 w-4 shrink-0 text-white/75" />
           )}
           <div className="min-w-0 flex-1">
@@ -1428,7 +1451,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {!isExpanded && !isMinimized && windowPos && (
+          {!isMobile && !isExpanded && !isMinimized && windowPos && (
             <button
               type="button"
               onClick={resetWindowPosition}
@@ -1454,7 +1477,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           >
             <Minus className="h-4 w-4" />
           </button>
-          {!isMinimized && (
+          {!isMobile && !isMinimized && (
             <button
               type="button"
               onClick={() => {
@@ -2119,7 +2142,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
 
         {/* Bottom-right resize handle */}
-        {!isExpanded && (
+        {!isMobile && !isExpanded && (
           <div
             onMouseDown={handleResizeMouseDown}
             title="Trascina per ridimensionare la finestra"

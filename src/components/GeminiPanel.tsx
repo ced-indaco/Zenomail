@@ -61,6 +61,7 @@ interface GeminiMessage {
 
 interface GeminiPanelProps {
   token: string;
+  isMobile?: boolean;
   userName?: string;
   userEmail?: string;
   activeModuleLabel: string;
@@ -194,6 +195,7 @@ const QUICK_PROMPTS = [
 
 export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   token,
+  isMobile = false,
   userName,
   userEmail,
   activeModuleLabel,
@@ -660,7 +662,11 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   return (
     <aside
       aria-label="Chiedi a Zeno"
-      className="flex h-full w-80 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 sm:w-96"
+      className={
+        isMobile
+          ? 'pt-safe pb-safe fixed inset-0 z-50 flex flex-col bg-white dark:bg-slate-900'
+          : 'flex h-full w-80 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 sm:w-96'
+      }
     >
       {/* Header */}
       <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">

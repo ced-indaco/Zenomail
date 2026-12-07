@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlarmClock,
   Archive,
+  ArrowLeft,
   ArrowUpDown,
   BellOff,
   CalendarPlus,
@@ -37,6 +38,7 @@ import {
   MailOpen,
   MapPin,
   Maximize2,
+  Menu,
   MessageCircle,
   MessagesSquare,
   Minimize2,
@@ -189,6 +191,7 @@ import {
 
 interface MailViewProps {
   isActive?: boolean;
+  isMobile?: boolean;
   token: string;
   userEmail: string;
   userName?: string;
@@ -312,6 +315,7 @@ function formatBytes(bytes: number): string {
 
 export const MailView: React.FC<MailViewProps> = ({
   isActive = true,
+  isMobile = false,
   token,
   userEmail,
   userName = '',
@@ -369,6 +373,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const [loadingThread, setLoadingThread] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
+  const [mobileFoldersOpen, setMobileFoldersOpen] = useState(false);
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [showTagMenu, setShowTagMenu] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
@@ -3717,7 +3722,7 @@ export const MailView: React.FC<MailViewProps> = ({
     })();
 
     return (
-      <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-4 sm:p-6' : 'p-4 sm:p-5'}>
+      <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-3 sm:p-6' : 'p-4 sm:p-5'}>
         {mode === 'pane' && (
           <button
             type="button"
@@ -3726,9 +3731,12 @@ export const MailView: React.FC<MailViewProps> = ({
               selectedThreadIdRef.current = null;
               setActiveThread(null);
             }}
-            className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-[#0F6CBD] lg:hidden"
+            className={`mb-3 inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] shadow-2xs dark:border-slate-700 dark:bg-slate-900 dark:text-[#479EF5] ${
+              isMobile ? 'inline-flex' : 'lg:hidden'
+            }`}
           >
-            ← Torna alla lista
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Torna alla lista
           </button>
         )}
 
@@ -4653,13 +4661,124 @@ export const MailView: React.FC<MailViewProps> = ({
     '--zeno-mail-bottom-h': `${bottomHPct}%`,
   } as React.CSSProperties;
 
+  const effectiveReadingLayout: ReadingPaneLayout = isMobile ? 'right' : readingPaneLayout;
+  const selectFolderFromAside = (folderId: string) => {
+    setActiveFolder(folderId);
+    if (isMobile) setMobileFoldersOpen(false);
+  };
+
   return (
     <div
       ref={containerRef}
       style={layoutVars}
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
+      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
     >
-      {/* Outlook Contextual Ribbon */}
+      {/* Mobile Compact Mail Toolbar OR Desktop Contextual Ribbon */}
+      {isMobile ? (
+        <div className="flex shrink-0 flex-col gap-1.5 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileFoldersOpen(true)}
+              className="inline-flex min-h-[40px] min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            >
+              <Menu className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span className="truncate">{activeFolderTitle}</span>
+              {(labelById.get(activeFolder)?.threadsUnread || 0) > 0 && (
+                <span className="rounded bg-[#0F6CBD]/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#0F6CBD] tabular-nums dark:text-[#479EF5]">
+                  {labelById.get(activeFolder)?.threadsUnread}
+                </span>
+              )}
+            </button>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => onChangeMailViewMode('classic')}
+                  className={`rounded px-2 py-1 text-[11px] font-semibold ${
+                    mailViewMode === 'classic'
+                      ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                      : 'text-slate-500 dark:text-slate-300'
+                  }`}
+                >
+                  Classica
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeMailViewMode('gmail');
+                    if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
+                  }}
+                  className={`rounded px-2 py-1 text-[11px] font-semibold ${
+                    mailViewMode === 'gmail'
+                      ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                      : 'text-slate-500 dark:text-slate-300'
+                  }`}
+                >
+                  Gmail
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={refreshAll}
+                disabled={loadingList}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Aggiorna"
+                aria-label="Aggiorna"
+              >
+                <RefreshCw className={`h-4 w-4 ${loadingList ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {targetThreadIds.length > 0 && (
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {checkedIds.length > 0 && (
+                <span className="mr-1 shrink-0 text-[11px] font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+                  {checkedIds.length} sel.
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => requestTrash(targetThreadIds)}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-red-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Elimina
+              </button>
+              <button
+                type="button"
+                onClick={() => requestArchive(targetThreadIds)}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-emerald-700 dark:border-slate-700 dark:bg-slate-800 dark:text-emerald-400"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                Archivia
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const selected = visibleThreads.filter((t) => targetThreadIds.includes(t.id));
+                  if (selected.length > 0) openSnoozePicker(selected);
+                }}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-amber-700 dark:border-slate-700 dark:bg-slate-800 dark:text-amber-400"
+              >
+                <AlarmClock className="h-3.5 w-3.5" />
+                Posticipa
+              </button>
+              <button
+                type="button"
+                onClick={() => requestToggleRead(targetThreadIds, activeAnyUnread)}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {activeAnyUnread ? <MailOpen className="h-3.5 w-3.5" /> : <Mail className="h-3.5 w-3.5" />}
+                {activeAnyUnread ? 'Letto' : 'Da leggere'}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -5104,12 +5223,41 @@ export const MailView: React.FC<MailViewProps> = ({
           </button>
         </div>
       </div>
+      )}
 
       {/* Main 3-Pane Outlook Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Pane 1: Folders Tree + Gruppi */}
-        {!isFoldersCollapsed && (
-        <aside className="zeno-scroll hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]">
+        {/* Pane 1: Folders Tree + Gruppi (Desktop Sidebar OR Mobile Slide-Over Drawer) */}
+        {((!isMobile && !isFoldersCollapsed) || (isMobile && mobileFoldersOpen)) && (
+        <>
+        {isMobile && mobileFoldersOpen && (
+          <div
+            className="fixed inset-0 z-40 bg-slate-950/50 backdrop-blur-xs"
+            onClick={() => setMobileFoldersOpen(false)}
+          />
+        )}
+        <aside
+          className={
+            isMobile
+              ? 'zeno-scroll pt-safe pb-safe fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[85vw] flex-col overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-3 pb-16 shadow-2xl dark:border-slate-800 dark:bg-slate-900'
+              : 'zeno-scroll hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]'
+          }
+        >
+          {isMobile && (
+            <div className="mb-2 flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-800">
+              <span className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Cartelle &amp; Etichette
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileFoldersOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                aria-label="Chiudi cartelle"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
           <div className="mb-3">
             <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Cartelle
@@ -5125,7 +5273,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() => setActiveFolder(f.id)}
+                    onClick={() => selectFolderFromAside(f.id)}
                     {...getFolderDropProps(f.id)}
                     className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
                       isDropHover
@@ -5152,7 +5300,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveFolder(SCHEDULED_FOLDER_ID)}
+                onClick={() => selectFolderFromAside(SCHEDULED_FOLDER_ID)}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
                   activeFolder === SCHEDULED_FOLDER_ID
                     ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
@@ -5172,7 +5320,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveFolder(SNOOZED_FOLDER_ID)}
+                onClick={() => selectFolderFromAside(SNOOZED_FOLDER_ID)}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
                   activeFolder === SNOOZED_FOLDER_ID
                     ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
@@ -5236,7 +5384,7 @@ export const MailView: React.FC<MailViewProps> = ({
             <div className="mt-0.5 space-y-0.5">
               <button
                 type="button"
-                onClick={() => setActiveFolder(GROUP_ALL_ID)}
+                onClick={() => selectFolderFromAside(GROUP_ALL_ID)}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
                   activeFolder === GROUP_ALL_ID
                     ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
@@ -5262,7 +5410,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   <div key={grp.key} className="group/item flex items-center">
                     <button
                       type="button"
-                      onClick={() => setActiveFolder(targetId)}
+                      onClick={() => selectFolderFromAside(targetId)}
                       title={grp.email || grp.name}
                       className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                         active
@@ -5369,7 +5517,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <div key={lbl.id} className="group/item flex items-center">
                       <button
                         type="button"
-                        onClick={() => setActiveFolder(lbl.id)}
+                        onClick={() => selectFolderFromAside(lbl.id)}
                         {...getFolderDropProps(lbl.id)}
                         title={`Tag ${getTagDisplayName(lbl.name)} — trascina qui un'email per taggarla mantenendola in Posta in arrivo`}
                         className={`flex min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
@@ -5490,7 +5638,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <button
                       key={lbl.id}
                       type="button"
-                      onClick={() => setActiveFolder(lbl.id)}
+                      onClick={() => selectFolderFromAside(lbl.id)}
                       {...getFolderDropProps(lbl.id)}
                       title={`${lbl.name} — trascina un'email qui per spostarla`}
                       className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
@@ -5519,10 +5667,11 @@ export const MailView: React.FC<MailViewProps> = ({
             </div>
           </div>
         </aside>
+        </>
         )}
 
         {/* Resizer between Folders & Message List */}
-        {!isFoldersCollapsed && (
+        {!isMobile && !isFoldersCollapsed && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -5539,15 +5688,19 @@ export const MailView: React.FC<MailViewProps> = ({
         <div
           ref={panesContainerRef}
           className={`flex min-h-0 flex-1 overflow-hidden ${
-            readingPaneLayout === 'bottom' ? 'flex-col' : 'flex-row'
+            effectiveReadingLayout === 'bottom' ? 'flex-col' : 'flex-row'
           }`}
         >
           {/* Pane 2: Message List */}
           <section
             className={`flex flex-col overflow-hidden bg-white dark:bg-slate-900 ${
-              readingPaneLayout === 'hidden'
+              isMobile
+                ? selectedThreadId || openedMsgEmail
+                  ? 'hidden'
+                  : 'w-full'
+                : effectiveReadingLayout === 'hidden'
                 ? 'w-full'
-                : readingPaneLayout === 'bottom'
+                : effectiveReadingLayout === 'bottom'
                 ? 'h-[var(--zeno-mail-bottom-h)] w-full shrink-0 border-b border-slate-200 dark:border-slate-800'
                 : selectedThreadId || openedMsgEmail
                 ? 'hidden w-full border-r border-slate-200 dark:border-slate-800 lg:flex lg:w-[var(--zeno-mail-list-w)] lg:shrink-0'
@@ -6126,7 +6279,7 @@ export const MailView: React.FC<MailViewProps> = ({
           </section>
 
           {/* Resizer between List and Reading Pane */}
-          {readingPaneLayout === 'right' && (
+          {!isMobile && effectiveReadingLayout === 'right' && (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -6138,7 +6291,7 @@ export const MailView: React.FC<MailViewProps> = ({
               className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/40 lg:block"
             />
           )}
-          {readingPaneLayout === 'bottom' && (
+          {!isMobile && effectiveReadingLayout === 'bottom' && (
             <div
               role="separator"
               aria-orientation="horizontal"
@@ -6152,11 +6305,17 @@ export const MailView: React.FC<MailViewProps> = ({
           )}
 
           {/* Pane 3: Reading Pane */}
-          {readingPaneLayout !== 'hidden' && (
+          {effectiveReadingLayout !== 'hidden' && (
             <section
               ref={readingPaneRef}
               className={`zeno-scroll flex-1 overflow-y-auto bg-[#F5F7FA] dark:bg-[#0B1120] ${
-                selectedThreadId || openedMsgEmail ? 'block' : 'hidden lg:block'
+                isMobile
+                  ? selectedThreadId || openedMsgEmail
+                    ? 'block w-full pb-20'
+                    : 'hidden'
+                  : selectedThreadId || openedMsgEmail
+                  ? 'block'
+                  : 'hidden lg:block'
               }`}
             >
               {openedMsgEmail ? (
@@ -7549,6 +7708,57 @@ export const MailView: React.FC<MailViewProps> = ({
           onWorkspaceMutated?.();
         }}
       />
+      {/* Smartphone Floating Compose Button & Reader Bottom Quick Reply Bar */}
+      {isMobile && !selectedThreadId && !openedMsgEmail && (
+        <button
+          type="button"
+          onClick={() =>
+            onOpenCompose({
+              mode: 'new',
+              to: '',
+              subject: '',
+            })
+          }
+          className="fixed right-4 z-20 inline-flex h-12 items-center gap-2 rounded-2xl bg-[#0F6CBD] px-4 text-xs font-bold text-white shadow-xl transition-transform active:scale-95"
+          style={{ bottom: 'calc(70px + env(safe-area-inset-bottom, 0px))' }}
+          title="Nuova email"
+        >
+          <PenSquare className="h-4 w-4" />
+          <span>Nuova email</span>
+        </button>
+      )}
+
+      {isMobile && selectedThreadId && activeMessage && (
+        <div
+          className="fixed inset-x-0 z-20 flex items-center justify-around border-t border-slate-200 bg-white/95 px-2 py-1.5 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95"
+          style={{ bottom: 'calc(58px + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <button
+            type="button"
+            onClick={() => buildReplyCompose('reply', activeMessage)}
+            className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]"
+          >
+            <Reply className="h-4 w-4" />
+            Rispondi
+          </button>
+          <button
+            type="button"
+            onClick={() => buildReplyCompose('replyAll', activeMessage)}
+            className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            <ReplyAll className="h-4 w-4" />
+            Tutti
+          </button>
+          <button
+            type="button"
+            onClick={() => buildReplyCompose('forward', activeMessage)}
+            className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            <Forward className="h-4 w-4" />
+            Inoltra
+          </button>
+        </div>
+      )}
     </div>
   );
 };

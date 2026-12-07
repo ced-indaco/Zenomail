@@ -1,25 +1,43 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  ArrowLeft,
   Bell,
   BellOff,
   CalendarCheck,
+  CalendarDays,
   CalendarOff,
   Check,
+  CheckSquare,
   ChevronDown,
   Clock,
   Eye,
+  FileSpreadsheet,
+  FileText,
+  Filter,
+  FolderOpen,
+  HardDrive,
+  LayoutGrid,
   LogOut,
+  Mail,
+  MessageCircle,
+  MessageSquare,
+  Monitor,
   Palette,
   RefreshCw,
   Search,
   Settings,
   ShieldCheck,
+  Smartphone,
   Sparkles,
+  StickyNote,
   Terminal,
   Type,
+  Users,
+  Video,
   X,
 } from 'lucide-react';
+import { DeviceModePreference, useDeviceMode } from './lib/deviceMode';
 import {
   applyThemeToDocument,
   getThemeById,
@@ -171,6 +189,16 @@ export default function App() {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [presenceMenuOpen, setPresenceMenuOpen] = useState(false);
+
+  const {
+    preference: deviceModePref,
+    setPreference: setDeviceModePref,
+    detectedType: detectedDeviceType,
+    isMobile,
+  } = useDeviceMode();
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [mobileThemeModalOpen, setMobileThemeModalOpen] = useState(false);
 
   // Zeno Presence state ("manualBusy" always resets on logout)
   const [manualBusy, setManualBusy] = useState(false);
@@ -1302,63 +1330,182 @@ export default function App() {
   const userEmail = user?.email || '';
   const ownPresenceMeta = PRESENCE_META[ownPresenceStatus];
 
-  return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
-      {/* Top Outlook Header Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white">
-        {/* Zone 1: Uploaded Zeno Brand Logo */}
-        <div className="flex items-center whitespace-nowrap shrink-0">
-          <img
-            src="/assets/aistudio/Zeno_Mail_d5c66c2d.png"
-            alt="Zeno"
-            className="h-7 w-auto object-contain dark:hidden"
-          />
-          <img
-            src="/assets/aistudio/ZenoFavicon1_9e0c0ab3.png"
-            alt="Zeno"
-            className="hidden h-7 w-auto rounded object-contain dark:block"
-          />
-        </div>
+  const allNavItems = [...primaryNavItems, ...toolNavItems];
+  const activeNavMeta = allNavItems.find((item) => item.id === activeModule);
+  const isMobilePrimaryTab =
+    activeModule === 'mail' ||
+    activeModule === 'calendar' ||
+    activeModule === 'chat' ||
+    activeModule === 'tasks';
 
-        {/* Zone 2: Global Search Bar */}
-        <form onSubmit={handleSearchSubmit} className="relative hidden max-w-md flex-1 sm:block">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchDraft}
-            onChange={(e) => setSearchDraft(e.target.value)}
-            placeholder="Cerca email, mittenti o allegati (es. from:nome has:attachment)..."
-            className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
-          />
-          {searchDraft && (
+  const getMobileModuleIcon = (id: ActiveModule, cls = 'h-5 w-5') => {
+    switch (id) {
+      case 'mail':
+        return <Mail className={cls} />;
+      case 'calendar':
+        return <CalendarDays className={cls} />;
+      case 'contacts':
+        return <Users className={cls} />;
+      case 'groups':
+        return <Users className={cls} />;
+      case 'tasks':
+        return <CheckSquare className={cls} />;
+      case 'drive':
+        return <HardDrive className={cls} />;
+      case 'sheets':
+        return <FileSpreadsheet className={cls} />;
+      case 'docs':
+        return <FileText className={cls} />;
+      case 'notes':
+        return <StickyNote className={cls} />;
+      case 'chat':
+        return <MessageSquare className={cls} />;
+      case 'meet':
+        return <Video className={cls} />;
+      case 'rules':
+        return <Filter className={cls} />;
+      case 'gemini':
+        return <Sparkles className={cls} />;
+      case 'pst':
+        return <FolderOpen className={cls} />;
+      case 'whatsapp':
+        return <MessageCircle className={cls} />;
+    }
+  };
+
+  return (
+    <div
+      className={`flex flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 ${
+        isMobile ? 'h-dvh-screen' : 'h-screen'
+      }`}
+    >
+      {/* Top Header Bar (Adapts automatically between Smartphone & Desktop) */}
+      <header
+        className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white ${
+          isMobile ? 'pt-safe min-h-13 gap-2 px-3' : 'h-12 gap-6 px-4'
+        }`}
+      >
+        {isMobile && mobileSearchOpen ? (
+          <form
+            onSubmit={(e) => {
+              handleSearchSubmit(e);
+              setMobileSearchOpen(false);
+            }}
+            className="flex w-full items-center gap-2 py-1"
+          >
             <button
               type="button"
-              onClick={() => {
-                setSearchDraft('');
-                setSearchQuery('');
-              }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-              aria-label="Pulisci ricerca"
+              onClick={() => setMobileSearchOpen(false)}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              aria-label="Chiudi ricerca"
             >
-              <X className="h-3.5 w-3.5" />
+              <ArrowLeft className="h-4 w-4" />
             </button>
-          )}
-        </form>
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                autoFocus
+                value={searchDraft}
+                onChange={(e) => setSearchDraft(e.target.value)}
+                placeholder="Cerca email, mittenti, allegati..."
+                className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
+              />
+              {searchDraft && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchDraft('');
+                    setSearchQuery('');
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  aria-label="Pulisci ricerca"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </form>
+        ) : (
+          <>
+            {/* Zone 1: Uploaded Zeno Brand Logo */}
+            <div className="flex min-w-0 items-center gap-2 whitespace-nowrap shrink-0">
+              <img
+                src="/assets/aistudio/Zeno_Mail_d5c66c2d.png"
+                alt="Zeno"
+                className={`${isMobile ? 'h-6' : 'h-7'} w-auto object-contain dark:hidden`}
+              />
+              <img
+                src="/assets/aistudio/ZenoFavicon1_9e0c0ab3.png"
+                alt="Zeno"
+                className={`hidden ${isMobile ? 'h-6' : 'h-7'} w-auto rounded object-contain dark:block`}
+              />
+              {isMobile && activeNavMeta && (
+                <span className="truncate font-display text-sm font-bold text-slate-800 dark:text-slate-100">
+                  {activeNavMeta.label}
+                </span>
+              )}
+            </div>
 
-        {/* Zone 3: Gemini + MyDay + PWA Install + Account */}
-        <div className="flex items-center gap-2.5 shrink-0">
+            {/* Zone 2: Global Search Bar (Desktop inline, Mobile button trigger) */}
+            {!isMobile && (
+              <form onSubmit={handleSearchSubmit} className="relative hidden max-w-md flex-1 sm:block">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchDraft}
+                  onChange={(e) => setSearchDraft(e.target.value)}
+                  placeholder="Cerca email, mittenti o allegati (es. from:nome has:attachment)..."
+                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
+                />
+                {searchDraft && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchDraft('');
+                      setSearchQuery('');
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    aria-label="Pulisci ricerca"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </form>
+            )}
+
+            {/* Zone 3: Mobile Search + Gemini + MyDay + PWA Install + Account */}
+            <div className={`flex items-center shrink-0 ${isMobile ? 'gap-1.5' : 'gap-2.5'}`}>
+              {isMobile && (
+                <button
+                  type="button"
+                  onClick={() => setMobileSearchOpen(true)}
+                  className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors ${
+                    searchQuery
+                      ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  }`}
+                  title="Cerca nelle email"
+                  aria-label="Cerca nelle email"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
+              )}
           <button
             type="button"
             onClick={handleToggleMyDay}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+              isMobile ? 'h-10 w-10 justify-center p-0' : 'px-2.5 py-1.5'
+            } ${
               myDayOpen
                 ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
             }`}
-            title="Mostra o nascondi la barra laterale La mia giornata (impegni e attività di oggi)"
+            title="Mostra o nascondi La mia giornata (impegni e attività di oggi)"
+            aria-label="La mia giornata"
           >
-            <CalendarCheck className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span className="hidden md:inline">La mia giornata</span>
+            <CalendarCheck className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+            {!isMobile && <span className="hidden md:inline">La mia giornata</span>}
           </button>
 
           <button
@@ -1370,18 +1517,21 @@ export default function App() {
                 return next;
               });
             }}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+              isMobile ? 'h-10 w-10 justify-center p-0' : 'px-2.5 py-1.5'
+            } ${
               geminiOpen
                 ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
             }`}
             title="Parla o scrivi a Zeno per cercare nelle tue email"
+            aria-label="Chiedi a Zeno"
           >
-            <Sparkles className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span className="hidden sm:inline">Chiedi a Zeno</span>
+            <Sparkles className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+            {!isMobile && <span className="hidden sm:inline">Chiedi a Zeno</span>}
           </button>
 
-          {isNotificationSupported() && (
+          {!isMobile && isNotificationSupported() && (
             <button
               type="button"
               onClick={async () => {
@@ -1405,7 +1555,6 @@ export default function App() {
                   playNotificationChime();
                   notify('Notifiche desktop Windows/macOS attivate.', 'success');
                 } else {
-                  // Enable in-app chime + banner + badge counter so alerts still work everywhere
                   setInAppAlertsEnabled(true);
                   setDesktopNotifOn(true);
                   playNotificationChime();
@@ -1449,7 +1598,7 @@ export default function App() {
             </button>
           )}
 
-          <PWAInstallButton compact />
+          {!isMobile && <PWAInstallButton compact />}
 
           {/* Live Zeno Presence Selector */}
           <div className="relative">
@@ -1591,10 +1740,54 @@ export default function App() {
             </button>
 
             {profileMenuOpen && (
-              <div className="absolute right-0 top-10 z-50 w-64 rounded-xl border border-slate-200 bg-white p-3 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+              <div className="absolute right-0 top-11 z-50 w-72 rounded-xl border border-slate-200 bg-white p-3 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
                 <p className="truncate text-sm font-semibold">{userName}</p>
                 <p className="truncate text-xs text-slate-500 dark:text-slate-400">{userEmail}</p>
-                <div className="mt-3 border-t border-slate-100 pt-2 dark:border-slate-800">
+
+                {/* Automatic / Manual Device Mode Selector */}
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">
+                      Vista dispositivo
+                    </span>
+                    <span className="text-slate-400">
+                      Rilevato: {detectedDeviceType === 'mobile' ? 'Smartphone' : 'Desktop'}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-md bg-slate-200/70 p-0.5 dark:bg-slate-800">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 'mobile', label: 'Telefono' },
+                        { id: 'desktop', label: 'PC' },
+                      ] as { id: DeviceModePreference; label: string }[]
+                    ).map((opt) => {
+                      const selected = deviceModePref === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setDeviceModePref(opt.id);
+                            setMobileMoreOpen(false);
+                            setMobileSearchOpen(false);
+                          }}
+                          className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                            selected
+                              ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                          }`}
+                        >
+                          {opt.id === 'mobile' && <Smartphone className="h-3 w-3" />}
+                          {opt.id === 'desktop' && <Monitor className="h-3 w-3" />}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="mt-2.5 border-t border-slate-100 pt-2 dark:border-slate-800">
                   <button
                     type="button"
                     onClick={() => {
@@ -1620,14 +1813,17 @@ export default function App() {
             )}
           </div>
         </div>
+          </>
+        )}
       </header>
 
-      {/* Body: Left Outlook App Rail + Active Module */}
+      {/* Body: Left Outlook App Rail (Desktop) + Active Module */}
       <div
         className="flex min-h-0 flex-1 overflow-hidden"
         style={{ '--zeno-nav-w': `${preferences.paneWidths.navWidthPx}px` } as React.CSSProperties}
       >
-        {/* Left Text Navigation Column */}
+        {/* Left Text Navigation Column (Desktop only) */}
+        {!isMobile && (
         <nav
           aria-label="Moduli Workspace"
           className="flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
@@ -1920,20 +2116,28 @@ export default function App() {
             </button>
           </div>
         </nav>
+        )}
 
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          onMouseDown={handleNavResizeMouseDown}
-          title="Trascina per ridimensionare la barra moduli"
-          className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/35 sm:block"
-        />
+        {!isMobile && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            onMouseDown={handleNavResizeMouseDown}
+            title="Trascina per ridimensionare la barra moduli"
+            className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/35 sm:block"
+          />
+        )}
 
         {/* Active Module Viewport */}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <main
+          className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
+            isMobile ? 'pb-[calc(58px+env(safe-area-inset-bottom,0px))]' : ''
+          }`}
+        >
           <div className={activeModule === 'mail' ? 'flex-1 min-h-0 w-full' : 'hidden'}>
             <MailView
               isActive={activeModule === 'mail'}
+              isMobile={isMobile}
               token={token}
               userEmail={userEmail}
               userName={userName}
@@ -2252,6 +2456,7 @@ export default function App() {
         {myDayOpen && (
           <MyDayPanel
             token={token}
+            isMobile={isMobile}
             onClose={() => {
               setMyDayOpen(false);
               try {
@@ -2260,8 +2465,14 @@ export default function App() {
                 // ignore
               }
             }}
-            onOpenCalendar={() => setActiveModule('calendar')}
-            onOpenTasks={() => setActiveModule('tasks')}
+            onOpenCalendar={() => {
+              setActiveModule('calendar');
+              if (isMobile) setMyDayOpen(false);
+            }}
+            onOpenTasks={() => {
+              setActiveModule('tasks');
+              if (isMobile) setMyDayOpen(false);
+            }}
             onScheduleFromEmail={(summary, description, attendees, extra) => {
               setDraftEventFromMail({
                 summary,
@@ -2270,6 +2481,7 @@ export default function App() {
                 ...(extra || {}),
               });
               setActiveModule('calendar');
+              if (isMobile) setMyDayOpen(false);
             }}
             onMeetCallStarted={() => setManualMeetCallUntilMs(Date.now() + 45 * 60_000)}
             onAuthExpired={handleAuthExpired}
@@ -2280,6 +2492,7 @@ export default function App() {
         {geminiOpen && (
           <GeminiPanel
             token={token}
+            isMobile={isMobile}
             userName={userName}
             userEmail={userEmail}
             activeModuleLabel={
@@ -2327,6 +2540,7 @@ export default function App() {
             <ComposeModal
               key={session.id}
               open={true}
+              isMobile={isMobile}
               initial={session.initial}
               token={token}
               userEmail={userEmail}
@@ -2443,12 +2657,268 @@ export default function App() {
         </div>
       )}
 
+      {/* Mobile Bottom Navigation Bar */}
+      {isMobile && (
+        <nav
+          aria-label="Navigazione Smartphone"
+          className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95"
+        >
+          <div className="grid h-[58px] grid-cols-5 items-center">
+            {[
+              { id: 'mail' as ActiveModule, label: 'Posta', icon: Mail, badge: unreadCount },
+              { id: 'calendar' as ActiveModule, label: 'Calendar', icon: CalendarDays, badge: 0 },
+              { id: 'chat' as ActiveModule, label: 'Chat', icon: MessageSquare, badge: chatUnreadCount },
+              { id: 'tasks' as ActiveModule, label: 'Attività', icon: CheckSquare, badge: 0 },
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const active = activeModule === tab.id && !mobileMoreOpen;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    setActiveModule(tab.id);
+                  }}
+                  className={`relative flex h-full flex-col items-center justify-center gap-0.5 text-[10px] transition-colors ${
+                    active
+                      ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                      : 'font-medium text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <div className="relative">
+                    <Icon className="h-5 w-5" />
+                    {tab.badge > 0 && (
+                      <span className="absolute -right-2.5 -top-1 rounded-full bg-[#0F6CBD] px-1 font-mono text-[9px] font-bold leading-tight text-white tabular-nums">
+                        {tab.badge > 99 ? '99+' : tab.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className="truncate">{tab.label}</span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => setMobileMoreOpen((v) => !v)}
+              className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] transition-colors ${
+                mobileMoreOpen || !isMobilePrimaryTab
+                  ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                  : 'font-medium text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <LayoutGrid className="h-5 w-5" />
+              <span className="truncate">Altro</span>
+            </button>
+          </div>
+        </nav>
+      )}
+
+      {/* Mobile "Altro" Workspace App Launcher Sheet */}
+      {isMobile && mobileMoreOpen && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileMoreOpen(false);
+          }}
+        >
+          <div className="pb-safe max-h-[82vh] overflow-y-auto rounded-t-3xl border-t border-slate-200 bg-white px-4 pb-6 pt-3 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-slate-300 dark:bg-slate-700" />
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Tutti i moduli Zeno Workspace
+              </h2>
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Chiudi menu moduli"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {allNavItems
+                .filter(
+                  (item) =>
+                    item.id !== 'mail' &&
+                    item.id !== 'calendar' &&
+                    item.id !== 'chat' &&
+                    item.id !== 'tasks'
+                )
+                .map((item) => {
+                  const active = activeModule === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveModule(item.id);
+                        setMobileMoreOpen(false);
+                        if (item.id === 'gemini') setGeminiOpen(false);
+                      }}
+                      className={`flex min-h-[72px] flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-center text-xs transition-colors ${
+                        active
+                          ? 'border-[#0F6CBD] bg-sky-50 font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                          : 'border-slate-200 bg-slate-50/80 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-200'
+                      }`}
+                    >
+                      {getMobileModuleIcon(item.id, 'h-5 w-5')}
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+            </div>
+
+            <div className="mt-4 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    setMobileThemeModalOpen(true);
+                  }}
+                  className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Palette className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Temi & Font
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    setSettingsFocusSection('general');
+                    setSettingsOpen(true);
+                  }}
+                  className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Settings className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Impostazioni
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <PWAInstallButton compact={false} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Themes & Fonts Sheet */}
+      {isMobile && mobileThemeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileThemeModalOpen(false);
+          }}
+        >
+          <div className="pb-safe flex max-h-[82vh] flex-col overflow-hidden rounded-t-3xl border-t border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Temi, Colori & Font
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMobileThemeModalOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center border-b border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950">
+              <button
+                type="button"
+                onClick={() => setAppearanceTab('theme')}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold ${
+                  appearanceTab === 'theme'
+                    ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-800 dark:text-[#479EF5]'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <Palette className="h-3.5 w-3.5" />
+                Colori ({ZENO_THEMES.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAppearanceTab('font')}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold ${
+                  appearanceTab === 'font'
+                    ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-800 dark:text-[#479EF5]'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <Type className="h-3.5 w-3.5" />
+                Font ({ZENO_FONTS.length})
+              </button>
+            </div>
+            <div className="zeno-scroll flex-1 space-y-1 overflow-y-auto p-3">
+              {appearanceTab === 'theme'
+                ? ZENO_THEMES.map((t) => {
+                    const active = preferences.themeId === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          updatePreferences({ themeId: t.id });
+                          setMobileThemeModalOpen(false);
+                        }}
+                        className={`flex min-h-[44px] w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs ${
+                          active
+                            ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 truncate">
+                          <span
+                            className="h-4 w-4 shrink-0 rounded-full border border-slate-300/80"
+                            style={{ backgroundColor: t.accent }}
+                          />
+                          <span className="truncate">{t.name}</span>
+                        </span>
+                        {active && <Check className="h-4 w-4 shrink-0" />}
+                      </button>
+                    );
+                  })
+                : ZENO_FONTS.map((f) => {
+                    const active = preferences.fontId === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          updatePreferences({ fontId: f.id });
+                          setMobileThemeModalOpen(false);
+                        }}
+                        className={`flex min-h-[44px] w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs ${
+                          active
+                            ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span
+                          className="truncate"
+                          style={f.cssFamily ? { fontFamily: f.cssFamily } : undefined}
+                        >
+                          {f.name}
+                        </span>
+                        {active && <Check className="h-4 w-4 shrink-0" />}
+                      </button>
+                    );
+                  })}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Toast Notification */}
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
-            toast.type === 'error' ? 'bg-red-600' : 'bg-slate-900 dark:bg-[#0F6CBD]'
-          }`}
+          className={`fixed z-50 rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
+            isMobile ? 'bottom-20 left-4 right-4 text-center' : 'bottom-4 right-4'
+          } ${toast.type === 'error' ? 'bg-red-600' : 'bg-slate-900 dark:bg-[#0F6CBD]'}`}
         >
           {toast.message}
         </div>

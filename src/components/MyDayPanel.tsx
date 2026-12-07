@@ -27,6 +27,7 @@ import { parseDraggedMail, ZENO_MAIL_MIME } from '../lib/zenoDragDrop';
 
 interface MyDayPanelProps {
   token: string;
+  isMobile?: boolean;
   onClose: () => void;
   onOpenCalendar: () => void;
   onOpenTasks: () => void;
@@ -61,6 +62,7 @@ function formatEventTimeRange(ev: WorkspaceEvent): string {
 
 export const MyDayPanel: React.FC<MyDayPanelProps> = ({
   token,
+  isMobile = false,
   onClose,
   onOpenCalendar,
   onOpenTasks,
@@ -263,7 +265,13 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
   const nowMs = Date.now();
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <aside
+      className={
+        isMobile
+          ? 'pt-safe pb-safe fixed inset-0 z-50 flex flex-col bg-white dark:bg-slate-900'
+          : 'flex h-full w-80 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+      }
+    >
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-3.5 py-2.5 dark:border-slate-800">
         <div className="min-w-0">

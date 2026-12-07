@@ -36,6 +36,25 @@
   }
 }
 
+/* Mobile safe-area & dynamic viewport height helpers */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.h-dvh-screen {
+  height: 100vh;
+}
+
+@supports (height: 100dvh) {
+  .h-dvh-screen {
+    height: 100dvh;
+  }
+}
+
 /* Official Google Sign-In Material Button styling */
 .gsi-material-button {
   -moz-user-select: none;
