@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import {
+  AlertTriangle,
   Bold,
   Check,
   Clock,
   GripHorizontal,
   HardDrive,
+  Hourglass,
   ImagePlus,
   Italic,
   Link2,
@@ -35,6 +37,11 @@ import {
 } from '../lib/gmailApi';
 import { sanitizeEmailHtmlWithImages } from '../lib/emailImages';
 import { addScheduledSend } from '../lib/scheduledSend';
+import {
+  detectForgottenAttachment,
+  getFollowUpPresets,
+  saveFollowUp,
+} from '../lib/followUpService';
 import { askGeminiAssist } from '../lib/geminiClient';
 import {
   downloadDriveFileAsBlob,
@@ -83,6 +90,7 @@ interface ComposeModalProps {
   onSent: () => void;
   onDraftChanged?: () => void;
   onScheduled?: () => void;
+  onFollowUpChanged?: () => void;
   onAuthExpired: () => void;
   onNotify: (message: string, type?: 'success' | 'error') => void;
   isMobile?: boolean;
@@ -112,6 +120,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   onSent,
   onDraftChanged,
   onScheduled,
+  onFollowUpChanged,
   onAuthExpired,
   onNotify,
   isMobile = false,
@@ -170,6 +179,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [scheduleTime, setScheduleTime] = useState('08:30');
   const [scheduling, setScheduling] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [followUpEnabled, setFollowUpEnabled] = useState(false);
+  const [followUpDays, setFollowUpDays] = useState<number>(3);
+  const [missingAttachmentWarning, setMissingAttachmentWarning] = useState<{
+    phrase: string;
+    pendingAction: 'send' | 'schedule';
+  } | null>(null);
 
   const editorRef = useRef<HTMLDivElement>(null);
   const subjectInputRef = useRef<HTMLInputElement>(null);
@@ -208,6 +223,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (attachments.length > 0 && missingAttachmentWarning) {
+      setMissingAttachmentWarning(null);
+    }
+  }, [attachments.length, missingAttachmentWarning]);
 
   useEffect(() => {
     if (!emojiPickerOpen) return;
@@ -892,8 +913,33 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setBodyVersion((v) => v + 1);
   };
 
-  const handleSendNow = async () => {
+  const extractUserWrittenText = useCallback((): string => {
+    const editor = editorRef.current;
+    if (!editor) return '';
+    const clone = editor.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('[data-zeno-quote="1"], [data-zeno-sig="1"]').forEach((el) => el.remove());
+    return (clone.innerText || clone.textContent || '').trim();
+  }, []);
+
+  const handleSendNow = async (skipAttachmentCheck = false) => {
     if (!to.trim() || submitting) return;
+
+    if (!skipAttachmentCheck) {
+      const check = detectForgottenAttachment(
+        subject,
+        extractUserWrittenText(),
+        attachments.length
+      );
+      if (check.detected) {
+        setMissingAttachmentWarning({
+          phrase: check.matchedPhrase,
+          pendingAction: 'send',
+        });
+        return;
+      }
+    }
+    setMissingAttachmentWarning(null);
+
     if (autoSaveTimerRef.current) {
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
@@ -903,14 +949,44 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     try {
       // Wait for any in-flight auto-save before sending so draftId is up-to-date
       await draftSaveChainRef.current;
-      await sendEmail(token, payload);
+      const sentRes = await sendEmail(token, payload);
       closedOrSentRef.current = true;
       const draftToDelete = activeDraftIdRef.current;
       if (draftToDelete) {
         await deleteDraft(token, draftToDelete).catch(() => {});
         onDraftChanged?.();
       }
-      onNotify('Email inviata tramite Google Workspace.', 'success');
+      if (followUpEnabled && sentRes?.threadId) {
+        const preset =
+          getFollowUpPresets().find((p) => p.days === followUpDays) ||
+          getFollowUpPresets()[2];
+        const remindAt = preset
+          ? preset.remindAt
+          : Date.now() + followUpDays * 24 * 60 * 60 * 1000;
+        const snippetText = extractUserWrittenText().replace(/\s+/g, ' ').slice(0, 140);
+        saveFollowUp(userEmail || 'default', {
+          id: `fup-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          userEmail: (userEmail || 'default').trim().toLowerCase(),
+          threadId: sentRes.threadId,
+          sentMessageId: sentRes.id,
+          to: payload.to,
+          subject: payload.subject || '(senza oggetto)',
+          snippet: snippetText,
+          sentAt: Date.now(),
+          remindAt,
+          status: 'waiting',
+          createdAt: Date.now(),
+        });
+        onFollowUpChanged?.();
+        onNotify(
+          `Email inviata · Follow-up attivo (promemoria tra ${followUpDays} ${
+            followUpDays === 1 ? 'giorno' : 'giorni'
+          }).`,
+          'success'
+        );
+      } else {
+        onNotify('Email inviata tramite Google Workspace.', 'success');
+      }
       onSent();
       onClose();
     } catch (err) {
@@ -1013,7 +1089,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     return day === 1 ? 7 : (8 - day) % 7 || 7;
   };
 
-  const handleScheduleSend = async () => {
+  const handleScheduleSend = async (skipAttachmentCheck = false) => {
     if (!to.trim()) {
       onNotify('Inserisci almeno un destinatario.', 'error');
       return;
@@ -1028,6 +1104,22 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       onNotify('Scegli data e ora future (almeno tra 1 minuto).', 'error');
       return;
     }
+
+    if (!skipAttachmentCheck) {
+      const check = detectForgottenAttachment(
+        subject,
+        extractUserWrittenText(),
+        attachments.length
+      );
+      if (check.detected) {
+        setMissingAttachmentWarning({
+          phrase: check.matchedPhrase,
+          pendingAction: 'schedule',
+        });
+        return;
+      }
+    }
+    setMissingAttachmentWarning(null);
 
     const payload = buildCurrentPayload();
     setScheduling(true);
@@ -1591,6 +1683,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <Sparkles className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
               <span className="hidden md:inline">Gemini</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setFollowUpEnabled((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                followUpEnabled
+                  ? 'border-amber-500 bg-amber-50 text-amber-800 dark:border-amber-500/70 dark:bg-amber-950/50 dark:text-amber-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title="Monitora risposta: avvisa se il destinatario non risponde entro i giorni scelti"
+            >
+              <Hourglass
+                className={`h-3.5 w-3.5 ${
+                  followUpEnabled ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-300'
+                }`}
+              />
+              <span className="hidden sm:inline">
+                {followUpEnabled ? `Follow-up (${followUpDays}g)` : 'Follow-up'}
+              </span>
+            </button>
             <input
               ref={fileInputRef}
               type="file"
@@ -1761,10 +1872,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   onChange={(e) => setScheduleTime(e.target.value)}
                   className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
-                <button
+              <button
                   type="button"
                   disabled={scheduling}
-                  onClick={handleScheduleSend}
+                  onClick={() => void handleScheduleSend()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
                 >
                   {scheduling && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -1775,6 +1886,126 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
               Il messaggio viene salvato in Bozze Gmail e inviato automaticamente all’ora scelta.
             </p>
+          </div>
+        )}
+
+        {/* Follow-up Reminder Bar */}
+        {followUpEnabled && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/80 px-4 py-2 dark:border-amber-900/60 dark:bg-amber-950/30">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
+              <Hourglass className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="font-semibold">Avvisami se non risponde entro:</span>
+              <div className="flex flex-wrap items-center gap-1">
+                {getFollowUpPresets().map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setFollowUpDays(preset.days)}
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                      followUpDays === preset.days
+                        ? 'border-amber-600 bg-amber-600 text-white'
+                        : 'border-amber-200 bg-white text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950'
+                    }`}
+                  >
+                    {preset.shortLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFollowUpEnabled(false)}
+              className="text-[11px] font-medium text-amber-800 hover:underline dark:text-amber-300"
+            >
+              Disattiva
+            </button>
+          </div>
+        )}
+
+        {/* Forgotten Attachment Guard Banner */}
+        {missingAttachmentWarning && (
+          <div
+            role="alert"
+            className="border-b border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-800 dark:bg-amber-950/60"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  Hai menzionato «{missingAttachmentWarning.phrase}», ma non risultano file allegati.
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  Vuoi allegare un documento prima di procedere?
+                </p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMissingAttachmentWarning(null);
+                      fileInputRef.current?.click();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Allega file
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setMissingAttachmentWarning(null);
+                      setDrivePickerOpen(true);
+                      if (driveFiles.length === 0) {
+                        setLoadingDrive(true);
+                        try {
+                          const res = await listDriveFiles(token, '', 'all');
+                          setDriveFiles(
+                            res.files.filter(
+                              (f) => f.mimeType !== 'application/vnd.google-apps.folder'
+                            )
+                          );
+                        } catch (err) {
+                          if (err instanceof WorkspaceAuthError) onAuthExpired();
+                          else onNotify('Impossibile leggere Google Drive.', 'error');
+                        } finally {
+                          setLoadingDrive(false);
+                        }
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    <HardDrive className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    Allega da Drive
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const action = missingAttachmentWarning.pendingAction;
+                      setMissingAttachmentWarning(null);
+                      if (action === 'schedule') {
+                        void handleScheduleSend(true);
+                      } else {
+                        void handleSendNow(true);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-300 dark:hover:bg-amber-950"
+                  >
+                    {missingAttachmentWarning.pendingAction === 'schedule'
+                      ? 'Programma comunque'
+                      : 'Invia comunque'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMissingAttachmentWarning(null);
+                      editorRef.current?.focus();
+                    }}
+                    className="ml-auto text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    Torna a scrivere
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         )}
 

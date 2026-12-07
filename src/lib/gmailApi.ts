@@ -1511,10 +1511,13 @@ function toStandardBase64(str: string): string {
   return btoa(binary);
 }
 
-export async function sendEmail(token: string, payload: ComposePayload): Promise<void> {
+export async function sendEmail(
+  token: string,
+  payload: ComposePayload
+): Promise<{ id: string; threadId?: string }> {
   const mime = buildMimeMessage(payload);
   const raw = encodeBase64Url(mime);
-  await gmailFetch(token, '/messages/send', {
+  return gmailFetch<{ id: string; threadId?: string }>(token, '/messages/send', {
     method: 'POST',
     body: JSON.stringify({
       raw,
@@ -1588,9 +1591,12 @@ export async function findDraftIdByMessageId(
   return threadMatchFallback;
 }
 
-export async function sendDraft(token: string, draftId: string): Promise<void> {
+export async function sendDraft(
+  token: string,
+  draftId: string
+): Promise<{ id: string; threadId?: string }> {
   cachedLabelsByToken = null;
-  await gmailFetch(token, '/drafts/send', {
+  return gmailFetch<{ id: string; threadId?: string }>(token, '/drafts/send', {
     method: 'POST',
     body: JSON.stringify({ id: draftId }),
   });
