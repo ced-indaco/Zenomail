@@ -161,6 +161,8 @@ function renderSourceIcon(kind: ZenoSourceKind) {
       return <MessageSquare className={cls} />;
     case 'rules':
       return <Filter className={cls} />;
+    case 'gemini':
+      return <Sparkles className={cls} />;
   }
 }
 

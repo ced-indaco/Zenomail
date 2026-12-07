@@ -57,6 +57,18 @@ export interface ZenoChatTurn {
   text: string;
 }
 
+export type GeminiStudioModel = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+
+export interface GeminiStudioAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  textContent?: string;
+  base64Data?: string;
+  sizeLabel?: string;
+  source?: 'local' | 'drive';
+}
+
 export type ZenoWorkspaceModuleId =
   | 'mail'
   | 'calendar'
@@ -68,7 +80,8 @@ export type ZenoWorkspaceModuleId =
   | 'docs'
   | 'notes'
   | 'chat'
-  | 'rules';
+  | 'rules'
+  | 'gemini';
 
 export type ZenoSourceKind = ZenoWorkspaceModuleId;
 
@@ -120,6 +133,7 @@ export const ZENO_MODULE_LABELS: Record<ZenoWorkspaceModuleId, string> = {
   notes: 'Note',
   chat: 'Chat',
   rules: 'Regole & Tag',
+  gemini: 'Gemini',
 };
 
 const SYSTEM_INSTRUCTIONS: Record<GeminiAssistTask, string> = {
@@ -533,6 +547,8 @@ export async function askZenoMailbox(
     userEmail?: string;
     activeModuleLabel?: string;
     contacts?: WorkspaceContact[];
+    model?: GeminiStudioModel;
+    attachments?: GeminiStudioAttachment[];
     onPhaseChange?: (phase: string) => void;
   }
 ): Promise<{
@@ -553,6 +569,8 @@ export async function askZenoMailbox(
     userEmail,
     activeModuleLabel,
     contacts,
+    model = 'gemini-4-hydrogen',
+    attachments = [],
     onPhaseChange,
   } = options;
 
@@ -1408,6 +1426,22 @@ export async function askZenoMailbox(
   if (groupsContextText) {
     workspaceSections.push(`[GRUPPI WORKSPACE]\n${groupsContextText}`);
   }
+  for (const att of attachments) {
+    if (att.textContent && att.textContent.trim()) {
+      workspaceSections.push(
+        `[ALLEGATO FORNITO DALL'UTENTE: "${att.name}"]\n${att.textContent.trim().slice(0, 8000)}`
+      );
+    }
+  }
+
+  const imageParts = attachments
+    .filter((att) => att.base64Data && att.mimeType.startsWith('image/'))
+    .map((att) => ({
+      inlineData: {
+        mimeType: att.mimeType,
+        data: att.base64Data as string,
+      },
+    }));
 
   const contents = [
     ...history.slice(-10).map((turn) => ({
@@ -1417,6 +1451,7 @@ export async function askZenoMailbox(
     {
       role: 'user',
       parts: [
+        ...imageParts,
         {
           text: [
             `Data e ora attuali: ${nowStr} (ISO locale di riferimento: ${localIsoRef})`,
@@ -1439,7 +1474,7 @@ export async function askZenoMailbox(
   const systemInstruction =
     'Sei Zeno, l’assistente intelligente completo di Zeno Mail con accesso integrato a Posta, Google Calendar, Attività (Tasks), Contatti & Directory, Drive, Docs, Fogli, Note, Google Chat, Gruppi e Regole. ' +
     'Parla sempre in italiano con tono amichevole, diretto, sveglio e naturale (dai del "tu", zero burocrazia), con risposte chiare e facili da leggere o ascoltare ad alta voce. ' +
-    'Basati ESCLUSIVAMENTE sui dati reali recuperati da Zeno Workspace qui forniti: non inventare mai date, orari, nomi, numeri o contenuti. Se un dato manca, dillo chiaramente e suggerisci dove cercarlo. ' +
+    'Basati ESCLUSIVAMENTE sui dati reali recuperati da Zeno Workspace o sugli allegati forniti: non inventare mai date, orari, nomi, numeri o contenuti. Se un dato manca, dillo chiaramente e suggerisci dove cercarlo. ' +
     'Restituisci SEMPRE un oggetto JSON valido con questa struttura esatta:\n' +
     '{\n' +
     '  "replyText": "La tua risposta completa in italiano",\n' +
@@ -1451,6 +1486,7 @@ export async function askZenoMailbox(
     'Imposta "proposedAction": null per tutte le domande puramente informative.';
 
   const rawAnswer = await callGeminiEndpoint({
+    model,
     contents,
     systemInstruction,
     generationConfig: { responseMimeType: 'application/json' },
@@ -1502,6 +1538,71 @@ export async function askZenoMailbox(
     consultedModules,
     proposedAction,
   };
+}
+
+export async function askGeminiStudioGeneral(options: {
+  userQuestion: string;
+  history: ZenoChatTurn[];
+  model?: GeminiStudioModel;
+  attachments?: GeminiStudioAttachment[];
+  userName?: string;
+}): Promise<{ replyText: string }> {
+  const {
+    userQuestion,
+    history,
+    model = 'gemini-4-hydrogen',
+    attachments = [],
+    userName,
+  } = options;
+
+  const textBlocks = attachments
+    .filter((a) => a.textContent && a.textContent.trim())
+    .map((a) => `[ALLEGATO "${a.name}"]\n${a.textContent!.trim().slice(0, 12000)}`);
+
+  const imageParts = attachments
+    .filter((a) => a.base64Data && a.mimeType.startsWith('image/'))
+    .map((a) => ({
+      inlineData: {
+        mimeType: a.mimeType,
+        data: a.base64Data as string,
+      },
+    }));
+
+  const contents = [
+    ...history.slice(-14).map((turn) => ({
+      role: turn.role === 'user' ? 'user' : 'model',
+      parts: [{ text: turn.text }],
+    })),
+    {
+      role: 'user',
+      parts: [
+        ...imageParts,
+        {
+          text: [
+            textBlocks.length > 0 ? textBlocks.join('\n\n---\n\n') : '',
+            userQuestion,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        },
+      ],
+    },
+  ];
+
+  const systemInstruction =
+    `Sei Gemini Studio integrato in Zeno Mail per Google Workspace Business Starter${
+      userName ? ` (utente: ${userName.split(' ')[0]})` : ''
+    }. ` +
+    'Rispondi sempre in italiano chiaro, strutturato, pratico e professionale (salvo diversa richiesta linguistica dell’utente). ' +
+    'Aiuta con scrittura email, verbali, traduzioni, analisi di documenti/immagini allegati, formule per Google Fogli, sintesi operative e brainstorming aziendale.';
+
+  const replyText = await callGeminiEndpoint({
+    model,
+    contents,
+    systemInstruction,
+  });
+
+  return { replyText: replyText.trim() };
 }
 
 export async function transcribeVoiceWithGemini(

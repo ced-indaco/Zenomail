@@ -116,6 +116,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { UserAvatar } from './components/UserAvatar';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
+import { GeminiView } from './components/GeminiView';
 import { MyDayPanel } from './components/MyDayPanel';
 
 type ActiveModule =
@@ -131,6 +132,7 @@ type ActiveModule =
   | 'chat'
   | 'meet'
   | 'rules'
+  | 'gemini'
   | 'pst'
   | 'whatsapp';
 
@@ -1284,6 +1286,7 @@ export default function App() {
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
+    { id: 'gemini', label: 'Gemini', title: 'Gemini Studio per Google Workspace Business Starter' },
   ];
 
   const toolNavItems: {
@@ -1640,7 +1643,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveModule(item.id)}
+                  onClick={() => {
+                    setActiveModule(item.id);
+                    if (item.id === 'gemini') setGeminiOpen(false);
+                  }}
                   onDragOver={
                     isDropModule
                       ? (e) => {
@@ -2196,6 +2202,27 @@ export default function App() {
             />
           )}
 
+          {activeModule === 'gemini' && (
+            <GeminiView
+              token={token}
+              userName={userName}
+              userEmail={userEmail}
+              contacts={contacts}
+              onOpenCompose={handleOpenCompose}
+              onOpenEmailThread={(threadId) => {
+                setActiveModule('mail');
+                setOpenThreadRequest({ threadId, nonce: Date.now() });
+              }}
+              onNavigateModule={(mod) => {
+                setActiveModule(mod);
+                if (mod === 'gemini') setGeminiOpen(false);
+              }}
+              onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
           {activeModule === 'pst' && (
             <PstViewer
               token={token}
@@ -2274,7 +2301,10 @@ export default function App() {
               setActiveModule('mail');
               setOpenThreadRequest({ threadId, nonce: Date.now() });
             }}
-            onNavigateModule={(mod) => setActiveModule(mod)}
+            onNavigateModule={(mod) => {
+              setActiveModule(mod);
+              if (mod === 'gemini') setGeminiOpen(false);
+            }}
             onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             onAuthExpired={handleAuthExpired}
             onNotify={notify}
