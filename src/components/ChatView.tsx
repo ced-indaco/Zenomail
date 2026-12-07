@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   Download,
   ExternalLink,
   FileText,
@@ -45,6 +46,7 @@ import { UserAvatar } from './UserAvatar';
 
 interface ChatViewProps {
   token: string;
+  isMobile?: boolean;
   contacts: WorkspaceContact[];
   userEmail: string;
   userName: string;
@@ -232,6 +234,7 @@ const ChatAttachmentBubble: React.FC<{
 
 export const ChatView: React.FC<ChatViewProps> = ({
   token,
+  isMobile = false,
   contacts,
   userEmail,
   userName,
@@ -257,6 +260,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   >({});
   const [myChatUserIds, setMyChatUserIds] = useState<Record<string, string>>({});
   const [activeSpace, setActiveSpace] = useState<ChatSpace | null>(null);
+  const [mobileThreadOpen, setMobileThreadOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingSpaces, setLoadingSpaces] = useState(true);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -815,6 +819,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             : [enriched, ...prev]
         );
         setActiveSpace(enriched);
+        setMobileThreadOpen(true);
         setStartingChatEmail(null);
         return;
       }
@@ -835,6 +840,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }));
       setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
       setActiveSpace(enriched);
+      setMobileThreadOpen(true);
       onNotify(`Chat avviata con ${displayName || email}.`, 'success');
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
@@ -866,6 +872,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const created = await setupGroupChatSpace(token, cleanName, memberEmails);
       setSpaces((prev) => [created, ...prev]);
       setActiveSpace(created);
+      setMobileThreadOpen(true);
       setNewSpaceName('');
       setNewSpaceMembers('');
       setNewSpaceOpen(false);
@@ -990,50 +997,56 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-          <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-            Google Chat
-          </span>
-          {userEmail && (
-            <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 md:inline">
-              · {userEmail}
+      {/* Header (hidden on mobile when actively inside a chat thread so thread gets full vertical room) */}
+      {!(isMobile && mobileThreadOpen && activeSpace && !configError) && (
+        <div
+          className={`flex items-center justify-between border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+            isMobile ? 'px-3 py-2' : 'px-4 py-2.5'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <MessageSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+              Google Chat
             </span>
-          )}
-          {!configError && activeSpace && (
-            <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 sm:inline">
-              · Sincronizzazione attiva
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {!configError && (
+            {userEmail && !isMobile && (
+              <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 md:inline">
+                · {userEmail}
+              </span>
+            )}
+            {!configError && activeSpace && !isMobile && (
+              <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 sm:inline">
+                · Sincronizzazione attiva
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {!configError && (
+              <button
+                type="button"
+                onClick={() => setNewSpaceOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <Plus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Nuovo spazio
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setNewSpaceOpen((v) => !v)}
+              onClick={() => {
+                loadSpaces(false);
+                if (activeSpace) loadMessages(activeSpace, false);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
-              <Plus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-              Nuovo spazio
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingSpaces || loadingMsgs ? 'animate-spin' : ''}`}
+              />
+              {!isMobile && <span>Aggiorna</span>}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              loadSpaces(false);
-              if (activeSpace) loadMessages(activeSpace, false);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loadingSpaces || loadingMsgs ? 'animate-spin' : ''}`}
-            />
-            Aggiorna
-          </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {configError ? (
         <div className="flex flex-1 items-center justify-center p-6">
@@ -1091,8 +1104,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Column: Contacts & Active Conversations */}
           <aside
-            style={{ width: `${localSidebarWidth}px` }}
-            className="flex shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+            style={isMobile ? undefined : { width: `${localSidebarWidth}px` }}
+            className={`${
+              isMobile
+                ? mobileThreadOpen && activeSpace
+                  ? 'hidden'
+                  : 'flex w-full flex-1 flex-col bg-white dark:bg-slate-900'
+                : 'flex shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+            }`}
           >
             <div className="border-b border-slate-200 p-3 dark:border-slate-800">
               <div className="relative">
@@ -1231,6 +1250,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           type="button"
                           onClick={() => {
                             setActiveSpace(sp);
+                            setMobileThreadOpen(true);
                             onSpaceRead?.(sp.name);
                           }}
                           className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
@@ -1364,22 +1384,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </aside>
 
           {/* Draggable vertical resizer */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            title="Trascina per ridimensionare elenco Chat"
-            onMouseDown={() => {
-              resizingRef.current = true;
-              document.body.style.cursor = 'col-resize';
-            }}
-            className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/40 sm:block"
-          />
+          {!isMobile && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="Trascina per ridimensionare elenco Chat"
+              onMouseDown={() => {
+                resizingRef.current = true;
+                document.body.style.cursor = 'col-resize';
+              }}
+              className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[#0F6CBD]/40 sm:block"
+            />
+          )}
 
           {/* Right Column: Active Chat Thread & Composer */}
-          <div className="flex min-w-0 flex-1 flex-col">
+          <div
+            className={`min-w-0 flex-1 flex-col ${
+              isMobile && !(mobileThreadOpen && activeSpace) ? 'hidden' : 'flex'
+            }`}
+          >
             {activeSpace && (
-              <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3 dark:border-slate-800 dark:bg-slate-900">
+              <div
+                className={`flex items-center justify-between gap-2 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+                  isMobile ? 'px-3 py-2.5' : 'px-5 py-3'
+                }`}
+              >
                 <div className="flex min-w-0 items-center gap-2.5">
+                  {isMobile && (
+                    <button
+                      type="button"
+                      onClick={() => setMobileThreadOpen(false)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      aria-label="Torna alle chat"
+                    >
+                      <ArrowLeft className="h-4 w-4" />
+                    </button>
+                  )}
                   {activeSpace.spaceType === 'DIRECT_MESSAGE' ? (
                     <UserAvatar
                       name={getSpaceTitle(activeSpace)}
@@ -1444,10 +1484,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </p>
                   </div>
                 </div>
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => loadMessages(activeSpace, false)}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    aria-label="Aggiorna messaggi"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${loadingMsgs ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
               </div>
             )}
 
-            <div className="zeno-scroll flex-1 space-y-3 overflow-y-auto p-5">
+            <div className={`zeno-scroll flex-1 space-y-3 overflow-y-auto ${isMobile ? 'p-3' : 'p-5'}`}>
               {!activeSpace ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <MessageSquare className="h-10 w-10 text-slate-300 dark:text-slate-700" />
@@ -1518,7 +1568,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           />
                         )}
                         <div
-                          className={`max-w-[75%] rounded-xl px-4 py-2.5 ${
+                          className={`${isMobile ? 'max-w-[85%] px-3 py-2' : 'max-w-[75%] px-4 py-2.5'} rounded-xl ${
                             isSelf
                               ? 'bg-[#0F6CBD] text-white'
                               : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
@@ -1583,7 +1633,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
 
             {activeSpace && (
-              <div className="relative border-t border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+              <div
+                className={`relative border-t border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+                  isMobile ? 'p-2' : 'p-3'
+                }`}
+              >
                 {/* Emoji / Sticker Popover */}
                 {pickerMode !== 'none' && (
                   <div className="absolute bottom-full left-3 z-30 mb-2 w-80 max-w-[92vw] rounded-xl border border-slate-200 bg-white p-3 shadow-xl dark:border-slate-700 dark:bg-slate-900">
@@ -1691,14 +1745,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     e.preventDefault();
                     handleSendMessageDirect();
                   }}
-                  className="flex items-center gap-1.5"
+                  className={`flex items-center ${isMobile ? 'gap-1' : 'gap-1.5'}`}
                 >
                   <button
                     type="button"
                     onClick={() =>
                       setPickerMode((m) => (m === 'emoji' ? 'none' : 'emoji'))
                     }
-                    className={`rounded-lg p-2 transition-colors ${
+                    className={`shrink-0 rounded-lg transition-colors ${isMobile ? 'p-1.5' : 'p-2'} ${
                       pickerMode === 'emoji'
                         ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
                         : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
@@ -1713,7 +1767,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     onClick={() =>
                       setPickerMode((m) => (m === 'sticker' ? 'none' : 'sticker'))
                     }
-                    className={`rounded-lg p-2 transition-colors ${
+                    className={`shrink-0 rounded-lg transition-colors ${isMobile ? 'p-1.5' : 'p-2'} ${
                       pickerMode === 'sticker'
                         ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
                         : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
@@ -1726,7 +1780,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <button
                     type="button"
                     onClick={() => imageUploadRef.current?.click()}
-                    className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                    className={`shrink-0 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 ${
+                      isMobile ? 'p-1.5' : 'p-2'
+                    }`}
                     title="Invia immagine (puoi anche incollare screenshot con Ctrl+V)"
                   >
                     <ImageIcon className="h-4 w-4" />
@@ -1735,7 +1791,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <button
                     type="button"
                     onClick={() => fileUploadRef.current?.click()}
-                    className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                    className={`shrink-0 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 ${
+                      isMobile ? 'p-1.5' : 'p-2'
+                    }`}
                     title="Allega file"
                   >
                     <Paperclip className="h-4 w-4" />
@@ -1784,20 +1842,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         addLocalFiles(imgFiles);
                       }
                     }}
-                    placeholder={`Scrivi a ${getSpaceTitle(activeSpace)}...`}
-                    className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    placeholder={isMobile ? 'Messaggio...' : `Scrivi a ${getSpaceTitle(activeSpace)}...`}
+                    className={`min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 ${
+                      isMobile ? 'px-2.5 py-2' : 'px-3.5 py-2'
+                    }`}
                   />
                   <button
                     type="submit"
                     disabled={(!draftMsg.trim() && pendingAttachments.length === 0) || submitting}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                    className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#0F6CBD] text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50 ${
+                      isMobile ? 'h-9 w-9 p-0' : 'px-4 py-2'
+                    }`}
+                    aria-label="Invia messaggio"
                   >
                     {submitting || sendingStickerId ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Send className="h-3.5 w-3.5" />
                     )}
-                    Invia
+                    {!isMobile && <span>Invia</span>}
                   </button>
                 </form>
               </div>

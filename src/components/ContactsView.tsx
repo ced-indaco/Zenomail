@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowLeft,
   Building2,
   ChevronRight,
   FileSpreadsheet,
@@ -32,6 +33,7 @@ import { UserAvatar } from './UserAvatar';
 
 interface ContactsViewProps {
   token: string;
+  isMobile?: boolean;
   contacts: WorkspaceContact[];
   loading: boolean;
   onRefresh: () => Promise<void>;
@@ -45,6 +47,7 @@ interface ContactsViewProps {
 
 export const ContactsView: React.FC<ContactsViewProps> = ({
   token,
+  isMobile = false,
   contacts,
   loading,
   onRefresh,
@@ -322,80 +325,171 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setShowNew(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
-          >
-            <UserPlus className="h-4 w-4" />
-            Nuovo contatto
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setImportOpen(true);
-              setImportCandidates([]);
-              setSelectedImportIds([]);
-              setSkippedDuplicateCount(0);
-              setBulkProgress(null);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            Importa contatti
-          </button>
-
-          <div className="flex items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
-            {[
-              { id: 'all' as const, label: 'Tutti' },
-              { id: 'personal' as const, label: 'Personali' },
-              { id: 'directory' as const, label: 'Directory Workspace' },
-            ].map((item) => (
+      {isMobile ? (
+        !selected && (
+          <div className="shrink-0 space-y-2 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowNew(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 text-xs font-semibold text-white"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  Nuovo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportOpen(true);
+                    setImportCandidates([]);
+                    setSelectedImportIds([]);
+                    setSkippedDuplicateCount(0);
+                    setBulkProgress(null);
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 text-xs font-semibold text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Importa
+                </button>
+              </div>
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
-                  tab === item.id
-                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-                }`}
+                onClick={onRefresh}
+                disabled={loading}
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                aria-label="Aggiorna contatti"
               >
-                {item.label}
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
               </button>
-            ))}
-          </div>
-        </div>
+            </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cerca nome, email o azienda..."
-              className="w-60 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cerca nome, email o azienda..."
+                className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              {[
+                { id: 'all' as const, label: 'Tutti' },
+                { id: 'personal' as const, label: 'Personali' },
+                { id: 'directory' as const, label: 'Azienda' },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`h-8 rounded-md text-xs font-semibold transition-colors ${
+                    tab === item.id
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Aggiorna
-          </button>
+        )
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowNew(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+            >
+              <UserPlus className="h-4 w-4" />
+              Nuovo contatto
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setImportOpen(true);
+                setImportCandidates([]);
+                setSelectedImportIds([]);
+                setSkippedDuplicateCount(0);
+                setBulkProgress(null);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Importa contatti
+            </button>
+
+            <div className="flex items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              {[
+                { id: 'all' as const, label: 'Tutti' },
+                { id: 'personal' as const, label: 'Personali' },
+                { id: 'directory' as const, label: 'Directory Workspace' },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    tab === item.id
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cerca nome, email o azienda..."
+                className="w-60 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Aggiorna
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Content Split */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div className="zeno-scroll w-full overflow-y-auto border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:w-96">
+        <div
+          className={`zeno-scroll overflow-y-auto bg-white dark:bg-slate-900 ${
+            isMobile
+              ? selected
+                ? 'hidden'
+                : 'w-full flex-1'
+              : 'w-full border-r border-slate-200 dark:border-slate-800 md:w-96'
+          }`}
+        >
           {loading && filtered.length === 0 ? (
             <div className="space-y-2 p-4">
               {Array.from({ length: 6 }).map((_, idx) => (
@@ -483,10 +577,38 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         </div>
 
         {/* Contact Detail Inspector */}
-        <div className="hidden flex-1 overflow-y-auto p-8 md:block">
+        <div
+          className={
+            isMobile
+              ? selected
+                ? 'flex min-w-0 flex-1 flex-col overflow-hidden'
+                : 'hidden'
+              : 'hidden flex-1 overflow-y-auto p-8 md:block'
+          }
+        >
+          {isMobile && selected && (
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setSelected(null)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Tutti i contatti
+              </button>
+              <span className="text-[11px] font-medium text-slate-400">
+                {selected.source === 'directory' ? 'Azienda' : 'Personale'}
+              </span>
+            </div>
+          )}
+          <div className={isMobile ? 'zeno-scroll flex-1 overflow-y-auto p-3 pb-6' : ''}>
           {selected ? (
-            <div className="mx-auto max-w-xl rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-start justify-between gap-4">
+            <div
+              className={`mx-auto max-w-xl rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+                isMobile ? 'p-4' : 'p-6'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="flex items-center gap-4">
                   {selected.photoUrl ? (
                     <img
@@ -739,13 +861,24 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </p>
             </div>
           )}
+          </div>
         </div>
       </div>
 
       {/* Bulk Contact Import Modal */}
       {importOpen && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 ${
+            isMobile ? 'p-0' : 'p-4'
+          }`}
+        >
+          <div
+            className={`flex w-full flex-col overflow-hidden bg-white shadow-2xl dark:bg-slate-900 ${
+              isMobile
+                ? 'h-dvh-screen pt-safe pb-safe rounded-none border-0'
+                : 'max-h-[90vh] max-w-3xl rounded-xl border border-slate-200 dark:border-slate-800'
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <Upload className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />

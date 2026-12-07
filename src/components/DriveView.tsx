@@ -50,6 +50,7 @@ import { DriveShareModal } from './DriveShareModal';
 
 interface DriveViewProps {
   token: string;
+  isMobile?: boolean;
   contacts?: WorkspaceContact[];
   onAttachToCompose: (opts: {
     subject: string;
@@ -147,6 +148,7 @@ function serializeCsvRows(rows: string[][]): string {
 
 export const DriveView: React.FC<DriveViewProps> = ({
   token,
+  isMobile = false,
   contacts = [],
   onAttachToCompose,
   onAuthExpired,
@@ -500,60 +502,38 @@ export const DriveView: React.FC<DriveViewProps> = ({
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
       {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
-          >
-            <Plus className="h-4 w-4" />
-            Nuovo documento
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setNewFolderOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-            title="Crea nuova cartella su Google Drive"
-          >
-            <FolderPlus className="h-3.5 w-3.5 text-amber-500" />
-            Nuova cartella
-          </button>
-
-          <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-              Google Drive
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
-            {[
-              { id: 'all' as const, label: 'Tutti' },
-              { id: 'docs' as const, label: 'Docs' },
-              { id: 'sheets' as const, label: 'Fogli' },
-              { id: 'slides' as const, label: 'Presentazioni' },
-              { id: 'pdf' as const, label: 'PDF' },
-              { id: 'folders' as const, label: 'Cartelle' },
-            ].map((item) => (
+      {isMobile ? (
+        <div className="shrink-0 space-y-2 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setFilterType(item.id)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  filterType === item.id
-                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                }`}
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 text-xs font-semibold text-white"
               >
-                {item.label}
+                <Plus className="h-4 w-4" />
+                Nuovo doc
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-amber-500" />
+                Cartella
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadFiles()}
+              disabled={loading}
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              aria-label="Aggiorna Drive"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -567,23 +547,132 @@ export const DriveView: React.FC<DriveViewProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Cerca file su Drive..."
-              className="w-56 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-8 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setSubmittedSearch('');
+                }}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </form>
-          <button
-            type="button"
-            onClick={() => loadFiles()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Aggiorna
-          </button>
-        </div>
-      </div>
 
-      {/* File Table */}
-      <div className="zeno-scroll flex-1 overflow-auto p-4 sm:p-6">
+          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+            {[
+              { id: 'all' as const, label: 'Tutti' },
+              { id: 'docs' as const, label: 'Docs' },
+              { id: 'sheets' as const, label: 'Fogli' },
+              { id: 'slides' as const, label: 'Slide' },
+              { id: 'pdf' as const, label: 'PDF' },
+              { id: 'folders' as const, label: 'Cartelle' },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setFilterType(item.id)}
+                className={`shrink-0 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors ${
+                  filterType === item.id
+                    ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+            >
+              <Plus className="h-4 w-4" />
+              Nuovo documento
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setNewFolderOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              title="Crea nuova cartella su Google Drive"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-amber-500" />
+              Nuova cartella
+            </button>
+
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                Google Drive
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              {[
+                { id: 'all' as const, label: 'Tutti' },
+                { id: 'docs' as const, label: 'Docs' },
+                { id: 'sheets' as const, label: 'Fogli' },
+                { id: 'slides' as const, label: 'Presentazioni' },
+                { id: 'pdf' as const, label: 'PDF' },
+                { id: 'folders' as const, label: 'Cartelle' },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setFilterType(item.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    filterType === item.id
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setSubmittedSearch(search);
+              }}
+              className="relative"
+            >
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cerca file su Drive..."
+                className="w-56 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </form>
+            <button
+              type="button"
+              onClick={() => loadFiles()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Aggiorna
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* File Table / Mobile Card List */}
+      <div className={`zeno-scroll flex-1 overflow-auto ${isMobile ? 'p-3 pb-6' : 'p-4 sm:p-6'}`}>
         <div className="mx-auto max-w-6xl overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           {folderStack.length > 0 && !submittedSearch && (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
@@ -632,6 +721,82 @@ export const DriveView: React.FC<DriveViewProps> = ({
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Modifica i filtri o crea un nuovo documento direttamente da qui.
               </p>
+            </div>
+          ) : isMobile ? (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {files.map((file) => {
+                const isFolder = file.mimeType === 'application/vnd.google-apps.folder';
+                const isBusy = busyFileId === file.id;
+                const dateLabel = file.modifiedTime
+                  ? new Date(file.modifiedTime).toLocaleDateString('it-IT', {
+                      day: '2-digit',
+                      month: 'short',
+                    })
+                  : '';
+                return (
+                  <div key={file.id} className="space-y-2 p-3">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInZeno(file)}
+                      className="flex w-full items-start gap-2.5 text-left"
+                    >
+                      <div className="mt-0.5 shrink-0">
+                        <FileTypeIcon mime={file.mimeType} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {file.name}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          {[getFileTypeLabel(file.mimeType), dateLabel, isFolder ? '' : formatBytes(file.size)]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      </div>
+                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInZeno(file)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                      >
+                        {isFolder ? <Folder className="h-3.5 w-3.5 text-amber-500" /> : <Eye className="h-3.5 w-3.5" />}
+                        Apri
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShareTarget(file)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 text-[11px] font-semibold text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                        Condividi
+                      </button>
+                      {!isFolder && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleEmailAttachment(file)}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            <Mail className="h-3.5 w-3.5" />
+                            Allega
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleDownload(file)}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            aria-label="Scarica file"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -919,8 +1084,18 @@ export const DriveView: React.FC<DriveViewProps> = ({
 
       {/* In-App File Viewer & Editor Modal */}
       {viewerFile && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/60 p-3 sm:p-6">
-          <div className="flex h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 ${
+            isMobile ? 'p-0' : 'p-3 sm:p-6'
+          }`}
+        >
+          <div
+            className={`flex w-full flex-col overflow-hidden bg-white shadow-2xl dark:bg-slate-900 ${
+              isMobile
+                ? 'h-dvh-screen pt-safe pb-safe rounded-none border-0'
+                : 'h-[90vh] max-w-5xl rounded-xl border border-slate-200 dark:border-slate-800'
+            }`}
+          >
             {/* Modal Header */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
               <div className="flex min-w-0 items-center gap-2.5">

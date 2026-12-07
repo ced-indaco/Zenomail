@@ -2213,6 +2213,7 @@ export default function App() {
           {activeModule === 'calendar' && (
             <CalendarView
               token={token}
+              isMobile={isMobile}
               initialDraftEvent={draftEventFromMail}
               onClearInitialDraftEvent={() => setDraftEventFromMail(null)}
               refreshTrigger={refreshTrigger}
@@ -2224,6 +2225,7 @@ export default function App() {
           {activeModule === 'contacts' && (
             <ContactsView
               token={token}
+              isMobile={isMobile}
               contacts={contacts}
               loading={loadingContacts}
               onRefresh={loadWorkspaceContacts}
@@ -2272,6 +2274,7 @@ export default function App() {
           {activeModule === 'tasks' && (
             <TasksView
               token={token}
+              isMobile={isMobile}
               refreshTrigger={refreshTrigger}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
@@ -2281,6 +2284,7 @@ export default function App() {
           {activeModule === 'drive' && (
             <DriveView
               token={token}
+              isMobile={isMobile}
               contacts={contacts}
               onAttachToCompose={({ subject, linkHtml, attachment }) => {
                 handleOpenCompose({
@@ -2343,6 +2347,7 @@ export default function App() {
           {activeModule === 'chat' && (
             <ChatView
               token={token}
+              isMobile={isMobile}
               contacts={contacts}
               userEmail={userEmail}
               userName={userName}

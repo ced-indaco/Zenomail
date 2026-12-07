@@ -38,6 +38,7 @@ type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
 
 interface CalendarViewProps {
   token: string;
+  isMobile?: boolean;
   refreshTrigger?: number;
   initialDraftEvent?: {
     summary: string;
@@ -105,6 +106,7 @@ function subtractOneDayIsoDate(ymd: string): string {
 
 export const CalendarView: React.FC<CalendarViewProps> = ({
   token,
+  isMobile = false,
   refreshTrigger = 0,
   initialDraftEvent,
   onClearInitialDraftEvent,
@@ -122,6 +124,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
     return 'week';
   });
+
+  const [mobileViewMode, setMobileViewMode] = useState<'agenda' | 'day' | 'month'>(() => {
+    try {
+      const saved = localStorage.getItem('zeno_cal_mobile_view');
+      if (saved === 'agenda' || saved === 'day' || saved === 'month') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'agenda';
+  });
+  const [mobileCalendarsOpen, setMobileCalendarsOpen] = useState(false);
+
+  const effectiveViewMode: CalendarViewMode = isMobile ? mobileViewMode : viewMode;
 
   const [hideWeekends, setHideWeekends] = useState<boolean>(() => {
     try {
@@ -283,6 +300,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
   };
 
+  const handleChangeMobileViewMode = (mode: 'agenda' | 'day' | 'month') => {
+    setMobileViewMode(mode);
+    try {
+      localStorage.setItem('zeno_cal_mobile_view', mode);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleToggleHideWeekends = (next: boolean) => {
     setHideWeekends(next);
     try {
@@ -293,15 +319,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const dateRange = useMemo(() => {
-    if (viewMode === 'day') {
+    if (effectiveViewMode === 'day') {
       const start = startOfDay(cursorDate);
       return { start, end: addDays(start, 1) };
     }
-    if (viewMode === 'workweek' || viewMode === 'week') {
+    if (effectiveViewMode === 'workweek' || effectiveViewMode === 'week') {
       const start = startOfWeekMonday(cursorDate);
       return { start, end: addDays(start, 7) };
     }
-    if (viewMode === 'month') {
+    if (effectiveViewMode === 'month') {
       const monthFirst = startOfMonth(cursorDate);
       const gridStart = startOfWeekMonday(monthFirst);
       return { start: gridStart, end: addDays(gridStart, 42) };
@@ -309,7 +335,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     // agenda: 14 days from cursorDate
     const start = startOfDay(cursorDate);
     return { start, end: addDays(start, 14) };
-  }, [viewMode, cursorDate]);
+  }, [effectiveViewMode, cursorDate]);
 
   const loadCalendarData = useCallback(async () => {
     setLoading(true);
@@ -370,18 +396,18 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   }, [initialDraftEvent, onClearInitialDraftEvent]);
 
   const visibleDays = useMemo(() => {
-    if (viewMode === 'day') {
+    if (effectiveViewMode === 'day') {
       return [startOfDay(cursorDate)];
     }
-    if (viewMode === 'workweek' || (viewMode === 'week' && hideWeekends)) {
+    if (effectiveViewMode === 'workweek' || (effectiveViewMode === 'week' && hideWeekends)) {
       const mon = startOfWeekMonday(cursorDate);
       return Array.from({ length: 5 }, (_, i) => addDays(mon, i));
     }
-    if (viewMode === 'week') {
+    if (effectiveViewMode === 'week') {
       const mon = startOfWeekMonday(cursorDate);
       return Array.from({ length: 7 }, (_, i) => addDays(mon, i));
     }
-    if (viewMode === 'month') {
+    if (effectiveViewMode === 'month') {
       const monthFirst = startOfMonth(cursorDate);
       const gridStart = startOfWeekMonday(monthFirst);
       const all = Array.from({ length: 42 }, (_, i) => addDays(gridStart, i));
@@ -390,7 +416,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     // agenda
     const all = Array.from({ length: 14 }, (_, i) => addDays(startOfDay(cursorDate), i));
     return hideWeekends ? all.filter((d) => !isWeekend(d)) : all;
-  }, [viewMode, cursorDate, hideWeekends]);
+  }, [effectiveViewMode, cursorDate, hideWeekends]);
 
   const toggleCalendar = (id: string) => {
     setSelectedCalIds((prev) =>
@@ -399,11 +425,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const navigateStep = (direction: -1 | 1) => {
-    if (viewMode === 'day') {
+    if (effectiveViewMode === 'day') {
       setCursorDate((d) => addDays(d, direction));
-    } else if (viewMode === 'month') {
+    } else if (effectiveViewMode === 'month') {
       setCursorDate((d) => addMonths(d, direction));
-    } else if (viewMode === 'agenda') {
+    } else if (effectiveViewMode === 'agenda') {
       setCursorDate((d) => addDays(d, direction * 14));
     } else {
       setCursorDate((d) => addDays(d, direction * 7));
@@ -411,15 +437,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const rangeLabel = useMemo(() => {
-    if (viewMode === 'day') {
+    if (effectiveViewMode === 'day') {
       return new Intl.DateTimeFormat('it-IT', {
-        weekday: 'long',
+        weekday: isMobile ? 'short' : 'long',
         day: 'numeric',
-        month: 'long',
+        month: isMobile ? 'short' : 'long',
         year: 'numeric',
       }).format(cursorDate);
     }
-    if (viewMode === 'month') {
+    if (effectiveViewMode === 'month') {
       return new Intl.DateTimeFormat('it-IT', {
         month: 'long',
         year: 'numeric',
@@ -429,7 +455,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     const end = visibleDays[visibleDays.length - 1] || cursorDate;
     const fmt = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short' });
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
-  }, [viewMode, cursorDate, visibleDays]);
+  }, [effectiveViewMode, cursorDate, visibleDays, isMobile]);
 
   const openNewEventModal = () => {
     const startDefault = new Date();
@@ -593,135 +619,215 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
-      {/* Outlook Calendar Ribbon */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={openNewEventModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
-          >
-            <Plus className="h-4 w-4" />
-            Nuovo evento
-          </button>
-          <button
-            type="button"
-            onClick={() => setCursorDate(startOfDay(new Date()))}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            Oggi
-          </button>
-          <div className="flex items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
-            <button
-              type="button"
-              onClick={() => navigateStep(-1)}
-              className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
-              title="Periodo precedente"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <span className="px-3 text-xs font-semibold capitalize text-slate-800 tabular-nums dark:text-slate-100">
-              {rangeLabel}
-            </span>
-            <button
-              type="button"
-              onClick={() => navigateStep(1)}
-              className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
-              title="Periodo successivo"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
+    <div className="relative flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
+      {/* Calendar Ribbon */}
+      {isMobile ? (
+        <div className="shrink-0 space-y-2 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1">
+              <div className="flex min-w-0 items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => navigateStep(-1)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center text-slate-600 dark:text-slate-300"
+                  aria-label="Periodo precedente"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <span className="truncate px-1.5 text-xs font-semibold capitalize text-slate-800 tabular-nums dark:text-slate-100">
+                  {rangeLabel}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigateStep(1)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center text-slate-600 dark:text-slate-300"
+                  aria-label="Periodo successivo"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCursorDate(startOfDay(new Date()))}
+                className="h-9 shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Oggi
+              </button>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMobileCalendarsOpen(true)}
+                className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                title="Scegli calendari"
+              >
+                <CalendarIcon className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span>{selectedCalIds.length}</span>
+              </button>
+              <button
+                type="button"
+                onClick={loadCalendarData}
+                disabled={loading}
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                aria-label="Sincronizza calendario"
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* View Mode Switcher */}
-          <div className="flex flex-wrap items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+          <div className="grid grid-cols-3 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
             {[
-              { id: 'day' as const, label: 'Giorno' },
-              { id: 'workweek' as const, label: 'Sett. lav.' },
-              { id: 'week' as const, label: 'Settimana' },
-              { id: 'month' as const, label: 'Mese' },
               { id: 'agenda' as const, label: 'Agenda' },
+              { id: 'day' as const, label: 'Giorno' },
+              { id: 'month' as const, label: 'Mese' },
             ].map((v) => (
               <button
                 key={v.id}
                 type="button"
-                onClick={() => handleChangeViewMode(v.id)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  viewMode === v.id
+                onClick={() => handleChangeMobileViewMode(v.id)}
+                className={`h-8 rounded-md text-xs font-semibold transition-colors ${
+                  mobileViewMode === v.id
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                    : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
                 {v.label}
               </button>
             ))}
           </div>
-
-          {/* Hide Weekends Toggle */}
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
-            <input
-              type="checkbox"
-              checked={hideWeekends || viewMode === 'workweek'}
-              disabled={viewMode === 'workweek' || viewMode === 'day'}
-              onChange={(e) => handleToggleHideWeekends(e.target.checked)}
-              className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
-            />
-            <span>Nascondi weekend</span>
-          </label>
-
-          <button
-            type="button"
-            onClick={loadCalendarData}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Sincronizza
-          </button>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={openNewEventModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+            >
+              <Plus className="h-4 w-4" />
+              Nuovo evento
+            </button>
+            <button
+              type="button"
+              onClick={() => setCursorDate(startOfDay(new Date()))}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Oggi
+            </button>
+            <div className="flex items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => navigateStep(-1)}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
+                title="Periodo precedente"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="px-3 text-xs font-semibold capitalize text-slate-800 tabular-nums dark:text-slate-100">
+                {rangeLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => navigateStep(1)}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-700"
+                title="Periodo successivo"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* View Mode Switcher */}
+            <div className="flex flex-wrap items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              {[
+                { id: 'day' as const, label: 'Giorno' },
+                { id: 'workweek' as const, label: 'Sett. lav.' },
+                { id: 'week' as const, label: 'Settimana' },
+                { id: 'month' as const, label: 'Mese' },
+                { id: 'agenda' as const, label: 'Agenda' },
+              ].map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => handleChangeViewMode(v.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    viewMode === v.id
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Hide Weekends Toggle */}
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <input
+                type="checkbox"
+                checked={hideWeekends || viewMode === 'workweek'}
+                disabled={viewMode === 'workweek' || viewMode === 'day'}
+                onChange={(e) => handleToggleHideWeekends(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+              />
+              <span>Nascondi weekend</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={loadCalendarData}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Sincronizza
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Calendars Sidebar */}
-        <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:flex">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            I miei calendari
-          </h3>
-          <div className="mt-3 space-y-1.5">
-            {calendars.map((cal) => {
-              const checked = selectedCalIds.includes(cal.id);
-              return (
-                <label
-                  key={cal.id}
-                  className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleCalendar(cal.id)}
-                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
-                  />
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-sm"
-                    style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
-                  />
-                  <span className="truncate font-medium">
-                    {cal.primary ? 'Calendario principale' : cal.summary}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </aside>
+        {/* Left Calendars Sidebar (Desktop) */}
+        {!isMobile && (
+          <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:flex">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              I miei calendari
+            </h3>
+            <div className="mt-3 space-y-1.5">
+              {calendars.map((cal) => {
+                const checked = selectedCalIds.includes(cal.id);
+                return (
+                  <label
+                    key={cal.id}
+                    className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCalendar(cal.id)}
+                      className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                    />
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                      style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
+                    />
+                    <span className="truncate font-medium">
+                      {cal.primary ? 'Calendario principale' : cal.summary}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </aside>
+        )}
 
         {/* Main Calendar Canvas */}
-        <div className="zeno-scroll flex-1 overflow-auto p-4">
-          {viewMode === 'month' ? (
+        <div className={`zeno-scroll flex-1 overflow-auto ${isMobile ? 'p-2.5 pb-20' : 'p-4'}`}>
+          {effectiveViewMode === 'month' ? (
             <div
-              className={`grid min-w-[700px] gap-2 ${
+              className={`grid ${isMobile ? 'gap-1' : 'min-w-[700px] gap-2'} ${
                 hideWeekends ? 'grid-cols-5' : 'grid-cols-7'
               }`}
             >
@@ -731,7 +837,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               ).map((label) => (
                 <div
                   key={label}
-                  className="px-2 py-1 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                  className={`${
+                    isMobile ? 'px-0.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px]'
+                  } text-center font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400`}
                 >
                   {label}
                 </div>
@@ -744,7 +852,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 return (
                   <div
                     key={day.toISOString()}
-                    className={`flex min-h-[120px] flex-col rounded-xl border p-2 ${
+                    onClick={
+                      isMobile
+                        ? () => {
+                            setCursorDate(startOfDay(day));
+                            handleChangeMobileViewMode('day');
+                          }
+                        : undefined
+                    }
+                    className={`flex flex-col rounded-xl border ${
+                      isMobile ? 'min-h-[68px] cursor-pointer p-1' : 'min-h-[120px] p-2'
+                    } ${
                       isToday
                         ? 'border-[#0F6CBD] bg-sky-50/40 dark:border-[#479EF5] dark:bg-sky-950/30'
                         : inCurrentMonth
@@ -768,16 +886,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="mt-1.5 space-y-1">
-                      {dayEvents.slice(0, 3).map((ev) => {
+                    <div className={isMobile ? 'mt-1 space-y-0.5' : 'mt-1.5 space-y-1'}>
+                      {dayEvents.slice(0, isMobile ? 2 : 3).map((ev) => {
                         const evColor = resolveEventAccentColor(ev, localColorOverrides);
                         return (
                           <button
                             key={`${ev.calendarId}-${ev.id}`}
                             type="button"
-                            onClick={() => setSelectedEvent(ev)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedEvent(ev);
+                            }}
                             style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
-                            className="group/ev flex w-full items-center justify-between gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-left text-[11px] text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                            className={`group/ev flex w-full items-center justify-between gap-1 rounded border border-slate-200 bg-slate-50 text-left text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 ${
+                              isMobile ? 'px-1 py-0.5 text-[9px]' : 'px-1.5 py-0.5 text-[11px]'
+                            }`}
                           >
                             <span className="flex min-w-0 items-center gap-1">
                               <span
@@ -815,9 +938,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           </button>
                         );
                       })}
-                      {dayEvents.length > 3 && (
+                      {dayEvents.length > (isMobile ? 2 : 3) && (
                         <p className="px-1 text-[10px] font-medium text-slate-500">
-                          +{dayEvents.length - 3} altri
+                          +{dayEvents.length - (isMobile ? 2 : 3)} altri
                         </p>
                       )}
                     </div>
@@ -825,7 +948,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 );
               })}
             </div>
-          ) : viewMode === 'agenda' ? (
+          ) : effectiveViewMode === 'agenda' ? (
             <div className="mx-auto max-w-4xl space-y-3">
               {visibleDays.map((day) => {
                 const dayEvents = getEventsForDay(day);
@@ -932,7 +1055,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           ) : (
             <div
               className={`grid gap-2.5 ${
-                viewMode === 'day'
+                effectiveViewMode === 'day'
                   ? 'mx-auto max-w-3xl grid-cols-1'
                   : visibleDays.length === 5
                   ? 'min-w-[680px] grid-cols-5'
@@ -947,7 +1070,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 return (
                   <div
                     key={dayIso}
-                    className={`flex min-h-[460px] flex-col rounded-xl border bg-white dark:bg-slate-900 ${
+                    className={`flex flex-col rounded-xl border bg-white dark:bg-slate-900 ${
+                      isMobile ? 'min-h-[300px]' : 'min-h-[460px]'
+                    } ${
                       isToday
                         ? 'border-[#0F6CBD] dark:border-[#479EF5]'
                         : 'border-slate-200 dark:border-slate-800'
@@ -962,7 +1087,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     >
                       <p className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
                         {day.toLocaleDateString('it-IT', {
-                          weekday: viewMode === 'day' ? 'long' : 'short',
+                          weekday: effectiveViewMode === 'day' ? 'long' : 'short',
                         })}
                       </p>
                       <p
@@ -1054,12 +1179,94 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         </div>
       </div>
 
+      {/* Mobile Floating New Event FAB */}
+      {isMobile && !showNewModal && !selectedEvent && (
+        <button
+          type="button"
+          onClick={openNewEventModal}
+          className="fixed bottom-20 right-4 z-20 inline-flex h-12 items-center gap-2 rounded-full bg-[#0F6CBD] px-4 text-xs font-semibold text-white shadow-lg transition-transform active:scale-95"
+        >
+          <Plus className="h-4 w-4" />
+          Nuovo evento
+        </button>
+      )}
+
+      {/* Mobile Calendars & Options Sheet */}
+      {isMobile && mobileCalendarsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/50 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileCalendarsOpen(false);
+          }}
+        >
+          <div className="pb-safe max-h-[80vh] overflow-y-auto rounded-t-3xl border-t border-slate-200 bg-white px-4 pb-6 pt-3 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-slate-300 dark:bg-slate-700" />
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                I miei calendari
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMobileCalendarsOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {calendars.map((cal) => {
+                const checked = selectedCalIds.includes(cal.id);
+                return (
+                  <label
+                    key={cal.id}
+                    className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-100"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCalendar(cal.id)}
+                      className="h-4 w-4 rounded accent-[#0F6CBD]"
+                    />
+                    <span
+                      className="h-3 w-3 shrink-0 rounded-sm"
+                      style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
+                    />
+                    <span className="truncate font-semibold">
+                      {cal.primary ? 'Calendario principale' : cal.summary}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <label className="mt-4 flex min-h-[44px] cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <span>Nascondi sabato e domenica</span>
+              <input
+                type="checkbox"
+                checked={hideWeekends}
+                onChange={(e) => handleToggleHideWeekends(e.target.checked)}
+                className="h-4 w-4 rounded accent-[#0F6CBD]"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
       {/* Selected Event Inspector Modal */}
       {selectedEvent && (() => {
         const activeColorHex = resolveEventAccentColor(selectedEvent, localColorOverrides);
         return (
-          <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-3 sm:p-4">
-            <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+          <div
+            className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 ${
+              isMobile ? 'p-0' : 'p-3 sm:p-4'
+            }`}
+          >
+            <div
+              className={`flex w-full flex-col overflow-hidden bg-white shadow-2xl dark:bg-slate-900 ${
+                isMobile
+                  ? 'h-dvh-screen pt-safe pb-safe rounded-none border-0'
+                  : 'max-h-[calc(100vh-1.5rem)] max-w-2xl rounded-xl border border-slate-200 dark:border-slate-800'
+              }`}
+            >
               {/* Sticky Header */}
               <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
                 <div className="flex min-w-0 items-start gap-3">
@@ -1327,8 +1534,18 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
       {/* New / Edit Event Modal */}
       {showNewModal && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-3 sm:p-4">
-          <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 ${
+            isMobile ? 'p-0' : 'p-3 sm:p-4'
+          }`}
+        >
+          <div
+            className={`flex w-full flex-col overflow-hidden bg-white shadow-2xl dark:bg-slate-900 ${
+              isMobile
+                ? 'h-dvh-screen pt-safe pb-safe rounded-none border-0'
+                : 'max-h-[calc(100vh-1.5rem)] max-w-2xl rounded-xl border border-slate-200 dark:border-slate-800'
+            }`}
+          >
             <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
                 {editingEvent
