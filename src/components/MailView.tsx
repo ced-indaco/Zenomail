@@ -484,6 +484,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [draggingThreadIds, setDraggingThreadIds] = useState<string[]>([]);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+  const [swipeState, setSwipeState] = useState<{ id: string; dx: number } | null>(null);
 
   // Live draggable pane widths state synced with user preferences
   const [foldersW, setFoldersW] = useState(paneWidths.mailFoldersWidthPx);
@@ -526,6 +527,16 @@ export const MailView: React.FC<MailViewProps> = ({
   const inflightThreadPrefetchRef = useRef<Set<string>>(new Set());
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const selectedThreadIdRef = useRef<string | null>(null);
+  const selectionAnchorIdRef = useRef<string | null>(null);
+  const shiftCheckboxHandledRef = useRef<string | null>(null);
+  const swipeTouchRef = useRef<{
+    id: string;
+    startX: number;
+    startY: number;
+    dx: number;
+    axis: 'x' | 'y' | null;
+  } | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
   const folderAbortRef = useRef<AbortController | null>(null);
   const allGroupsRef = useRef<DiscoveredGroup[]>([]);
   const readingPaneRef = useRef<HTMLElement | null>(null);
@@ -923,6 +934,7 @@ export const MailView: React.FC<MailViewProps> = ({
         folderAbortRef.current?.abort();
         folderAbortRef.current = controller;
         setCheckedIds([]);
+        selectionAnchorIdRef.current = null;
 
         cachedEntry = !forceNetwork ? folderCacheRef.current.get(folderCacheKey) : undefined;
         if (!cachedEntry && !forceNetwork) {
@@ -2008,6 +2020,40 @@ export const MailView: React.FC<MailViewProps> = ({
     if (selectedThreadId) return [selectedThreadId];
     return [];
   }, [checkedIds, selectedThreadId]);
+
+  const selectThreadRange = useCallback(
+    (targetId: string) => {
+      const anchorId =
+        selectionAnchorIdRef.current &&
+        visibleThreads.some((item) => item.id === selectionAnchorIdRef.current)
+          ? selectionAnchorIdRef.current
+          : selectedThreadId &&
+            visibleThreads.some((item) => item.id === selectedThreadId)
+          ? selectedThreadId
+          : null;
+
+      if (!anchorId) {
+        selectionAnchorIdRef.current = targetId;
+        setCheckedIds([targetId]);
+        return;
+      }
+
+      const startIdx = visibleThreads.findIndex((item) => item.id === anchorId);
+      const endIdx = visibleThreads.findIndex((item) => item.id === targetId);
+      if (startIdx === -1 || endIdx === -1) {
+        selectionAnchorIdRef.current = targetId;
+        setCheckedIds([targetId]);
+        return;
+      }
+
+      const low = Math.min(startIdx, endIdx);
+      const high = Math.max(startIdx, endIdx);
+      const rangeIds = visibleThreads.slice(low, high + 1).map((item) => item.id);
+      setCheckedIds(rangeIds);
+      window.getSelection()?.removeAllRanges();
+    },
+    [visibleThreads, selectedThreadId]
+  );
 
   const activeFolderTitle = useMemo(() => {
     if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
@@ -5875,8 +5921,31 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             )}
 
+            {/* Desktop bulk selection banner */}
+            {!isMobile && checkedIds.length > 0 && (
+              <div className="flex items-center justify-between gap-2 border-b border-sky-200 bg-sky-50 px-3.5 py-1.5 text-xs dark:border-sky-900/60 dark:bg-sky-950/40">
+                <span className="font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+                  {checkedIds.length} email {checkedIds.length === 1 ? 'selezionata' : 'selezionate'}
+                  <span className="ml-2 hidden font-normal text-slate-500 xl:inline dark:text-slate-400">
+                    (Shift+clic per intervallo)
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCheckedIds([]);
+                    selectionAnchorIdRef.current = null;
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                  Deseleziona
+                </button>
+              </div>
+            )}
+
             {/* Thread List or Scheduled Queue */}
-            <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+            <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto overflow-x-hidden dark:divide-slate-800">
               {activeFolder === SCHEDULED_FOLDER_ID ? (
                 scheduledJobs.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
@@ -6059,203 +6128,357 @@ export const MailView: React.FC<MailViewProps> = ({
                     const isChecked = checkedIds.includes(t.id);
                     const isDraggingRow = draggingThreadIds.includes(t.id);
                     const rowTags = getThreadTagLabels(t);
+                    const isSwipingRow = isMobile && swipeState?.id === t.id;
+                    const swipeDx = isSwipingRow && swipeState ? swipeState.dx : 0;
+                    const swipeReady = Math.abs(swipeDx) >= 84;
 
                     return (
-                      <div
-                        key={t.id}
-                        draggable
-                        onMouseDown={() => prepareRowExport(t)}
-                        onDragStart={(e) => {
-                          const dragIds = checkedIds.includes(t.id) ? [...checkedIds] : [t.id];
-                          setDraggingThreadIds(dragIds);
-                          e.dataTransfer.effectAllowed = 'copyMove';
-                          e.dataTransfer.setData(
-                            'application/x-zeno-thread-ids',
-                            JSON.stringify(dragIds)
-                          );
-                          const fullThread = threadCacheRef.current.get(itemCacheKey(t.id));
-                          const exportMsg = fullThread?.lastMessage || t.lastMessage;
-                          const mailPayload: ZenoDraggedMail = {
-                            threadIds: dragIds,
-                            threadId: t.id,
-                            subject: exportMsg.subject,
-                            fromName: exportMsg.fromName,
-                            fromEmail: exportMsg.fromEmail,
-                            snippet: exportMsg.snippet || t.snippet || '',
-                          };
-                          e.dataTransfer.setData(ZENO_MAIL_MIME, JSON.stringify(mailPayload));
-                          const entry = getOrCreateSyncExportEntry(exportMsg);
-                          const fmt = preferredDragFormatRef.current;
-                          const exportUrl = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
-                          const rawName = fmt === 'msg' ? entry.msgName : entry.emlName;
-                          const exportName = rawName.replace(/:/g, '_');
-                          e.dataTransfer.setData(
-                            'DownloadURL',
-                            `application/octet-stream:${exportName}:${exportUrl}`
-                          );
-                        }}
-                        onDragEnd={() => {
-                          setDraggingThreadIds([]);
-                          setDragOverFolderId(null);
-                        }}
-                        onClick={() => handleSelectThread(t)}
-                        onDoubleClick={() => void handleOpenThreadInModal(t)}
-                        onContextMenu={(e) => handleOpenRowContextMenu(e, t)}
-                        onMouseEnter={() => {
-                          prepareRowExport(t);
-                          if (hoverPrefetchTimerRef.current) {
-                            window.clearTimeout(hoverPrefetchTimerRef.current);
-                          }
-                          hoverPrefetchTimerRef.current = window.setTimeout(() => {
-                            void prefetchThread(t.id);
-                          }, 80);
-                        }}
-                        onMouseLeave={() => {
-                          if (hoverPrefetchTimerRef.current) {
-                            window.clearTimeout(hoverPrefetchTimerRef.current);
-                            hoverPrefetchTimerRef.current = null;
-                          }
-                        }}
-                        title="Clic per selezionare · Doppio clic per aprire · Tasto destro per popup e opzioni · Trascina su cartella o sul Desktop"
-                        className={`group relative flex cursor-pointer items-start gap-2.5 border-l-4 px-3.5 py-3 transition-colors ${
-                          isDraggingRow ? 'opacity-60 ' : ''
-                        }${
-                          isSelected
-                            ? 'border-l-[#0F6CBD] bg-sky-100/70 dark:border-l-[#479EF5] dark:bg-sky-950/60'
-                            : t.isUnread
-                            ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-sky-950/40'
-                            : 'border-l-transparent bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
-                        }`}
-                      >
-                        <div className="flex shrink-0 flex-col items-center gap-2 pt-0.5">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => {
-                              setCheckedIds((prev) =>
-                                e.target.checked
-                                  ? [...prev, t.id]
-                                  : prev.filter((id) => id !== t.id)
-                              );
-                            }}
-                            className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
-                          />
-                          {t.isUnread && (
-                            <span
-                              className="h-2.5 w-2.5 rounded-full bg-[#0F6CBD] ring-2 ring-sky-200 dark:bg-[#479EF5] dark:ring-sky-900"
-                              title="Nuova email non letta"
-                            />
-                          )}
-                        </div>
-
-                        <UserAvatar
-                          name={last.fromName}
-                          email={last.fromEmail}
-                          contacts={contacts}
-                          selfEmail={userEmail}
-                          selfPhotoUrl={selfPhotoUrl}
-                          presenceStatus={resolvePresence(last.fromEmail)}
-                          size="md"
-                        />
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              {t.isUnread && (
-                                <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
-                                  Nuova
-                                </span>
-                              )}
-                              <p
-                                className={`truncate text-xs ${
-                                  t.isUnread
-                                    ? 'font-bold text-slate-950 dark:text-white'
-                                    : 'font-medium text-slate-700 dark:text-slate-200'
-                                }`}
-                              >
-                                {last.fromName}
-                                {t.messageCount > 1 && (
-                                  <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
-                                    ({t.messageCount})
-                                  </span>
-                                )}
-                              </p>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {t.hasAttachments && (
-                                <Paperclip className="h-3 w-3 text-slate-400" />
-                              )}
+                      <div key={t.id} className="relative overflow-hidden">
+                        {isMobile && isSwipingRow && swipeDx !== 0 && (
+                          <div
+                            className={`pointer-events-none absolute inset-0 flex items-center px-5 text-xs font-bold tracking-wide text-white ${
+                              swipeDx > 0
+                                ? swipeReady
+                                  ? 'justify-start bg-emerald-600'
+                                  : 'justify-start bg-emerald-500/90'
+                                : swipeReady
+                                ? 'justify-end bg-red-600'
+                                : 'justify-end bg-red-500/90'
+                            }`}
+                          >
+                            {swipeDx > 0 ? (
                               <span
-                                className={`font-mono text-[11px] tabular-nums ${
-                                  t.isUnread
-                                    ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
-                                    : 'text-slate-400'
+                                className={`inline-flex items-center gap-2 transition-transform duration-100 ${
+                                  swipeReady ? 'scale-105' : 'scale-95 opacity-90'
                                 }`}
                               >
-                                {formatOutlookDate(last.internalDate)}
+                                <Archive className="h-4 w-4" />
+                                Archivia
                               </span>
-                            </div>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center gap-2 transition-transform duration-100 ${
+                                  swipeReady ? 'scale-105' : 'scale-95 opacity-90'
+                                }`}
+                              >
+                                Elimina
+                                <Trash2 className="h-4 w-4" />
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        <div
+                          draggable={!isMobile}
+                          onMouseDown={(e) => {
+                            if (!isMobile && e.shiftKey) {
+                              e.preventDefault();
+                            }
+                            prepareRowExport(t);
+                          }}
+                          onTouchStart={
+                            isMobile
+                              ? (e) => {
+                                  if (e.touches.length !== 1) return;
+                                  const touch = e.touches[0];
+                                  swipeTouchRef.current = {
+                                    id: t.id,
+                                    startX: touch.clientX,
+                                    startY: touch.clientY,
+                                    dx: 0,
+                                    axis: null,
+                                  };
+                                }
+                              : undefined
+                          }
+                          onTouchMove={
+                            isMobile
+                              ? (e) => {
+                                  const st = swipeTouchRef.current;
+                                  if (!st || st.id !== t.id || e.touches.length !== 1) return;
+                                  const touch = e.touches[0];
+                                  const dx = touch.clientX - st.startX;
+                                  const dy = touch.clientY - st.startY;
+                                  if (st.axis === null) {
+                                    if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+                                    if (Math.abs(dy) >= Math.abs(dx)) {
+                                      st.axis = 'y';
+                                      return;
+                                    }
+                                    st.axis = 'x';
+                                  }
+                                  if (st.axis === 'y') return;
+                                  const clampedDx = Math.max(-136, Math.min(136, dx));
+                                  st.dx = clampedDx;
+                                  setSwipeState({ id: t.id, dx: clampedDx });
+                                }
+                              : undefined
+                          }
+                          onTouchEnd={
+                            isMobile
+                              ? () => {
+                                  const st = swipeTouchRef.current;
+                                  swipeTouchRef.current = null;
+                                  setSwipeState(null);
+                                  if (!st || st.id !== t.id || st.axis !== 'x') return;
+                                  if (Math.abs(st.dx) > 12) {
+                                    suppressClickUntilRef.current = Date.now() + 350;
+                                  }
+                                  if (st.dx <= -84) {
+                                    requestTrash([t.id]);
+                                  } else if (st.dx >= 84) {
+                                    requestArchive([t.id]);
+                                  }
+                                }
+                              : undefined
+                          }
+                          onTouchCancel={
+                            isMobile
+                              ? () => {
+                                  swipeTouchRef.current = null;
+                                  setSwipeState(null);
+                                }
+                              : undefined
+                          }
+                          onDragStart={(e) => {
+                            if (isMobile) return;
+                            const dragIds = checkedIds.includes(t.id) ? [...checkedIds] : [t.id];
+                            setDraggingThreadIds(dragIds);
+                            e.dataTransfer.effectAllowed = 'copyMove';
+                            e.dataTransfer.setData(
+                              'application/x-zeno-thread-ids',
+                              JSON.stringify(dragIds)
+                            );
+                            const fullThread = threadCacheRef.current.get(itemCacheKey(t.id));
+                            const exportMsg = fullThread?.lastMessage || t.lastMessage;
+                            const mailPayload: ZenoDraggedMail = {
+                              threadIds: dragIds,
+                              threadId: t.id,
+                              subject: exportMsg.subject,
+                              fromName: exportMsg.fromName,
+                              fromEmail: exportMsg.fromEmail,
+                              snippet: exportMsg.snippet || t.snippet || '',
+                            };
+                            e.dataTransfer.setData(ZENO_MAIL_MIME, JSON.stringify(mailPayload));
+                            const entry = getOrCreateSyncExportEntry(exportMsg);
+                            const fmt = preferredDragFormatRef.current;
+                            const exportUrl = fmt === 'msg' ? entry.msgUrl : entry.emlUrl;
+                            const rawName = fmt === 'msg' ? entry.msgName : entry.emlName;
+                            const exportName = rawName.replace(/:/g, '_');
+                            e.dataTransfer.setData(
+                              'DownloadURL',
+                              `application/octet-stream:${exportName}:${exportUrl}`
+                            );
+                          }}
+                          onDragEnd={() => {
+                            setDraggingThreadIds([]);
+                            setDragOverFolderId(null);
+                          }}
+                          onClick={(e) => {
+                            if (isMobile && Date.now() < suppressClickUntilRef.current) {
+                              return;
+                            }
+                            if (!isMobile && e.shiftKey) {
+                              e.preventDefault();
+                              selectThreadRange(t.id);
+                              return;
+                            }
+                            selectionAnchorIdRef.current = t.id;
+                            void handleSelectThread(t);
+                          }}
+                          onDoubleClick={() => void handleOpenThreadInModal(t)}
+                          onContextMenu={(e) => handleOpenRowContextMenu(e, t)}
+                          onMouseEnter={() => {
+                            prepareRowExport(t);
+                            if (hoverPrefetchTimerRef.current) {
+                              window.clearTimeout(hoverPrefetchTimerRef.current);
+                            }
+                            hoverPrefetchTimerRef.current = window.setTimeout(() => {
+                              void prefetchThread(t.id);
+                            }, 80);
+                          }}
+                          onMouseLeave={() => {
+                            if (hoverPrefetchTimerRef.current) {
+                              window.clearTimeout(hoverPrefetchTimerRef.current);
+                              hoverPrefetchTimerRef.current = null;
+                            }
+                          }}
+                          style={
+                            isMobile && isSwipingRow
+                              ? { transform: `translate3d(${swipeDx}px, 0, 0)` }
+                              : undefined
+                          }
+                          title={
+                            isMobile
+                              ? undefined
+                              : 'Clic per selezionare · Shift+clic per intervallo · Doppio clic per aprire · Tasto destro per popup'
+                          }
+                          className={`group relative flex cursor-pointer items-start gap-2.5 border-l-4 px-3.5 py-3 ${
+                            isMobile ? 'touch-pan-y ' : ''
+                          }${
+                            isSwipingRow
+                              ? 'transition-none '
+                              : isMobile
+                              ? 'transition-[transform,colors] duration-150 '
+                              : 'transition-colors '
+                          }${isDraggingRow ? 'opacity-60 ' : ''}${
+                            isSwipingRow
+                              ? 'border-l-[#0F6CBD] bg-white dark:border-l-[#479EF5] dark:bg-slate-900'
+                              : isSelected
+                              ? 'border-l-[#0F6CBD] bg-sky-100/70 dark:border-l-[#479EF5] dark:bg-sky-950/60'
+                              : isChecked
+                              ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/70 dark:border-l-[#479EF5]/80 dark:bg-sky-950/45 dark:hover:bg-sky-950/60'
+                              : t.isUnread
+                              ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-sky-950/40'
+                              : 'border-l-transparent bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <div className="flex shrink-0 flex-col items-center gap-2 pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!isMobile && e.shiftKey) {
+                                  e.preventDefault();
+                                  shiftCheckboxHandledRef.current = t.id;
+                                  selectThreadRange(t.id);
+                                } else {
+                                  shiftCheckboxHandledRef.current = null;
+                                }
+                              }}
+                              onChange={(e) => {
+                                if (shiftCheckboxHandledRef.current === t.id) {
+                                  shiftCheckboxHandledRef.current = null;
+                                  return;
+                                }
+                                selectionAnchorIdRef.current = t.id;
+                                setCheckedIds((prev) =>
+                                  e.target.checked
+                                    ? prev.includes(t.id)
+                                      ? prev
+                                      : [...prev, t.id]
+                                    : prev.filter((id) => id !== t.id)
+                                );
+                              }}
+                              className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                            />
+                            {t.isUnread && (
+                              <span
+                                className="h-2.5 w-2.5 rounded-full bg-[#0F6CBD] ring-2 ring-sky-200 dark:bg-[#479EF5] dark:ring-sky-900"
+                                title="Nuova email non letta"
+                              />
+                            )}
                           </div>
 
-                          <p
-                            className={`mt-0.5 truncate text-xs ${
-                              t.isUnread
-                                ? 'font-bold text-slate-950 dark:text-white'
-                                : 'font-normal text-slate-700 dark:text-slate-300'
-                            }`}
-                          >
-                            {last.subject}
-                          </p>
-                          <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                            {t.snippet}
-                          </p>
-                          {rowTags.length > 0 && (
-                            <div className="mt-1 flex flex-wrap items-center gap-1">
-                              {rowTags.map((lbl) => (
-                                <span
-                                  key={lbl.id}
-                                  style={{
-                                    backgroundColor: lbl.color?.backgroundColor || '#4986e7',
-                                    color: lbl.color?.textColor || '#ffffff',
-                                  }}
-                                  className="rounded px-1.5 py-0.25 text-[10px] font-semibold"
-                                >
-                                  {getTagDisplayName(lbl.name)}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
+                          <UserAvatar
+                            name={last.fromName}
+                            email={last.fromEmail}
+                            contacts={contacts}
+                            selfEmail={userEmail}
+                            selfPhotoUrl={selfPhotoUrl}
+                            presenceStatus={resolvePresence(last.fromEmail)}
+                            size="md"
+                          />
 
-                        <div className="flex shrink-0 flex-col items-center gap-1">
-                          {/* Quick hover star */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              requestToggleStar(t);
-                            }}
-                            className={`shrink-0 rounded p-1 transition-opacity ${
-                              t.isStarred
-                                ? 'text-amber-500 opacity-100'
-                                : 'text-slate-400 opacity-0 hover:text-amber-500 group-hover:opacity-100'
-                            }`}
-                            title={t.isStarred ? 'Rimuovi contrassegno' : 'Contrassegna'}
-                          >
-                            <Star className={`h-3.5 w-3.5 ${t.isStarred ? 'fill-amber-400' : ''}`} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleOpenThreadInPopup(t);
-                            }}
-                            className="shrink-0 rounded p-1 text-slate-400 opacity-0 transition-opacity hover:text-[#0F6CBD] group-hover:opacity-100 dark:hover:text-[#479EF5]"
-                            title="Apri in popup separato"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                          </button>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {t.isUnread && (
+                                  <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                                    Nuova
+                                  </span>
+                                )}
+                                <p
+                                  className={`truncate text-xs ${
+                                    t.isUnread
+                                      ? 'font-bold text-slate-950 dark:text-white'
+                                      : 'font-medium text-slate-700 dark:text-slate-200'
+                                  }`}
+                                >
+                                  {last.fromName}
+                                  {t.messageCount > 1 && (
+                                    <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
+                                      ({t.messageCount})
+                                    </span>
+                                  )}
+                                </p>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {t.hasAttachments && (
+                                  <Paperclip className="h-3 w-3 text-slate-400" />
+                                )}
+                                <span
+                                  className={`font-mono text-[11px] tabular-nums ${
+                                    t.isUnread
+                                      ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {formatOutlookDate(last.internalDate)}
+                                </span>
+                              </div>
+                            </div>
+
+                            <p
+                              className={`mt-0.5 truncate text-xs ${
+                                t.isUnread
+                                  ? 'font-bold text-slate-950 dark:text-white'
+                                  : 'font-normal text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              {last.subject}
+                            </p>
+                            <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {t.snippet}
+                            </p>
+                            {rowTags.length > 0 && (
+                              <div className="mt-1 flex flex-wrap items-center gap-1">
+                                {rowTags.map((lbl) => (
+                                  <span
+                                    key={lbl.id}
+                                    style={{
+                                      backgroundColor: lbl.color?.backgroundColor || '#4986e7',
+                                      color: lbl.color?.textColor || '#ffffff',
+                                    }}
+                                    className="rounded px-1.5 py-0.25 text-[10px] font-semibold"
+                                  >
+                                    {getTagDisplayName(lbl.name)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 flex-col items-center gap-1">
+                            {/* Quick hover star */}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                requestToggleStar(t);
+                              }}
+                              className={`shrink-0 rounded p-1 transition-opacity ${
+                                t.isStarred
+                                  ? 'text-amber-500 opacity-100'
+                                  : 'text-slate-400 opacity-0 hover:text-amber-500 group-hover:opacity-100'
+                              }`}
+                              title={t.isStarred ? 'Rimuovi contrassegno' : 'Contrassegna'}
+                            >
+                              <Star className={`h-3.5 w-3.5 ${t.isStarred ? 'fill-amber-400' : ''}`} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleOpenThreadInPopup(t);
+                              }}
+                              className="shrink-0 rounded p-1 text-slate-400 opacity-0 transition-opacity hover:text-[#0F6CBD] group-hover:opacity-100 dark:hover:text-[#479EF5]"
+                              title="Apri in popup separato"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
