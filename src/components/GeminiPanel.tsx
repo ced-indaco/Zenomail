@@ -1,16 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
+  Calendar,
   Check,
+  CheckCircle2,
+  CheckSquare,
   Copy,
+  FileSpreadsheet,
+  FileText,
+  Filter,
+  HardDrive,
   Loader2,
   Mail,
   MailPlus,
+  MessageSquare,
   Mic,
   MicOff,
+  Play,
   RotateCcw,
   Send,
   Sparkles,
   Square,
+  StickyNote,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -19,26 +31,47 @@ import { WorkspaceAuthError } from '../lib/gmailApi';
 import {
   askZenoMailbox,
   transcribeVoiceWithGemini,
+  ZENO_MODULE_LABELS,
   ZenoChatTurn,
   ZenoMailSource,
+  ZenoProposedAction,
+  ZenoSourceKind,
+  ZenoWorkspaceModuleId,
+  ZenoWorkspaceSource,
 } from '../lib/geminiClient';
+import {
+  createEvent,
+  createTask,
+  listTaskLists,
+  WorkspaceContact,
+} from '../lib/workspaceApis';
+import { ComposeInitialState } from './ComposeModal';
 
 interface GeminiMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   sources?: ZenoMailSource[];
+  workspaceSources?: ZenoWorkspaceSource[];
+  consultedModules?: ZenoWorkspaceModuleId[];
+  proposedAction?: ZenoProposedAction | null;
+  actionStatus?: 'pending' | 'running' | 'done' | 'dismissed';
   viaVoice?: boolean;
 }
 
 interface GeminiPanelProps {
   token: string;
   userName?: string;
+  userEmail?: string;
   activeModuleLabel: string;
+  contacts?: WorkspaceContact[];
   mailContext: { subject: string; summaryText: string } | null;
   onClose: () => void;
   onUseAsEmail: (text: string) => void;
+  onOpenCompose?: (initial: ComposeInitialState) => void;
   onOpenEmailThread?: (threadId: string) => void;
+  onNavigateModule?: (mod: ZenoWorkspaceModuleId) => void;
+  onWorkspaceMutated?: () => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -104,20 +137,50 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function renderSourceIcon(kind: ZenoSourceKind) {
+  const cls = 'h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]';
+  switch (kind) {
+    case 'mail':
+      return <Mail className={cls} />;
+    case 'calendar':
+      return <Calendar className={cls} />;
+    case 'tasks':
+      return <CheckSquare className={cls} />;
+    case 'contacts':
+    case 'groups':
+      return <Users className={cls} />;
+    case 'drive':
+      return <HardDrive className={cls} />;
+    case 'sheets':
+      return <FileSpreadsheet className={cls} />;
+    case 'docs':
+      return <FileText className={cls} />;
+    case 'notes':
+      return <StickyNote className={cls} />;
+    case 'chat':
+      return <MessageSquare className={cls} />;
+    case 'rules':
+      return <Filter className={cls} />;
+  }
+}
+
 const QUICK_PROMPTS = [
   {
-    label: 'Orario del mio prossimo volo',
-    prompt: 'Ciao Zeno, controlla le mie email e dimmi a che ora parte il mio prossimo volo e tutti i dettagli!',
+    label: 'Briefing completo di oggi',
+    prompt:
+      'Fammi il briefing completo di oggi: prossimi appuntamenti su Calendar, attività Tasks in scadenza ed email principali in arrivo.',
     requiresOpenMail: false,
   },
   {
-    label: 'Dettagli prenotazioni hotel o treni',
-    prompt: 'Hai visto qualche email con prenotazioni di hotel, alberghi o treni? Dimmi date e codici.',
+    label: 'Documenti recenti su Drive, Docs e Fogli',
+    prompt:
+      'Controlla i miei documenti più recenti su Drive, Docs e Fogli Google e riassumimi cosa c’è.',
     requiresOpenMail: false,
   },
   {
-    label: 'Ultime fatture o preventivi ricevuti',
-    prompt: 'Quali fatture, ricevute o preventivi importanti ho ricevuto di recente nelle email?',
+    label: 'Note rapide e ultimi messaggi Chat',
+    prompt:
+      'Controlla le mie Note rapide e gli ultimi messaggi su Google Chat e dimmi se c’è qualcosa da seguire.',
     requiresOpenMail: false,
   },
   {
@@ -130,10 +193,16 @@ const QUICK_PROMPTS = [
 export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   token,
   userName,
+  userEmail,
+  activeModuleLabel,
+  contacts,
   mailContext,
   onClose,
   onUseAsEmail,
+  onOpenCompose,
   onOpenEmailThread,
+  onNavigateModule,
+  onWorkspaceMutated,
   onAuthExpired,
   onNotify,
 }) => {
@@ -142,7 +211,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   const [input, setInput] = useState('');
   const [includeMailContext, setIncludeMailContext] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [phaseLabel, setPhaseLabel] = useState('Cerco nelle tue email...');
+  const [phaseLabel, setPhaseLabel] = useState('Consulto Zeno Workspace...');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(true);
@@ -180,36 +249,36 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
     setSpeakingMsgId(null);
   }, []);
 
-  const speakText = useCallback(
-    (text: string, msgId: string) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      const cleaned = cleanTextForSpeech(text);
-      if (!cleaned) return;
+  const speakText = useCallback((text: string, msgId: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const cleaned = cleanTextForSpeech(text);
+    if (!cleaned) return;
 
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(cleaned);
-      utterance.lang = 'it-IT';
-      utterance.rate = 1.03;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(cleaned);
+    utterance.lang = 'it-IT';
+    utterance.rate = 1.03;
 
-      const voices = window.speechSynthesis.getVoices();
-      const italianVoice =
-        voices.find((v) => v.lang.toLowerCase().startsWith('it') && /google|alice|federica|luca|elsa/i.test(v.name)) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('it'));
-      if (italianVoice) {
-        utterance.voice = italianVoice;
-      }
+    const voices = window.speechSynthesis.getVoices();
+    const italianVoice =
+      voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith('it') &&
+          /google|alice|federica|luca|elsa/i.test(v.name)
+      ) || voices.find((v) => v.lang.toLowerCase().startsWith('it'));
+    if (italianVoice) {
+      utterance.voice = italianVoice;
+    }
 
-      setSpeakingMsgId(msgId);
-      utterance.onend = () => {
-        setSpeakingMsgId((prev) => (prev === msgId ? null : prev));
-      };
-      utterance.onerror = () => {
-        setSpeakingMsgId((prev) => (prev === msgId ? null : prev));
-      };
-      window.speechSynthesis.speak(utterance);
-    },
-    []
-  );
+    setSpeakingMsgId(msgId);
+    utterance.onend = () => {
+      setSpeakingMsgId((prev) => (prev === msgId ? null : prev));
+    };
+    utterance.onerror = () => {
+      setSpeakingMsgId((prev) => (prev === msgId ? null : prev));
+    };
+    window.speechSynthesis.speak(utterance);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -256,7 +325,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
       setInput('');
       setLiveTranscript('');
       setLoading(true);
-      setPhaseLabel('Analizzo la tua domanda...');
+      setPhaseLabel('Analizzo la tua richiesta...');
 
       try {
         const result = await askZenoMailbox(token, {
@@ -266,6 +335,9 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
           openMailContext: mailContext,
           includeOpenMailContext: includeMailContext,
           userName,
+          userEmail,
+          activeModuleLabel,
+          contacts,
           onPhaseChange: (phase) => setPhaseLabel(phase),
         });
 
@@ -280,14 +352,15 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
             role: 'assistant',
             text: replyText,
             sources: result.citedSources,
+            workspaceSources: result.workspaceSources,
+            consultedModules: result.consultedModules,
+            proposedAction: result.proposedAction,
+            actionStatus: result.proposedAction ? 'pending' : undefined,
           },
         ]);
 
-        if (autoSpeakReplies && (opts?.viaVoice || true)) {
-          // Speak aloud only when autoSpeak is enabled AND user asked via voice (or explicitly toggled)
-          if (opts?.viaVoice) {
-            speakText(replyText, replyId);
-          }
+        if (autoSpeakReplies && opts?.viaVoice) {
+          speakText(replyText, replyId);
         }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
@@ -316,6 +389,9 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
       mailContext,
       includeMailContext,
       userName,
+      userEmail,
+      activeModuleLabel,
+      contacts,
       autoSpeakReplies,
       speakText,
       onAuthExpired,
@@ -327,6 +403,74 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   useEffect(() => {
     sendPromptRef.current = sendPrompt;
   }, [sendPrompt]);
+
+  const handleExecuteProposedAction = async (
+    msgId: string,
+    action: ZenoProposedAction
+  ) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, actionStatus: 'running' } : m))
+    );
+
+    try {
+      if (action.type === 'create_event') {
+        await createEvent(token, 'primary', {
+          summary: action.summary,
+          startDateTime: action.startDateTime,
+          endDateTime: action.endDateTime,
+          location: action.location,
+          attendees: action.attendees,
+          description: action.description,
+          addMeetLink: action.addMeetLink,
+        });
+        onNotify('Evento aggiunto a Google Calendar.', 'success');
+        onWorkspaceMutated?.();
+      } else if (action.type === 'create_task') {
+        const lists = await listTaskLists(token);
+        const listId = lists[0]?.id || '@default';
+        await createTask(token, listId, {
+          title: action.title,
+          due: action.due,
+          notes: action.notes,
+        });
+        onNotify('Attività aggiunta a Google Tasks.', 'success');
+        onWorkspaceMutated?.();
+      } else if (action.type === 'compose_email') {
+        if (onOpenCompose) {
+          onOpenCompose({
+            mode: 'new',
+            to: action.to,
+            subject: action.subject,
+            initialBodyText: action.bodyText,
+          });
+        } else {
+          onUseAsEmail(action.bodyText);
+        }
+      }
+
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, actionStatus: 'done' } : m))
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+        return;
+      }
+      onNotify(
+        err instanceof Error ? err.message : 'Operazione Workspace non riuscita.',
+        'error'
+      );
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, actionStatus: 'pending' } : m))
+      );
+    }
+  };
+
+  const handleDismissProposedAction = (msgId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, actionStatus: 'dismissed' } : m))
+    );
+  };
 
   const stopRecordingFallback = () => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -469,7 +613,6 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
           setLiveTranscript('');
           return;
         }
-        // Fallback to MediaRecorder + Gemini audio transcription if Web Speech fails
         setListeningMode('idle');
         setLiveTranscript('');
         void startMediaRecorderFallback();
@@ -528,7 +671,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
               Chiedi a Zeno
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Parla o scrivi alle tue email
+              Assistente completo su tutto Zeno Workspace
             </p>
           </div>
         </div>
@@ -602,8 +745,8 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
           {sessionSources.length > 0 && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Contesto attivo su <strong>{sessionSources.length}</strong>{' '}
-              {sessionSources.length === 1 ? 'conversazione email' : 'conversazioni email'} · puoi fare
-              domande di seguito!
+              {sessionSources.length === 1 ? 'conversazione email' : 'conversazioni email'} ·
+              accesso completo a Calendar, Attività, Drive, Docs, Fogli, Contatti, Note e Chat.
             </p>
           )}
         </div>
@@ -615,12 +758,14 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
           <div className="space-y-4">
             <div className="rounded-xl border border-sky-200/80 bg-sky-50/70 p-3.5 dark:border-sky-900/60 dark:bg-sky-950/30">
               <p className="text-xs font-bold text-slate-900 dark:text-white">
-                {firstName ? `Ciao ${firstName}!` : 'Ciao!'} Chiedimi pure tutto sulle tue email
+                {firstName ? `Ciao ${firstName}!` : 'Ciao!'} Ora ho accesso a tutto Zeno Mail
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                Scrivimi o premi il <strong>microfono</strong> per parlare: cerco tra le tue
-                email reali (voli, prenotazioni, fatture, appuntamenti) e ricordo il filo del
-                discorso se vuoi farmi domande successive.
+                Chiedimi qualsiasi cosa su <strong>Posta</strong>, <strong>Calendario</strong>,{' '}
+                <strong>Attività</strong>, <strong>Drive, Docs &amp; Fogli</strong>,{' '}
+                <strong>Contatti</strong>, <strong>Note</strong>, <strong>Chat</strong>,{' '}
+                <strong>Gruppi</strong> e <strong>Regole</strong> — oppure chiedimi di preparare un
+                evento, un’attività o un’email pronta da confermare!
               </p>
             </div>
 
@@ -648,107 +793,231 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
             </div>
           </div>
         ) : (
-          messages.map((m) => (
-            <div
-              key={m.id}
-              className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
-                m.role === 'user'
-                  ? 'ml-6 bg-[#0F6CBD] text-white'
-                  : 'mr-2 border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200'
-              }`}
-            >
-              {m.role === 'user' && m.viaVoice && (
-                <div className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-100">
-                  <Mic className="h-2.5 w-2.5" />
-                  Dettato a voce
-                </div>
-              )}
-              <div className="whitespace-pre-wrap">{m.text}</div>
+          messages.map((m) => {
+            const cardsToDisplay: ZenoWorkspaceSource[] =
+              m.workspaceSources && m.workspaceSources.length > 0
+                ? m.workspaceSources
+                : (m.sources || []).map((s) => ({
+                    id: `mail-${s.threadId}`,
+                    kind: 'mail' as const,
+                    title: s.subject,
+                    subtitle: `${s.from} · ${s.dateLabel.split(',')[0]}`,
+                    threadId: s.threadId,
+                  }));
 
-              {m.role === 'assistant' && m.sources && m.sources.length > 0 && (
-                <div className="mt-2.5 space-y-1 border-t border-slate-200/70 pt-2 dark:border-slate-800">
-                  <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                    Email consultate
-                  </p>
-                  <div className="flex flex-col gap-1">
-                    {m.sources.map((src) => (
+            return (
+              <div
+                key={m.id}
+                className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                  m.role === 'user'
+                    ? 'ml-6 bg-[#0F6CBD] text-white'
+                    : 'mr-2 border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200'
+                }`}
+              >
+                {m.role === 'user' && m.viaVoice && (
+                  <div className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-100">
+                    <Mic className="h-2.5 w-2.5" />
+                    Dettato a voce
+                  </div>
+                )}
+
+                {m.role === 'assistant' && m.consultedModules && m.consultedModules.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1">
+                    {m.consultedModules.map((mod) => (
                       <button
-                        key={src.threadId}
+                        key={mod}
                         type="button"
-                        onClick={() => onOpenEmailThread?.(src.threadId)}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-[#479EF5]"
-                        title="Apri questa email in Zeno Mail"
+                        onClick={() => onNavigateModule?.(mod)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 transition-colors hover:border-[#0F6CBD] hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-[#479EF5]"
+                        title={`Apri ${ZENO_MODULE_LABELS[mod]}`}
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <Mail className="h-3 w-3 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          <span className="truncate font-medium text-slate-800 dark:text-slate-100">
-                            {src.subject}
-                          </span>
-                        </span>
-                        <span className="shrink-0 text-[10px] text-slate-400">
-                          {src.dateLabel.split(',')[0]}
-                        </span>
+                        {renderSourceIcon(mod)}
+                        <span>{ZENO_MODULE_LABELS[mod]}</span>
                       </button>
                     ))}
                   </div>
-                </div>
-              )}
+                )}
 
-              {m.role === 'assistant' && !m.text.startsWith('Ops, ') && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/80 pt-2 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (speakingMsgId === m.id) stopSpeaking();
-                      else speakText(m.text, m.id);
-                    }}
-                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
-                      speakingMsgId === m.id
-                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/50 dark:text-[#479EF5]'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                    }`}
-                  >
-                    {speakingMsgId === m.id ? (
-                      <>
-                        <Square className="h-2.5 w-2.5 fill-current" />
-                        Ferma
-                      </>
-                    ) : (
-                      <>
-                        <Volume2 className="h-3 w-3" />
-                        Ascolta
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(m.id, m.text)}
-                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                  >
-                    {copiedId === m.id ? (
-                      <>
-                        <Check className="h-3 w-3 text-emerald-600" />
-                        Copiato
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3 w-3" />
-                        Copia
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onUseAsEmail(m.text)}
-                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
-                  >
-                    <MailPlus className="h-3 w-3" />
-                    Usa come email
-                  </button>
-                </div>
-              )}
-            </div>
-          ))
+                <div className="whitespace-pre-wrap">{m.text}</div>
+
+                {/* Confirmed Action Proposal Card */}
+                {m.role === 'assistant' &&
+                  m.proposedAction &&
+                  m.actionStatus !== 'dismissed' && (
+                    <div className="mt-2.5 rounded-lg border border-sky-200 bg-sky-50/90 p-2.5 dark:border-sky-900/70 dark:bg-sky-950/40">
+                      <div className="flex items-start gap-2">
+                        {m.proposedAction.type === 'create_event' ? (
+                          <Calendar className="mt-0.5 h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        ) : m.proposedAction.type === 'create_task' ? (
+                          <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        ) : (
+                          <MailPlus className="mt-0.5 h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] font-bold text-slate-900 dark:text-white">
+                            {m.proposedAction.label}
+                          </p>
+                          {m.proposedAction.type === 'create_event' && (
+                            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                              {new Date(m.proposedAction.startDateTime).toLocaleString('it-IT', {
+                                day: '2-digit',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                              {m.proposedAction.location ? ` · ${m.proposedAction.location}` : ''}
+                              {m.proposedAction.addMeetLink ? ' · Con Google Meet' : ''}
+                            </p>
+                          )}
+                          {m.proposedAction.type === 'create_task' && (
+                            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                              {m.proposedAction.due
+                                ? `Scadenza: ${m.proposedAction.due}`
+                                : 'Senza scadenza fissata'}
+                              {m.proposedAction.notes ? ` · ${m.proposedAction.notes}` : ''}
+                            </p>
+                          )}
+                          {m.proposedAction.type === 'compose_email' && (
+                            <p className="mt-0.5 truncate text-[11px] text-slate-600 dark:text-slate-300">
+                              {m.proposedAction.to ? `A: ${m.proposedAction.to} · ` : ''}
+                              {m.proposedAction.subject || '(Senza oggetto)'}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      {m.actionStatus === 'done' ? (
+                        <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Eseguito in Workspace
+                        </div>
+                      ) : (
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={m.actionStatus === 'running'}
+                            onClick={() =>
+                              void handleExecuteProposedAction(m.id, m.proposedAction!)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                          >
+                            {m.actionStatus === 'running' ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Play className="h-3 w-3" />
+                            )}
+                            Conferma ed esegui
+                          </button>
+                          <button
+                            type="button"
+                            disabled={m.actionStatus === 'running'}
+                            onClick={() => handleDismissProposedAction(m.id)}
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            Ignora
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                {/* Cross-module Workspace Sources */}
+                {m.role === 'assistant' && cardsToDisplay.length > 0 && (
+                  <div className="mt-2.5 space-y-1 border-t border-slate-200/70 pt-2 dark:border-slate-800">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Fonti consultate
+                    </p>
+                    <div className="flex flex-col gap-1">
+                      {cardsToDisplay.map((src) => (
+                        <button
+                          key={src.id}
+                          type="button"
+                          onClick={() => {
+                            if (src.kind === 'mail' && src.threadId) {
+                              onOpenEmailThread?.(src.threadId);
+                            } else {
+                              onNavigateModule?.(src.kind);
+                            }
+                          }}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-[#479EF5]"
+                          title={
+                            src.kind === 'mail' && src.threadId
+                              ? 'Apri questa email in Zeno Mail'
+                              : `Vai a ${ZENO_MODULE_LABELS[src.kind]}`
+                          }
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            {renderSourceIcon(src.kind)}
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                              {src.title}
+                            </span>
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-slate-400">
+                            <span className="max-w-[96px] truncate">{src.subtitle}</span>
+                            <ArrowUpRight className="h-3 w-3" />
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {m.role === 'assistant' && !m.text.startsWith('Ops, ') && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/80 pt-2 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (speakingMsgId === m.id) stopSpeaking();
+                        else speakText(m.text, m.id);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
+                        speakingMsgId === m.id
+                          ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {speakingMsgId === m.id ? (
+                        <>
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                          Ferma
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="h-3 w-3" />
+                          Ascolta
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(m.id, m.text)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      {copiedId === m.id ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          Copiato
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copia
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUseAsEmail(m.text)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                    >
+                      <MailPlus className="h-3 w-3" />
+                      Usa come email
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
 
         {loading && (
@@ -824,7 +1093,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
                 void sendPrompt(input);
               }
             }}
-            placeholder="Scrivi o parla con le tue email..."
+            placeholder="Chiedi su Posta, Calendar, Drive, Attività..."
             className="w-full resize-none rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           />
 

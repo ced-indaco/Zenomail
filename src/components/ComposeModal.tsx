@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Save,
   Send,
+  Smile,
   Sparkles,
   Trash2,
   Underline,
@@ -46,6 +47,7 @@ import {
   ZENO_DRIVE_MIME,
   ZenoDraggedDriveFile,
 } from '../lib/zenoDragDrop';
+import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
 
 export interface ComposeInitialState {
@@ -165,8 +167,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [scheduleDate, setScheduleDate] = useState('');
   const [scheduleTime, setScheduleTime] = useState('08:30');
   const [scheduling, setScheduling] = useState(false);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
 
   const editorRef = useRef<HTMLDivElement>(null);
+  const subjectInputRef = useRef<HTMLInputElement>(null);
+  const emojiPopoverRef = useRef<HTMLDivElement>(null);
+  const savedEditorRangeRef = useRef<Range | null>(null);
+  const lastFocusedFieldRef = useRef<'subject' | 'editor'>('editor');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inlineImageInputRef = useRef<HTMLInputElement>(null);
   const dragFilesCounterRef = useRef(0);
@@ -198,6 +205,96 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    if (!emojiPickerOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (emojiPopoverRef.current && !emojiPopoverRef.current.contains(e.target as Node)) {
+        setEmojiPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEmojiPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [emojiPickerOpen]);
+
+  const saveEditorSelection = useCallback(() => {
+    const editor = editorRef.current;
+    const sel = window.getSelection();
+    if (!editor || !sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) {
+      savedEditorRangeRef.current = range.cloneRange();
+    }
+  }, []);
+
+  const handleInsertEmojiIntoEmail = useCallback((emoji: string) => {
+    if (lastFocusedFieldRef.current === 'subject' && subjectInputRef.current) {
+      const input = subjectInputRef.current;
+      const start =
+        typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
+      const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+      const nextValue = `${input.value.slice(0, start)}${emoji}${input.value.slice(end)}`;
+      setSubject(nextValue);
+      window.requestAnimationFrame(() => {
+        if (subjectInputRef.current) {
+          subjectInputRef.current.focus();
+          const pos = start + emoji.length;
+          subjectInputRef.current.setSelectionRange(pos, pos);
+        }
+      });
+      return;
+    }
+
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+
+    const sel = window.getSelection();
+    let targetRange: Range | null = null;
+    if (
+      savedEditorRangeRef.current &&
+      editor.contains(savedEditorRangeRef.current.commonAncestorContainer)
+    ) {
+      targetRange = savedEditorRangeRef.current.cloneRange();
+    } else if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      targetRange = sel.getRangeAt(0).cloneRange();
+    } else {
+      targetRange = document.createRange();
+      const anchor =
+        editor.querySelector('[data-zeno-sig="1"]') ||
+        editor.querySelector('[data-zeno-quote="1"]');
+      if (anchor && anchor.parentNode === editor) {
+        targetRange.setStartBefore(anchor);
+        targetRange.collapse(true);
+      } else {
+        targetRange.selectNodeContents(editor);
+        targetRange.collapse(false);
+      }
+    }
+
+    targetRange.deleteContents();
+    const textNode = document.createTextNode(emoji);
+    targetRange.insertNode(textNode);
+
+    const afterRange = document.createRange();
+    afterRange.setStartAfter(textNode);
+    afterRange.collapse(true);
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(afterRange);
+    }
+    savedEditorRangeRef.current = afterRange.cloneRange();
+    setBodyVersion((v) => v + 1);
   }, []);
 
   const clampWindowRect = useCallback(
@@ -1538,6 +1635,45 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             >
               <Link2 className="h-3.5 w-3.5" />
             </button>
+            <div ref={emojiPopoverRef} className="relative">
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  saveEditorSelection();
+                }}
+                onClick={() => setEmojiPickerOpen((v) => !v)}
+                className={`rounded p-1.5 transition-colors ${
+                  emojiPickerOpen
+                    ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+                title="Inserisci emoji"
+              >
+                <Smile className="h-3.5 w-3.5" />
+              </button>
+              {emojiPickerOpen && (
+                <div className="absolute right-0 top-full z-40 mt-1.5 w-72 max-w-[85vw] rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+                  <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Inserisci emoji
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEmojiPickerOpen(false)}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      title="Chiudi"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <EmojiPickerPanel
+                    onSelectEmoji={handleInsertEmojiIntoEmail}
+                    maxHeightClass="max-h-56"
+                  />
+                </div>
+              )}
+            </div>
             <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
             <button
               type="button"
@@ -1763,9 +1899,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               Oggetto
             </span>
             <input
+              ref={subjectInputRef}
               type="text"
               value={subject}
-              onFocus={() => setActiveField(null)}
+              onFocus={() => {
+                setActiveField(null);
+                lastFocusedFieldRef.current = 'subject';
+              }}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="Aggiungi un oggetto"
               className="w-full bg-transparent text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
@@ -1957,8 +2097,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           <div
             ref={editorRef}
             contentEditable
-            onFocus={() => setActiveField(null)}
-            onInput={() => setBodyVersion((v) => v + 1)}
+            onFocus={() => {
+              setActiveField(null);
+              lastFocusedFieldRef.current = 'editor';
+            }}
+            onKeyUp={saveEditorSelection}
+            onMouseUp={saveEditorSelection}
+            onBlur={saveEditorSelection}
+            onInput={() => {
+              saveEditorSelection();
+              setBodyVersion((v) => v + 1);
+            }}
             onPaste={handleEditorPaste}
             className="min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
           />

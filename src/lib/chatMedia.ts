@@ -3,20 +3,166 @@ export interface EmojiCategory {
   emojis: string[];
 }
 
-export const CHAT_EMOJI_GROUPS: EmojiCategory[] = [
+export interface EmojiEntry {
+  emoji: string;
+  keywords: string;
+}
+
+export interface EmojiCatalogGroup {
+  id: string;
+  label: string;
+  icon: string;
+  items: EmojiEntry[];
+}
+
+export const EMOJI_CATALOG: EmojiCatalogGroup[] = [
   {
+    id: 'reazioni',
     label: 'Frequenti & Reazioni',
-    emojis: ['👍', '👏', '🙏', '✅', '🎉', '🔥', '❤️', '💯', '👌', '🤝', '⭐', '🚀'],
+    icon: '👍',
+    items: [
+      { emoji: '👍', keywords: 'ok pollice su approvo bene yes like' },
+      { emoji: '👏', keywords: 'applausi bravo complimenti ottimo' },
+      { emoji: '🙏', keywords: 'grazie prego favore mani giunte' },
+      { emoji: '✅', keywords: 'fatto completato check ok spunta confermato' },
+      { emoji: '🎉', keywords: 'festa auguri celebrazione congratulazioni party' },
+      { emoji: '🔥', keywords: 'fuoco top bomba super fantastico' },
+      { emoji: '❤️', keywords: 'cuore amore grazie affetto' },
+      { emoji: '💯', keywords: 'cento perfetto massimo top' },
+      { emoji: '👌', keywords: 'perfetto ok daccordo inteso' },
+      { emoji: '🤝', keywords: 'accordo stretta mano collaborazione partnership' },
+      { emoji: '⭐', keywords: 'stella preferito importante voto' },
+      { emoji: '🚀', keywords: 'razzo lancio partenza veloce forza' },
+      { emoji: '💡', keywords: 'idea lampadina spunto suggerimento' },
+      { emoji: '👀', keywords: 'occhi guardo controllo vedo attenzione' },
+      { emoji: '💪', keywords: 'forza muscolo energia coraggio team' },
+      { emoji: '🏆', keywords: 'trofeo vittoria premio migliore' },
+    ],
   },
   {
-    label: 'Espressioni',
-    emojis: ['😊', '😄', '😁', '😅', '😉', '🤔', '😮', '🥳', '😎', '🙌', '🤩', '😇'],
+    id: 'faccine',
+    label: 'Faccine & Emozioni',
+    icon: '😊',
+    items: [
+      { emoji: '😊', keywords: 'sorriso felice gentile cordiale grazie' },
+      { emoji: '😄', keywords: 'risata contento sorriso allegro' },
+      { emoji: '😁', keywords: 'sorrisone entusiasmo felice' },
+      { emoji: '😅', keywords: 'sudore imbarazzo sollievo haha' },
+      { emoji: '😂', keywords: 'ridere lacrime divertente lol' },
+      { emoji: '😉', keywords: 'occhiolino intesa simpatico' },
+      { emoji: '🙂', keywords: 'sorriso leggero cordiale' },
+      { emoji: '😍', keywords: 'innamorato cuori adoro fantastico' },
+      { emoji: '🤩', keywords: 'stelle entusiasta wow meraviglioso' },
+      { emoji: '😎', keywords: 'occhiali cool figo rilassato' },
+      { emoji: '🤔', keywords: 'pensieroso dubbio rifletto domanda' },
+      { emoji: '😮', keywords: 'sorpreso wow stupore' },
+      { emoji: '🥳', keywords: 'festa compleanno auguri party' },
+      { emoji: '😇', keywords: 'angelo innocente bravo buono' },
+      { emoji: '🙌', keywords: 'evviva mani alzate gioia successo' },
+      { emoji: '👋', keywords: 'ciao saluto benvenuto arrivederci' },
+      { emoji: '🤗', keywords: 'abbraccio affetto benvenuto' },
+      { emoji: '😌', keywords: 'sollievo sereno calma' },
+      { emoji: '😔', keywords: 'dispiaciuto triste peccato scusa' },
+      { emoji: '🙏', keywords: 'scusa favore grazie' },
+    ],
   },
   {
+    id: 'ufficio',
     label: 'Ufficio & Lavoro',
-    emojis: ['📄', '📎', '📧', '📅', '📞', '💼', '☕', '⏰', '💡', '📊', '📌', '🔍'],
+    icon: '💼',
+    items: [
+      { emoji: '📄', keywords: 'documento file pagina contratto pdf' },
+      { emoji: '📎', keywords: 'graffetta allegato file email' },
+      { emoji: '📧', keywords: 'email posta messaggio lettera' },
+      { emoji: '📅', keywords: 'calendario data appuntamento riunione scadenza' },
+      { emoji: '📞', keywords: 'telefono chiamata numero contatto' },
+      { emoji: '💼', keywords: 'lavoro valigetta ufficio business progetto' },
+      { emoji: '☕', keywords: 'caffe pausa break colazione' },
+      { emoji: '⏰', keywords: 'sveglia orario scadenza promemoria urgente' },
+      { emoji: '📊', keywords: 'grafico dati report statistiche analisi' },
+      { emoji: '📈', keywords: 'crescita aumento positivo vendite' },
+      { emoji: '📌', keywords: 'puntina nota fissato importante' },
+      { emoji: '🔍', keywords: 'lente cerca analisi controllo verifica' },
+      { emoji: '📝', keywords: 'appunti nota scrivere bozza verbale' },
+      { emoji: '📁', keywords: 'cartella archivio drive' },
+      { emoji: '💻', keywords: 'computer laptop smart working meet' },
+      { emoji: '🔒', keywords: 'lucchetto privato sicurezza password riservato' },
+    ],
+  },
+  {
+    id: 'viaggi',
+    label: 'Viaggi & Logistica',
+    icon: '✈️',
+    items: [
+      { emoji: '✈️', keywords: 'aereo volo viaggio aeroporto partenza' },
+      { emoji: '🚆', keywords: 'treno frecciarossa italo stazione viaggio' },
+      { emoji: '🚗', keywords: 'auto macchina spostamento trasferta' },
+      { emoji: '🏨', keywords: 'hotel albergo prenotazione camera soggiorno' },
+      { emoji: '📍', keywords: 'posizione luogo indirizzo mappa sede' },
+      { emoji: '🧳', keywords: 'valigia bagaglio trasferta viaggio' },
+      { emoji: '📦', keywords: 'pacco spedizione consegna ordine corriere' },
+      { emoji: '🍽️', keywords: 'pranzo cena ristorante tavolo' },
+      { emoji: '🥂', keywords: 'brindisi aperitivo evento auguri' },
+      { emoji: '☀️', keywords: 'sole estate meteo buongiorno' },
+      { emoji: '🌤️', keywords: 'meteo nuvole giorno' },
+      { emoji: '🎂', keywords: 'torta compleanno festa auguri' },
+    ],
+  },
+  {
+    id: 'simboli',
+    label: 'Simboli & Stati',
+    icon: '⚡',
+    items: [
+      { emoji: '❗', keywords: 'attenzione esclamativo urgente importante' },
+      { emoji: '❓', keywords: 'domanda dubbio quesito punto interrogativo' },
+      { emoji: '⚠️', keywords: 'avviso attenzione allerta pericolo' },
+      { emoji: '❌', keywords: 'no errore annullato chiuso rifiutato' },
+      { emoji: '⏳', keywords: 'clessidra attesa in corso tempo' },
+      { emoji: '🔄', keywords: 'aggiorna sincronizza ripeti ciclo' },
+      { emoji: '➡️', keywords: 'freccia avanti prossimo vedi' },
+      { emoji: '✨', keywords: 'scintille magia nuovo speciale ai' },
+      { emoji: '⚡', keywords: 'fulmine veloce rapido urgente' },
+      { emoji: '🟢', keywords: 'verde disponibile attivo ok' },
+      { emoji: '🟡', keywords: 'giallo attesa occupato attenzione' },
+      { emoji: '🔴', keywords: 'rosso urgente fermo offline' },
+      { emoji: '💶', keywords: 'euro soldi fattura pagamento prezzo preventivo' },
+      { emoji: '🧾', keywords: 'scontrino ricevuta fattura spesa' },
+      { emoji: '🎯', keywords: 'obiettivo target focus centro' },
+      { emoji: '🗓️', keywords: 'agenda programma pianificazione' },
+    ],
   },
 ];
+
+export const CHAT_EMOJI_GROUPS: EmojiCategory[] = EMOJI_CATALOG.map((grp) => ({
+  label: grp.label,
+  emojis: grp.items.map((item) => item.emoji),
+}));
+
+const RECENT_EMOJIS_KEY = 'zeno_recent_emojis_v1';
+const MAX_RECENT_EMOJIS = 12;
+
+export function loadRecentEmojis(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_EMOJIS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, MAX_RECENT_EMOJIS);
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentEmoji(emoji: string): string[] {
+  const prev = loadRecentEmojis().filter((e) => e !== emoji);
+  const next = [emoji, ...prev].slice(0, MAX_RECENT_EMOJIS);
+  try {
+    localStorage.setItem(RECENT_EMOJIS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
 
 export interface ChatStickerDef {
   id: string;

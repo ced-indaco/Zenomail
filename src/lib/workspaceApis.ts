@@ -196,6 +196,7 @@ export interface CreateEventPayload {
   summary: string;
   description?: string;
   location?: string;
+  isAllDay?: boolean;
   startDateTime: string;
   endDateTime: string;
   attendees?: string[];
@@ -203,17 +204,37 @@ export interface CreateEventPayload {
   colorOption?: CalendarEventColorOption | null;
 }
 
+function addOneDayIsoDate(ymd: string): string {
+  const parts = ymd.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return ymd;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + 1));
+  return d.toISOString().slice(0, 10);
+}
+
 export async function createEvent(
   token: string,
   calendarId: string,
   payload: CreateEventPayload
 ): Promise<WorkspaceEvent> {
+  const startObj = payload.isAllDay
+    ? { date: payload.startDateTime.slice(0, 10) }
+    : { dateTime: new Date(payload.startDateTime).toISOString() };
+
+  const endDateInclusive = payload.endDateTime.slice(0, 10);
+  const startDateOnly = payload.startDateTime.slice(0, 10);
+  const effectiveEndDate =
+    endDateInclusive >= startDateOnly ? endDateInclusive : startDateOnly;
+
+  const endObj = payload.isAllDay
+    ? { date: addOneDayIsoDate(effectiveEndDate) }
+    : { dateTime: new Date(payload.endDateTime).toISOString() };
+
   const body: Record<string, unknown> = {
     summary: payload.summary,
     description: payload.description || '',
     location: payload.location || '',
-    start: { dateTime: new Date(payload.startDateTime).toISOString() },
-    end: { dateTime: new Date(payload.endDateTime).toISOString() },
+    start: startObj,
+    end: endObj,
     attendees: (payload.attendees || [])
       .filter((e) => e.trim())
       .map((email) => ({ email: email.trim() })),
@@ -243,6 +264,82 @@ export async function createEvent(
     `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events${query}`,
     {
       method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export interface UpdateEventPayload {
+  summary: string;
+  description?: string;
+  location?: string;
+  isAllDay?: boolean;
+  startDateTime: string;
+  endDateTime: string;
+  attendees?: string[];
+  addMeetLink?: boolean;
+  alreadyHasMeetLink?: boolean;
+  colorOption?: CalendarEventColorOption | null;
+  existingPrivateProps?: Record<string, string>;
+}
+
+export async function updateEvent(
+  token: string,
+  calendarId: string,
+  eventId: string,
+  payload: UpdateEventPayload
+): Promise<WorkspaceEvent> {
+  const startDateOnly = payload.startDateTime.slice(0, 10);
+  const endDateInclusive = payload.endDateTime.slice(0, 10);
+  const effectiveEndDate =
+    endDateInclusive >= startDateOnly ? endDateInclusive : startDateOnly;
+
+  const startObj = payload.isAllDay
+    ? { date: startDateOnly, dateTime: null }
+    : { dateTime: new Date(payload.startDateTime).toISOString(), date: null };
+
+  const endObj = payload.isAllDay
+    ? { date: addOneDayIsoDate(effectiveEndDate), dateTime: null }
+    : { dateTime: new Date(payload.endDateTime).toISOString(), date: null };
+
+  const body: Record<string, unknown> = {
+    summary: payload.summary,
+    description: payload.description ?? '',
+    location: payload.location ?? '',
+    start: startObj,
+    end: endObj,
+    attendees: (payload.attendees || [])
+      .filter((e) => e.trim())
+      .map((email) => ({ email: email.trim() })),
+  };
+
+  if (payload.colorOption !== undefined) {
+    const nextPrivate: Record<string, string | null> = {
+      ...(payload.existingPrivateProps || {}),
+      zenoColor: payload.colorOption ? payload.colorOption.hex : null,
+    };
+    body.colorId = payload.colorOption ? payload.colorOption.googleColorId : null;
+    body.extendedProperties = {
+      private: nextPrivate,
+    };
+  }
+
+  const shouldCreateMeet = Boolean(payload.addMeetLink && !payload.alreadyHasMeetLink);
+  if (shouldCreateMeet) {
+    body.conferenceData = {
+      createRequest: {
+        requestId: `zeno-upd-${Date.now()}`,
+        conferenceSolutionKey: { type: 'hangoutsMeet' },
+      },
+    };
+  }
+
+  const query = shouldCreateMeet ? '?conferenceDataVersion=1' : '';
+  return googleApiFetch<WorkspaceEvent>(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}${query}`,
+    {
+      method: 'PATCH',
       body: JSON.stringify(body),
     }
   );
@@ -596,6 +693,14 @@ export async function listTasks(token: string, taskListId: string): Promise<Work
   return res.items || [];
 }
 
+function formatTaskDueRfc3339(rawDue: string): string {
+  const trimmed = rawDue.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T00:00:00.000Z`;
+  }
+  return new Date(trimmed).toISOString();
+}
+
 export async function createTask(
   token: string,
   taskListId: string,
@@ -603,7 +708,7 @@ export async function createTask(
 ): Promise<WorkspaceTask> {
   const body: Record<string, string> = { title: payload.title };
   if (payload.notes) body.notes = payload.notes;
-  if (payload.due) body.due = new Date(payload.due).toISOString();
+  if (payload.due) body.due = formatTaskDueRfc3339(payload.due);
   const query = payload.parent ? `?parent=${encodeURIComponent(payload.parent)}` : '';
   return googleApiFetch<WorkspaceTask>(
     token,
@@ -615,18 +720,38 @@ export async function createTask(
   );
 }
 
+export interface UpdateTaskPatch {
+  title?: string;
+  notes?: string | null;
+  status?: 'needsAction' | 'completed';
+  due?: string | null;
+}
+
 export async function updateTask(
   token: string,
   taskListId: string,
   taskId: string,
-  patch: Partial<Pick<WorkspaceTask, 'title' | 'notes' | 'status' | 'due'>>
+  patch: UpdateTaskPatch
 ): Promise<WorkspaceTask> {
+  const body: Record<string, unknown> = {};
+  if (patch.title !== undefined) body.title = patch.title;
+  if (patch.notes !== undefined) body.notes = patch.notes ?? '';
+  if (patch.status !== undefined) {
+    body.status = patch.status;
+    if (patch.status === 'needsAction') {
+      body.completed = null;
+    }
+  }
+  if (patch.due !== undefined) {
+    body.due = patch.due ? formatTaskDueRfc3339(patch.due) : null;
+  }
+
   return googleApiFetch<WorkspaceTask>(
     token,
     `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
     {
       method: 'PATCH',
-      body: JSON.stringify(patch),
+      body: JSON.stringify(body),
     }
   );
 }

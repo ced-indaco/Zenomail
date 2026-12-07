@@ -6,6 +6,7 @@ import {
   Circle,
   ListChecks,
   ListTodo,
+  Pencil,
   Plus,
   RefreshCw,
   Square,
@@ -22,14 +23,21 @@ import {
   WorkspaceTaskList,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface TasksViewProps {
   token: string;
+  refreshTrigger?: number;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
-export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNotify }) => {
+export const TasksView: React.FC<TasksViewProps> = ({
+  token,
+  refreshTrigger = 0,
+  onAuthExpired,
+  onNotify,
+}) => {
   const [lists, setLists] = useState<WorkspaceTaskList[]>([]);
   const [activeListId, setActiveListId] = useState<string>('');
   const [tasks, setTasks] = useState<WorkspaceTask[]>([]);
@@ -43,6 +51,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
   // Checklist sub-items UI state keyed by parent task ID
   const [subItemDrafts, setSubItemDrafts] = useState<Record<string, string>>({});
   const [openChecklistTaskIds, setOpenChecklistTaskIds] = useState<Record<string, boolean>>({});
+  const [editingTask, setEditingTask] = useState<WorkspaceTask | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDue, setEditDue] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editStatus, setEditStatus] = useState<'needsAction' | 'completed'>('needsAction');
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{
+    task: WorkspaceTask;
+    isSubItem: boolean;
+  } | null>(null);
   const [mutating, setMutating] = useState(false);
 
   const loadTasks = useCallback(async () => {
@@ -67,7 +84,7 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
 
   useEffect(() => {
     void loadTasks();
-  }, [loadTasks]);
+  }, [loadTasks, refreshTrigger]);
 
   const subtasksByParent = useMemo(() => {
     const map: Record<string, WorkspaceTask[]> = {};
@@ -177,8 +194,48 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
     }
   };
 
-  const handleDeleteTaskNow = async (task: WorkspaceTask, isSubItem = false) => {
-    if (mutating) return;
+  const openEditTaskModal = (task: WorkspaceTask) => {
+    setEditingTask(task);
+    setEditTitle(task.title || '');
+    setEditNotes(task.notes || '');
+    setEditDue(task.due ? task.due.slice(0, 10) : '');
+    setEditStatus(task.status);
+  };
+
+  const handleSaveTaskEdit = async () => {
+    if (mutating || !editingTask || !editTitle.trim()) return;
+    const listId = activeListId || '@default';
+    setMutating(true);
+    try {
+      const updated = await updateTask(token, listId, editingTask.id, {
+        title: editTitle.trim(),
+        notes: editNotes.trim(),
+        status: editStatus,
+        ...(editingTask.parent ? {} : { due: editDue.trim() ? editDue.trim() : null }),
+      });
+      setTasks((prev) =>
+        prev.map((item) => (item.id === editingTask.id ? { ...item, ...updated } : item))
+      );
+      setEditingTask(null);
+      onNotify(
+        editingTask.parent ? 'Voce checklist aggiornata.' : 'Attività aggiornata in Google Tasks.',
+        'success'
+      );
+      await loadTasks();
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Errore aggiornamento attività.', 'error');
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleConfirmDeleteTask = async () => {
+    if (mutating || !confirmDeleteTarget) return;
+    const { task, isSubItem } = confirmDeleteTarget;
     const listId = activeListId || '@default';
     setMutating(true);
     try {
@@ -186,6 +243,7 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
       setTasks((prev) =>
         prev.filter((item) => item.id !== task.id && item.parent !== task.id)
       );
+      setConfirmDeleteTarget(null);
       if (!isSubItem) {
         onNotify('Attività eliminata da Google Tasks.', 'success');
       }
@@ -396,6 +454,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                           <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
+                              disabled={mutating}
+                              onClick={() => openEditTaskModal(t)}
+                              className="rounded p-1.5 text-slate-400 hover:bg-sky-50 hover:text-[#0F6CBD] disabled:opacity-50 dark:hover:bg-sky-950/40 dark:hover:text-[#479EF5]"
+                              title="Modifica attività"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() =>
                                 setOpenChecklistTaskIds((prev) => ({
                                   ...prev,
@@ -415,7 +482,7 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                             <button
                               type="button"
                               disabled={mutating}
-                              onClick={() => void handleDeleteTaskNow(t)}
+                              onClick={() => setConfirmDeleteTarget({ task: t, isSubItem: false })}
                               className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                               title="Elimina attività"
                             >
@@ -455,15 +522,28 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
                                       {sub.title}
                                     </span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    disabled={mutating}
-                                    onClick={() => void handleDeleteTaskNow(sub, true)}
-                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:text-red-600 group-hover/sub:opacity-100 dark:hover:text-red-400"
-                                    title="Rimuovi voce"
-                                  >
-                                    <X className="h-3.5 w-3.5" />
-                                  </button>
+                                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/sub:opacity-100">
+                                    <button
+                                      type="button"
+                                      disabled={mutating}
+                                      onClick={() => openEditTaskModal(sub)}
+                                      className="rounded p-0.5 text-slate-400 hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                      title="Modifica voce"
+                                    >
+                                      <Pencil className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={mutating}
+                                      onClick={() =>
+                                        setConfirmDeleteTarget({ task: sub, isSubItem: true })
+                                      }
+                                      className="rounded p-0.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                                      title="Rimuovi voce"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
                                 </div>
                               );
                             })}
@@ -508,6 +588,142 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, onAuthExpired, onNo
           </div>
         </div>
       </div>
+
+      {/* Edit Task Modal */}
+      {editingTask && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-3 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !mutating) setEditingTask(null);
+          }}
+        >
+          <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                {editingTask.parent ? 'Modifica voce checklist' : 'Modifica attività'}
+              </h3>
+              <button
+                type="button"
+                disabled={mutating}
+                onClick={() => setEditingTask(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Chiudi"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="zeno-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 text-sm">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Titolo
+                </label>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && editTitle.trim()) {
+                      e.preventDefault();
+                      void handleSaveTaskEdit();
+                    }
+                  }}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              {!editingTask.parent && (
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      Data di scadenza
+                    </label>
+                    {editDue && (
+                      <button
+                        type="button"
+                        onClick={() => setEditDue('')}
+                        className="text-[11px] font-medium text-slate-500 hover:text-red-600 dark:text-slate-400"
+                      >
+                        Rimuovi scadenza
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="date"
+                    value={editDue}
+                    onChange={(e) => setEditDue(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Note
+                </label>
+                <textarea
+                  rows={3}
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  placeholder="Dettagli o promemoria..."
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={editStatus === 'completed'}
+                  onChange={(e) =>
+                    setEditStatus(e.target.checked ? 'completed' : 'needsAction')
+                  }
+                  className="h-4 w-4 rounded accent-[#0F6CBD]"
+                />
+                Segna come completata
+              </label>
+            </div>
+
+            <div className="flex shrink-0 justify-end gap-2.5 border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/50">
+              <button
+                type="button"
+                disabled={mutating}
+                onClick={() => setEditingTask(null)}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                disabled={!editTitle.trim() || mutating}
+                onClick={() => void handleSaveTaskEdit()}
+                className="rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                Salva modifiche
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteTarget)}
+        title={
+          confirmDeleteTarget?.isSubItem
+            ? 'Rimuovere questa voce checklist?'
+            : 'Eliminare questa attività?'
+        }
+        description={
+          confirmDeleteTarget?.isSubItem
+            ? 'La voce verrà eliminata definitivamente da Google Tasks.'
+            : 'L’attività e le eventuali voci della checklist verranno eliminate definitivamente da Google Tasks.'
+        }
+        details={confirmDeleteTarget ? [confirmDeleteTarget.task.title] : undefined}
+        confirmLabel="Elimina"
+        variant="danger"
+        loading={mutating}
+        onConfirm={() => void handleConfirmDeleteTask()}
+        onCancel={() => setConfirmDeleteTarget(null)}
+      />
     </div>
   );
 };

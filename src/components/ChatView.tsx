@@ -38,8 +38,9 @@ import {
   WorkspaceContact,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
-import { CHAT_EMOJI_GROUPS, CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/chatMedia';
+import { CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/chatMedia';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
+import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
 
 interface ChatViewProps {
@@ -1624,27 +1625,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
 
                     {pickerMode === 'emoji' ? (
-                      <div className="zeno-scroll max-h-56 space-y-2.5 overflow-y-auto">
-                        {CHAT_EMOJI_GROUPS.map((grp) => (
-                          <div key={grp.label}>
-                            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                              {grp.label}
-                            </p>
-                            <div className="mt-1 grid grid-cols-6 gap-1">
-                              {grp.emojis.map((em) => (
-                                <button
-                                  key={em}
-                                  type="button"
-                                  onClick={() => handleInsertEmoji(em)}
-                                  className="flex h-8 items-center justify-center rounded-md text-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-                                >
-                                  {em}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
+                      <EmojiPickerPanel onSelectEmoji={handleInsertEmoji} maxHeightClass="max-h-56" />
                     ) : (
                       <div className="zeno-scroll grid max-h-60 grid-cols-2 gap-2 overflow-y-auto">
                         {CHAT_STICKERS.map((st) => (

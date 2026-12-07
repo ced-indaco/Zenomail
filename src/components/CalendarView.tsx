@@ -8,6 +8,7 @@ import {
   ExternalLink,
   MapPin,
   Palette,
+  Pencil,
   Plus,
   RefreshCw,
   Trash2,
@@ -22,17 +23,20 @@ import {
   listCalendars,
   listEvents,
   resolveEventAccentColor,
+  updateEvent,
   updateEventColor,
   WorkspaceCalendar,
   WorkspaceEvent,
   ZENO_EVENT_COLORS,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
+import { ConfirmDialog } from './ConfirmDialog';
 
 type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
 
 interface CalendarViewProps {
   token: string;
+  refreshTrigger?: number;
   initialDraftEvent?: {
     summary: string;
     description: string;
@@ -90,8 +94,16 @@ function toLocalDateInput(date: Date): string {
   )}:${pad(date.getMinutes())}`;
 }
 
+function subtractOneDayIsoDate(ymd: string): string {
+  const parts = ymd.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return ymd;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] - 1));
+  return d.toISOString().slice(0, 10);
+}
+
 export const CalendarView: React.FC<CalendarViewProps> = ({
   token,
+  refreshTrigger = 0,
   initialDraftEvent,
   onClearInitialDraftEvent,
   onAuthExpired,
@@ -124,12 +136,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [selectedEvent, setSelectedEvent] = useState<WorkspaceEvent | null>(null);
 
-  // Create Event modal state
+  // Create / Edit Event modal state
   const [showNewModal, setShowNewModal] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<WorkspaceEvent | null>(null);
   const [summary, setSummary] = useState('');
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
   const [attendees, setAttendees] = useState('');
+  const [isAllDay, setIsAllDay] = useState(false);
   const [startDt, setStartDt] = useState(() => {
     const d = new Date();
     d.setMinutes(0, 0, 0);
@@ -154,6 +168,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   });
   const [quickColorTarget, setQuickColorTarget] = useState<WorkspaceEvent | null>(null);
   const [savingColorId, setSavingColorId] = useState<string | null>(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<WorkspaceEvent | null>(null);
 
   const [mutating, setMutating] = useState(false);
 
@@ -325,10 +340,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   useEffect(() => {
     loadCalendarData();
-  }, [loadCalendarData]);
+  }, [loadCalendarData, refreshTrigger]);
 
   useEffect(() => {
     if (initialDraftEvent) {
+      setEditingEvent(null);
+      setIsAllDay(false);
       setSummary(initialDraftEvent.summary);
       setDescription(initialDraftEvent.description);
       setAttendees(initialDraftEvent.attendees);
@@ -408,26 +425,120 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
   }, [viewMode, cursorDate, visibleDays]);
 
-  const handleCreateEventNow = async () => {
+  const openNewEventModal = () => {
+    const startDefault = new Date();
+    startDefault.setMinutes(0, 0, 0);
+    startDefault.setHours(startDefault.getHours() + 1);
+    const endDefault = new Date(startDefault.getTime() + 60 * 60_000);
+    setEditingEvent(null);
+    setSummary('');
+    setLocation('');
+    setDescription('');
+    setAttendees('');
+    setIsAllDay(false);
+    setStartDt(toLocalDateInput(startDefault));
+    setEndDt(toLocalDateInput(endDefault));
+    setAddMeetLink(true);
+    setNewEventColor(null);
+    setShowNewModal(true);
+  };
+
+  const openEditEventModal = (ev: WorkspaceEvent) => {
+    const allDay = !ev.start.dateTime && Boolean(ev.start.date);
+    setEditingEvent(ev);
+    setSelectedEvent(null);
+    setSummary(ev.summary || '');
+    setLocation(ev.location || '');
+    setDescription(ev.description || '');
+    setAttendees(
+      (ev.attendees || [])
+        .map((a) => a.email)
+        .filter(Boolean)
+        .join(', ')
+    );
+    setIsAllDay(allDay);
+
+    if (allDay) {
+      const startYmd = (ev.start.date || toLocalDateInput(new Date())).slice(0, 10);
+      const rawEndYmd = ev.end?.date ? ev.end.date.slice(0, 10) : '';
+      const inclusiveEnd = rawEndYmd ? subtractOneDayIsoDate(rawEndYmd) : startYmd;
+      setStartDt(startYmd);
+      setEndDt(inclusiveEnd >= startYmd ? inclusiveEnd : startYmd);
+    } else {
+      const startDate = ev.start.dateTime ? new Date(ev.start.dateTime) : new Date();
+      const endDate = ev.end?.dateTime
+        ? new Date(ev.end.dateTime)
+        : new Date(startDate.getTime() + 60 * 60_000);
+      setStartDt(toLocalDateInput(startDate));
+      setEndDt(toLocalDateInput(endDate));
+    }
+
+    setAddMeetLink(Boolean(ev.hangoutLink));
+    const currentHex = resolveEventAccentColor(ev, localColorOverrides).toLowerCase();
+    const matchedColor =
+      ZENO_EVENT_COLORS.find((c) => c.hex.toLowerCase() === currentHex) || null;
+    setNewEventColor(matchedColor);
+    setShowNewModal(true);
+  };
+
+  const handleToggleAllDay = (nextAllDay: boolean) => {
+    setIsAllDay(nextAllDay);
+    if (nextAllDay) {
+      const s = (startDt || toLocalDateInput(new Date())).slice(0, 10);
+      const e = (endDt || s).slice(0, 10);
+      setStartDt(s);
+      setEndDt(e >= s ? e : s);
+    } else {
+      const s = (startDt || toLocalDateInput(new Date())).slice(0, 10);
+      const e = (endDt || s).slice(0, 10);
+      setStartDt(`${s}T09:00`);
+      setEndDt(`${e >= s ? e : s}T10:00`);
+    }
+  };
+
+  const handleSaveEventNow = async () => {
     if (mutating) return;
     setMutating(true);
     try {
-      const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
-      await createEvent(token, targetCal, {
-        summary: summary.trim() || 'Nuova riunione',
-        location: location.trim(),
-        description: description.trim(),
-        startDateTime: startDt,
-        endDateTime: endDt,
-        attendees: attendees
-          .split(',')
-          .map((a) => a.trim())
-          .filter(Boolean),
-        addMeetLink,
-        colorOption: newEventColor,
-      });
-      onNotify('Evento creato in Google Calendar.', 'success');
+      const attendeeList = attendees
+        .split(',')
+        .map((a) => a.trim())
+        .filter(Boolean);
+
+      if (editingEvent) {
+        const calId = editingEvent.calendarId || 'primary';
+        const updated = await updateEvent(token, calId, editingEvent.id, {
+          summary: summary.trim() || 'Nuova riunione',
+          location: location.trim(),
+          description: description.trim(),
+          isAllDay,
+          startDateTime: startDt,
+          endDateTime: endDt,
+          attendees: attendeeList,
+          addMeetLink,
+          alreadyHasMeetLink: Boolean(editingEvent.hangoutLink),
+          colorOption: newEventColor,
+          existingPrivateProps: editingEvent.extendedProperties?.private,
+        });
+        persistLocalColorOverride(calId, updated.id || editingEvent.id, newEventColor ? newEventColor.hex : null);
+        onNotify('Evento aggiornato in Google Calendar.', 'success');
+      } else {
+        const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
+        await createEvent(token, targetCal, {
+          summary: summary.trim() || 'Nuova riunione',
+          location: location.trim(),
+          description: description.trim(),
+          isAllDay,
+          startDateTime: startDt,
+          endDateTime: endDt,
+          attendees: attendeeList,
+          addMeetLink,
+          colorOption: newEventColor,
+        });
+        onNotify('Evento creato in Google Calendar.', 'success');
+      }
       setShowNewModal(false);
+      setEditingEvent(null);
       setSummary('');
       setLocation('');
       setDescription('');
@@ -445,12 +556,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
   };
 
-  const handleDeleteEventNow = async (ev: WorkspaceEvent) => {
-    if (mutating) return;
+  const handleConfirmDeleteEvent = async () => {
+    if (mutating || !confirmDeleteTarget) return;
+    const ev = confirmDeleteTarget;
     setMutating(true);
     try {
       await deleteEvent(token, ev.calendarId || 'primary', ev.id);
       onNotify('Evento eliminato da Google Calendar.', 'success');
+      setConfirmDeleteTarget(null);
       setSelectedEvent(null);
       await loadCalendarData();
     } catch (err) {
@@ -480,7 +593,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setShowNewModal(true)}
+            onClick={openNewEventModal}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
           >
             <Plus className="h-4 w-4" />
@@ -667,17 +780,31 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                               />
                               <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
                             </span>
-                            <span
-                              role="button"
-                              tabIndex={-1}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setQuickColorTarget(ev);
-                              }}
-                              title="Cambia colore evento"
-                              className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700 group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-white"
-                            >
-                              <Palette className="h-2.5 w-2.5" />
+                            <span className="flex shrink-0 items-center gap-0.5">
+                              <span
+                                role="button"
+                                tabIndex={-1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditEventModal(ev);
+                                }}
+                                title="Modifica evento"
+                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                              </span>
+                              <span
+                                role="button"
+                                tabIndex={-1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setQuickColorTarget(ev);
+                                }}
+                                title="Cambia colore evento"
+                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700 group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-white"
+                              >
+                                <Palette className="h-2.5 w-2.5" />
+                              </span>
                             </span>
                           </button>
                         );
@@ -756,12 +883,24 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   {ev.summary || '(Senza titolo)'}
                                 </span>
                               </div>
-                              <div className="flex shrink-0 items-center gap-2">
+                              <div className="flex shrink-0 items-center gap-1.5">
                                 {ev.hangoutLink && (
                                   <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
                                     <Video className="h-3.5 w-3.5" /> Meet
                                   </span>
                                 )}
+                                <span
+                                  role="button"
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openEditEventModal(ev);
+                                  }}
+                                  title="Modifica evento"
+                                  className="rounded p-1 text-slate-400 opacity-70 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-800"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </span>
                                 <span
                                   role="button"
                                   tabIndex={-1}
@@ -861,18 +1000,32 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   />
                                   <span>{startStr}</span>
                                 </div>
-                                <span
-                                  role="button"
-                                  tabIndex={-1}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setQuickColorTarget(ev);
-                                  }}
-                                  title="Cambia colore evento (1 click)"
-                                  className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
-                                >
-                                  <Palette className="h-3 w-3" />
-                                </span>
+                                <div className="flex items-center gap-0.5">
+                                  <span
+                                    role="button"
+                                    tabIndex={-1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openEditEventModal(ev);
+                                    }}
+                                    title="Modifica evento"
+                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </span>
+                                  <span
+                                    role="button"
+                                    tabIndex={-1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setQuickColorTarget(ev);
+                                    }}
+                                    title="Cambia colore evento (1 click)"
+                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
+                                  >
+                                    <Palette className="h-3 w-3" />
+                                  </span>
+                                </div>
                               </div>
                               <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
                                 {ev.summary || '(Senza titolo)'}
@@ -1044,23 +1197,34 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
 
               {/* Sticky Footer */}
-              <div className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/50">
+              <div className="flex flex-wrap shrink-0 items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/50">
                 <button
                   type="button"
                   disabled={mutating}
-                  onClick={() => void handleDeleteEventNow(selectedEvent)}
+                  onClick={() => setConfirmDeleteTarget(selectedEvent)}
                   className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Elimina evento
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedEvent(null)}
-                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                >
-                  Chiudi
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={mutating}
+                    onClick={() => openEditEventModal(selectedEvent)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    Modifica evento
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEvent(null)}
+                    className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    Chiudi
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1137,17 +1301,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         );
       })()}
 
-      {/* New Event Modal (Compact Responsive Grid + Scrollable Body + Pinned Footer) */}
+      {/* New / Edit Event Modal */}
       {showNewModal && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-3 sm:p-4">
           <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Nuovo evento in Google Calendar
+                {editingEvent
+                  ? 'Modifica evento in Google Calendar'
+                  : 'Nuovo evento in Google Calendar'}
               </h3>
               <button
                 type="button"
-                onClick={() => setShowNewModal(false)}
+                onClick={() => {
+                  setShowNewModal(false);
+                  setEditingEvent(null);
+                }}
                 className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                 aria-label="Chiudi"
               >
@@ -1169,13 +1338,30 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 />
               </div>
 
+              <div className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-950/40">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={isAllDay}
+                    onChange={(e) => handleToggleAllDay(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                  />
+                  Evento tutto il giorno
+                </label>
+                {editingEvent && (
+                  <span className="text-[11px] text-slate-400">
+                    Modifica diretta sincronizzata su Google Calendar
+                  </span>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Inizio
+                    {isAllDay ? 'Data inizio' : 'Inizio'}
                   </label>
                   <input
-                    type="datetime-local"
+                    type={isAllDay ? 'date' : 'datetime-local'}
                     value={startDt}
                     onChange={(e) => setStartDt(e.target.value)}
                     className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -1183,10 +1369,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Fine
+                    {isAllDay ? 'Data fine' : 'Fine'}
                   </label>
                   <input
-                    type="datetime-local"
+                    type={isAllDay ? 'date' : 'datetime-local'}
                     value={endDt}
                     onChange={(e) => setEndDt(e.target.value)}
                     className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -1227,10 +1413,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   <input
                     type="checkbox"
                     checked={addMeetLink}
+                    disabled={Boolean(editingEvent?.hangoutLink)}
                     onChange={(e) => setAddMeetLink(e.target.checked)}
-                    className="h-4 w-4 rounded accent-[#0F6CBD]"
+                    className="h-4 w-4 rounded accent-[#0F6CBD] disabled:opacity-60"
                   />
-                  Genera automaticamente link Google Meet
+                  {editingEvent?.hangoutLink
+                    ? 'Link Google Meet già collegato a questo evento'
+                    : 'Genera automaticamente link Google Meet'}
                 </label>
                 {newEventColor && (
                   <button
@@ -1286,7 +1475,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             <div className="flex shrink-0 justify-end gap-2.5 border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/50">
               <button
                 type="button"
-                onClick={() => setShowNewModal(false)}
+                onClick={() => {
+                  setShowNewModal(false);
+                  setEditingEvent(null);
+                }}
                 className="rounded-lg border border-slate-200 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Annulla
@@ -1294,15 +1486,31 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               <button
                 type="button"
                 disabled={!summary.trim() || mutating}
-                onClick={() => void handleCreateEventNow()}
+                onClick={() => void handleSaveEventNow()}
                 className="rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
-                Salva evento
+                {editingEvent ? 'Salva modifiche' : 'Salva evento'}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteTarget)}
+        title="Eliminare questo evento?"
+        description="L’evento verrà rimosso definitivamente da Google Calendar."
+        details={
+          confirmDeleteTarget
+            ? [confirmDeleteTarget.summary || '(Senza titolo)']
+            : undefined
+        }
+        confirmLabel="Elimina evento"
+        variant="danger"
+        loading={mutating}
+        onConfirm={() => void handleConfirmDeleteEvent()}
+        onCancel={() => setConfirmDeleteTarget(null)}
+      />
     </div>
   );
 };

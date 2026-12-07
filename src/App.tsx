@@ -2003,6 +2003,7 @@ export default function App() {
               token={token}
               initialDraftEvent={draftEventFromMail}
               onClearInitialDraftEvent={() => setDraftEventFromMail(null)}
+              refreshTrigger={refreshTrigger}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -2059,6 +2060,7 @@ export default function App() {
           {activeModule === 'tasks' && (
             <TasksView
               token={token}
+              refreshTrigger={refreshTrigger}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -2248,10 +2250,12 @@ export default function App() {
           <GeminiPanel
             token={token}
             userName={userName}
+            userEmail={userEmail}
             activeModuleLabel={
               [...primaryNavItems, ...toolNavItems].find((item) => item.id === activeModule)?.label ||
               'Workspace'
             }
+            contacts={contacts}
             mailContext={activeModule === 'mail' ? activeMailContext : null}
             onClose={() => setGeminiOpen(false)}
             onUseAsEmail={(text) => {
@@ -2265,10 +2269,13 @@ export default function App() {
                 initialBodyText: text,
               });
             }}
+            onOpenCompose={handleOpenCompose}
             onOpenEmailThread={(threadId) => {
               setActiveModule('mail');
               setOpenThreadRequest({ threadId, nonce: Date.now() });
             }}
+            onNavigateModule={(mod) => setActiveModule(mod)}
+            onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             onAuthExpired={handleAuthExpired}
             onNotify={notify}
           />
