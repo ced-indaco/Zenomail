@@ -71,6 +71,7 @@ export interface WorkspaceCalendar {
   id: string;
   summary: string;
   primary?: boolean;
+  selected?: boolean;
   backgroundColor?: string;
   foregroundColor?: string;
   accessRole?: string;
@@ -126,6 +127,7 @@ export const GOOGLE_CALENDAR_COLOR_MAP: Record<string, string> = {
 
 export interface WorkspaceEvent {
   id: string;
+  iCalUID?: string;
   summary?: string;
   description?: string;
   location?: string;
@@ -140,7 +142,7 @@ export interface WorkspaceEvent {
     shared?: Record<string, string>;
   };
   organizer?: { email?: string; displayName?: string; self?: boolean };
-  attendees?: { email: string; displayName?: string; responseStatus?: string }[];
+  attendees?: { email: string; displayName?: string; responseStatus?: string; self?: boolean }[];
   calendarId?: string;
   calendarColor?: string;
 }
@@ -343,6 +345,161 @@ export async function updateEvent(
       body: JSON.stringify(body),
     }
   );
+}
+
+export async function findEventByICalUid(
+  token: string,
+  iCalUID: string,
+  calendarId = 'primary'
+): Promise<WorkspaceEvent | null> {
+  if (!iCalUID.trim()) return null;
+  const params = new URLSearchParams({
+    iCalUID: iCalUID.trim(),
+    maxResults: '5',
+    showDeleted: 'false',
+  });
+  const res = await googleApiFetch<{ items?: WorkspaceEvent[] }>(
+    token,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+      calendarId
+    )}/events?${params.toString()}`
+  );
+  const items = res.items || [];
+  return items[0] ? { ...items[0], calendarId } : null;
+}
+
+export async function syncIcsRsvpToGoogleCalendar(
+  token: string,
+  payload: {
+    iCalUID: string;
+    summary: string;
+    description?: string;
+    location?: string;
+    isAllDay: boolean;
+    startIso: string;
+    endIso: string;
+    organizerEmail?: string;
+    organizerName?: string;
+    attendees?: { email: string; name?: string; partStat?: string }[];
+    userEmail: string;
+    responseStatus: 'accepted' | 'tentative' | 'declined';
+  }
+): Promise<WorkspaceEvent | null> {
+  const existing = await findEventByICalUid(token, payload.iCalUID, 'primary').catch(() => null);
+  const selfLower = payload.userEmail.trim().toLowerCase();
+
+  const buildAttendees = (
+    base: Array<{ email: string; displayName?: string; responseStatus?: string }> = []
+  ) => {
+    const map = new Map<string, { email: string; displayName?: string; responseStatus?: string }>();
+    for (const a of base) {
+      if (a.email) {
+        map.set(a.email.toLowerCase(), {
+          email: a.email,
+          ...(a.displayName ? { displayName: a.displayName } : {}),
+          ...(a.responseStatus ? { responseStatus: a.responseStatus } : {}),
+        });
+      }
+    }
+    const existingSelf = map.get(selfLower);
+    map.set(selfLower, {
+      email: payload.userEmail.trim(),
+      ...(existingSelf?.displayName ? { displayName: existingSelf.displayName } : {}),
+      responseStatus: payload.responseStatus,
+    });
+    return Array.from(map.values());
+  };
+
+  if (existing) {
+    const mergedAttendees = buildAttendees(existing.attendees || []);
+    return googleApiFetch<WorkspaceEvent>(
+      token,
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(
+        existing.id
+      )}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          attendees: mergedAttendees,
+        }),
+      }
+    );
+  }
+
+  // If declining an external invite that isn't even on Calendar yet, do not clutter the calendar
+  if (payload.responseStatus === 'declined') {
+    return null;
+  }
+
+  const startObj = payload.isAllDay
+    ? { date: payload.startIso.slice(0, 10) }
+    : { dateTime: new Date(payload.startIso).toISOString() };
+  const endObj = payload.isAllDay
+    ? { date: payload.endIso.slice(0, 10) }
+    : { dateTime: new Date(payload.endIso).toISOString() };
+
+  const seededAttendees = buildAttendees(
+    (payload.attendees || []).map((a) => ({
+      email: a.email,
+      displayName: a.name,
+      responseStatus:
+        a.partStat === 'ACCEPTED'
+          ? 'accepted'
+          : a.partStat === 'TENTATIVE'
+          ? 'tentative'
+          : a.partStat === 'DECLINED'
+          ? 'declined'
+          : 'needsAction',
+    }))
+  );
+
+  // Try events/import with iCalUID first so future updates/cancellations stay linked
+  try {
+    return await googleApiFetch<WorkspaceEvent>(
+      token,
+      'https://www.googleapis.com/calendar/v3/calendars/primary/events/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          iCalUID: payload.iCalUID,
+          summary: payload.summary,
+          description: payload.description || '',
+          location: payload.location || '',
+          start: startObj,
+          end: endObj,
+          ...(payload.organizerEmail
+            ? {
+                organizer: {
+                  email: payload.organizerEmail,
+                  ...(payload.organizerName ? { displayName: payload.organizerName } : {}),
+                },
+              }
+            : {}),
+          attendees: seededAttendees,
+        }),
+      }
+    );
+  } catch {
+    // Fallback to standard events.insert if organizer domain restrictions prevent /import
+    return createEvent(token, 'primary', {
+      summary: payload.summary,
+      description: [
+        payload.description || '',
+        payload.organizerEmail ? `Organizzatore: ${payload.organizerName || payload.organizerEmail}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      location: payload.location || '',
+      isAllDay: payload.isAllDay,
+      startDateTime: payload.isAllDay
+        ? payload.startIso.slice(0, 10)
+        : new Date(payload.startIso).toISOString(),
+      endDateTime: payload.isAllDay
+        ? payload.endIso.slice(0, 10)
+        : new Date(payload.endIso).toISOString(),
+      attendees: seededAttendees.map((a) => a.email),
+    });
+  }
 }
 
 export async function updateEventColor(
@@ -1801,6 +1958,26 @@ export async function getGoogleSpreadsheetMetadata(
       res.spreadsheetUrl ||
       `https://docs.google.com/spreadsheets/d/${encodeURIComponent(res.spreadsheetId)}/edit`,
     sheetTitles: (res.sheets || []).map((s) => s.properties?.title || '').filter(Boolean),
+  };
+}
+
+export async function getGoogleSpreadsheetValues(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle?: string
+): Promise<{ range: string; values: string[][] }> {
+  const safeSheet = sheetTitle
+    ? `'${sheetTitle.replace(/'/g, "''")}'!A1:Z500`
+    : 'A1:Z500';
+  const res = await googleApiFetch<{ range?: string; values?: string[][] }>(
+    token,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${encodeURIComponent(safeSheet)}?valueRenderOption=FORMATTED_VALUE`
+  );
+  return {
+    range: res.range || safeSheet,
+    values: (res.values || []).map((row) => row.map((cell) => String(cell ?? ''))),
   };
 }
 

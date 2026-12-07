@@ -30,7 +30,9 @@ import {
   ZENO_EVENT_COLORS,
 } from '../lib/workspaceApis';
 import { WorkspaceAuthError } from '../lib/gmailApi';
+import { isLikelyPhysicalLocation } from '../lib/addressExtractor';
 import { ConfirmDialog } from './ConfirmDialog';
+import { OsmMapModal } from './OsmMapModal';
 
 type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
 
@@ -169,6 +171,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [quickColorTarget, setQuickColorTarget] = useState<WorkspaceEvent | null>(null);
   const [savingColorId, setSavingColorId] = useState<string | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<WorkspaceEvent | null>(null);
+  const [osmMapTarget, setOsmMapTarget] = useState<{
+    address: string;
+    mode: 'view' | 'form';
+  } | null>(null);
 
   const [mutating, setMutating] = useState(false);
 
@@ -1106,9 +1112,27 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   {/* Details Column */}
                   <div className="space-y-2.5 text-xs text-slate-700 md:col-span-7 dark:text-slate-300">
                     {selectedEvent.location && (
-                      <div className="flex items-start gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-2.5 py-2 dark:border-slate-800 dark:bg-slate-950/60">
-                        <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        <span className="break-words">{selectedEvent.location}</span>
+                      <div className="flex items-start justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-2.5 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+                        <div className="flex min-w-0 items-start gap-2">
+                          <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <span className="break-words">{selectedEvent.location}</span>
+                        </div>
+                        {isLikelyPhysicalLocation(selectedEvent.location) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOsmMapTarget({
+                                address: selectedEvent.location || '',
+                                mode: 'view',
+                              })
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                            title="Apri mappa gratuita OpenStreetMap"
+                          >
+                            <MapPin className="h-3 w-3" />
+                            Mappa
+                          </button>
+                        )}
                       </div>
                     )}
                     {selectedEvent.hangoutLink && (
@@ -1396,15 +1420,31 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Luogo o sala riunioni
+                    Luogo o indirizzo
                   </label>
-                  <input
-                    type="text"
-                    value={location}
-                    onChange={(e) => setLocation(e.target.value)}
-                    placeholder="Sala Riunioni A"
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={location}
+                      onChange={(e) => setLocation(e.target.value)}
+                      placeholder="Via Roma 10, Milano oppure Sala Riunioni A"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOsmMapTarget({
+                          address: location.trim() || summary.trim() || 'Italia',
+                          mode: 'form',
+                        })
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                      title="Cerca o verifica l’indirizzo su OpenStreetMap (gratuito)"
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      Mappa
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1510,6 +1550,16 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         loading={mutating}
         onConfirm={() => void handleConfirmDeleteEvent()}
         onCancel={() => setConfirmDeleteTarget(null)}
+      />
+
+      <OsmMapModal
+        open={Boolean(osmMapTarget)}
+        initialAddress={osmMapTarget?.address || ''}
+        onClose={() => setOsmMapTarget(null)}
+        onApplyToLocationField={
+          osmMapTarget?.mode === 'form' ? (addr) => setLocation(addr) : undefined
+        }
+        onNotify={onNotify}
       />
     </div>
   );

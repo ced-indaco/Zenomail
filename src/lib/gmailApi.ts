@@ -59,6 +59,7 @@ export interface ParsedMessage {
   precedence?: string;
   xGoogleGroupId?: string;
   deliveredTo?: string;
+  icsParts?: string[];
 }
 
 export type GmailCategory = 'primary' | 'promotions' | 'social' | 'updates' | 'forums';
@@ -398,7 +399,7 @@ function hasNonInlineAttachmentInPart(part: RawGmailPart | undefined): boolean {
 
 function walkParts(
   part: RawGmailPart | undefined,
-  acc: { html: string; text: string; attachments: EmailAttachment[] }
+  acc: { html: string; text: string; icsParts: string[]; attachments: EmailAttachment[] }
 ) {
   if (!part) return;
   const mime = (part.mimeType || '').toLowerCase();
@@ -411,6 +412,18 @@ function walkParts(
 
   const hasAttachmentId = Boolean(part.body?.attachmentId);
   const hasInlineData = Boolean(part.body?.data);
+  const isCalendarPart =
+    mime === 'text/calendar' ||
+    mime === 'application/ics' ||
+    (part.filename || '').toLowerCase().endsWith('.ics');
+
+  if (isCalendarPart && hasInlineData) {
+    const decodedIcs = decodeBase64Url(part.body!.data);
+    if (decodedIcs.trim()) {
+      acc.icsParts.push(decodedIcs);
+    }
+  }
+
   const isTextBodyPart =
     (mime === 'text/html' || mime === 'text/plain') &&
     hasInlineData &&
@@ -466,7 +479,7 @@ export function parseGmailMessage(
   const fromRaw = headers['from'] || '';
   const { name: fromName, email: fromEmail } = parseEmailAddress(fromRaw);
   const labelIds = raw.labelIds || [];
-  const acc = { html: '', text: '', attachments: [] as EmailAttachment[] };
+  const acc = { html: '', text: '', icsParts: [] as string[], attachments: [] as EmailAttachment[] };
 
   if (!options.metadataOnly) {
     walkParts(raw.payload, acc);
@@ -500,6 +513,7 @@ export function parseGmailMessage(
     precedence: headers['precedence'] || '',
     xGoogleGroupId: headers['x-google-group-id'] || '',
     deliveredTo: headers['delivered-to'] || '',
+    icsParts: acc.icsParts.length > 0 ? acc.icsParts : undefined,
   };
 }
 

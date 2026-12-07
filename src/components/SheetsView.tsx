@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   Loader2,
+  Mail,
   Plus,
   RefreshCw,
   Search,
@@ -20,9 +21,12 @@ import {
   WorkspaceContact,
 } from '../lib/workspaceApis';
 import { DriveShareModal } from './DriveShareModal';
+import { MailMergeModal } from './MailMergeModal';
 
 interface SheetsViewProps {
   token: string;
+  userEmail?: string;
+  signature?: string;
   contacts?: WorkspaceContact[];
   searchQuery: string;
   onAuthExpired: () => void;
@@ -32,6 +36,8 @@ interface SheetsViewProps {
 
 export const SheetsView: React.FC<SheetsViewProps> = ({
   token,
+  userEmail = '',
+  signature = '',
   contacts = [],
   searchQuery,
   onAuthExpired,
@@ -54,8 +60,9 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
   const [creating, setCreating] = useState(false);
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
 
-  // Sharing modal state
+  // Sharing & Mail Merge modal state
   const [shareOpen, setShareOpen] = useState(false);
+  const [mailMergeOpen, setMailMergeOpen] = useState(false);
 
   const combinedQuery = (localSearch || searchQuery).trim();
 
@@ -229,6 +236,16 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 Ricarica editor
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMailMergeOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                title="Invia email personalizzate a tutte le righe di questo foglio Google"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                Mail Merge
               </button>
 
               <button
@@ -470,6 +487,17 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
           onNotify={onNotify}
         />
       )}
+
+      <MailMergeModal
+        open={mailMergeOpen}
+        onClose={() => setMailMergeOpen(false)}
+        token={token}
+        userEmail={userEmail}
+        signature={signature}
+        initialSpreadsheet={selectedSheet}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

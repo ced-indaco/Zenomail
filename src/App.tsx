@@ -1937,6 +1937,7 @@ export default function App() {
               token={token}
               userEmail={userEmail}
               userName={userName}
+              signature={preferences.signature}
               selfPhotoUrl={user?.photoURL || null}
               contacts={contacts}
               searchQuery={searchQuery}
@@ -2001,6 +2002,7 @@ export default function App() {
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
               onOpenRulesModule={() => setActiveModule('rules')}
+              onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             />
           </div>
 
@@ -2093,6 +2095,8 @@ export default function App() {
           {activeModule === 'sheets' && (
             <SheetsView
               token={token}
+              userEmail={userEmail}
+              signature={preferences.signature}
               contacts={contacts}
               searchQuery={searchQuery}
               onAuthExpired={handleAuthExpired}

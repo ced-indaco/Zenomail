@@ -17,6 +17,7 @@ import {
   EyeOff,
   FileDown,
   FileEdit,
+  FileSpreadsheet,
   FileText,
   Filter,
   Folder,
@@ -34,6 +35,7 @@ import {
   Loader2,
   Mail,
   MailOpen,
+  MapPin,
   Maximize2,
   MessageCircle,
   MessagesSquare,
@@ -176,12 +178,21 @@ import {
 import { normalizeEmailKey, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
+import { OsmMapModal } from './OsmMapModal';
+import { IcsInviteCard } from './IcsInviteCard';
+import { MailMergeModal } from './MailMergeModal';
+import {
+  ExtractedAddress,
+  extractAddressesFromEmailContent,
+  extractAddressesWithGemini,
+} from '../lib/addressExtractor';
 
 interface MailViewProps {
   isActive?: boolean;
   token: string;
   userEmail: string;
   userName?: string;
+  signature?: string;
   selfPhotoUrl?: string | null;
   contacts: WorkspaceContact[];
   searchQuery: string;
@@ -223,6 +234,7 @@ interface MailViewProps {
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onOpenRulesModule?: () => void;
+  onWorkspaceMutated?: () => void;
 }
 
 type SystemFolderKey =
@@ -302,6 +314,8 @@ export const MailView: React.FC<MailViewProps> = ({
   isActive = true,
   token,
   userEmail,
+  userName = '',
+  signature = '',
   selfPhotoUrl,
   contacts,
   searchQuery,
@@ -338,6 +352,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onContactsChanged,
   presenceByEmail,
   onOpenRulesModule,
+  onWorkspaceMutated,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
@@ -513,6 +528,17 @@ export const MailView: React.FC<MailViewProps> = ({
   const pendingScrollThreadRef = useRef<string | null>(null);
   const [highlightedUnreadMsgIds, setHighlightedUnreadMsgIds] = useState<string[]>([]);
   const [cidMapsByMsgId, setCidMapsByMsgId] = useState<Record<string, Record<string, string>>>({});
+  const [osmMapTarget, setOsmMapTarget] = useState<{
+    address: string;
+    title?: string;
+    thread?: ThreadSummary;
+  } | null>(null);
+  const [geminiLocationsByThread, setGeminiLocationsByThread] = useState<
+    Record<string, ExtractedAddress[]>
+  >({});
+  const [icsLocationsByThread, setIcsLocationsByThread] = useState<Record<string, string[]>>({});
+  const [detectingLocThreadId, setDetectingLocThreadId] = useState<string | null>(null);
+  const [mailMergeOpen, setMailMergeOpen] = useState(false);
   const dragExportUrlsRef = useRef<Set<string>>(new Set());
   const dragExportCacheRef = useRef<
     Map<
@@ -3324,6 +3350,29 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const handleDetectAddressesWithGemini = async (targetThread: ThreadSummary) => {
+    if (detectingLocThreadId) return;
+    setDetectingLocThreadId(targetThread.id);
+    try {
+      const serialized = serializeThreadForGemini(targetThread);
+      const found = await extractAddressesWithGemini(token, serialized);
+      setGeminiLocationsByThread((prev) => ({
+        ...prev,
+        [targetThread.id]: found,
+      }));
+      if (found.length === 0) {
+        onNotify('Nessun indirizzo fisico, hotel o sede rilevato in questa email.', 'success');
+      } else {
+        onNotify(`Rilevat${found.length === 1 ? 'o 1 indirizzo' : `i ${found.length} indirizzi`} con Gemini.`, 'success');
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile estrarre indirizzi con Gemini.', 'error');
+    } finally {
+      setDetectingLocThreadId(null);
+    }
+  };
+
   const handleAddPinnedGroup = () => {
     const clean = newGroupEmail.trim().toLowerCase();
     if (!clean || !clean.includes('@')) {
@@ -3640,6 +3689,33 @@ export const MailView: React.FC<MailViewProps> = ({
       return null;
     })();
 
+    const detectedAddresses = (() => {
+      const combinedText = msgs
+        .map((m) => m.textBody || '')
+        .filter(Boolean)
+        .join('\n\n');
+      const combinedHtml = msgs
+        .map((m) => m.htmlBody || '')
+        .filter(Boolean)
+        .join('\n');
+      const autoFound = extractAddressesFromEmailContent({
+        subject: thread.lastMessage.subject,
+        textBody: combinedText,
+        htmlBody: combinedHtml,
+        extraLocations: icsLocationsByThread[thread.id] || [],
+      });
+      const gemFound = geminiLocationsByThread[thread.id] || [];
+      const seen = new Set<string>();
+      const merged: ExtractedAddress[] = [];
+      for (const item of [...gemFound, ...autoFound]) {
+        const key = item.address.toLowerCase().replace(/[.,;:'"()]/g, '').replace(/\s+/g, ' ');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+      return merged.slice(0, 6);
+    })();
+
     return (
       <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-4 sm:p-6' : 'p-4 sm:p-5'}>
         {mode === 'pane' && (
@@ -3883,7 +3959,10 @@ export const MailView: React.FC<MailViewProps> = ({
                   onScheduleFromEmail(
                     thread.lastMessage.subject,
                     `Rif. email da ${thread.lastMessage.fromName}: ${thread.lastMessage.snippet}`,
-                    thread.lastMessage.fromEmail
+                    thread.lastMessage.fromEmail,
+                    detectedAddresses[0]?.address
+                      ? { location: detectedAddresses[0].address }
+                      : undefined
                   )
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -4021,6 +4100,90 @@ export const MailView: React.FC<MailViewProps> = ({
               </div>
             </div>
           )}
+
+          {/* Zero-Cost Extracted Addresses & Free OpenStreetMap Strip */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {detectedAddresses.length > 0 ? (
+                <>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <MapPin className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Luoghi rilevati:
+                  </span>
+                  {detectedAddresses.map((loc) => (
+                    <div
+                      key={loc.address}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[11px] text-slate-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-slate-200"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOsmMapTarget({
+                            address: loc.address,
+                            title: `${loc.label}: ${loc.address}`,
+                            thread,
+                          })
+                        }
+                        className="inline-flex max-w-[260px] items-center gap-1 truncate font-medium hover:text-emerald-700 dark:hover:text-emerald-300"
+                        title={`Apri "${loc.address}" su mappa gratuita OpenStreetMap`}
+                      >
+                        <span className="truncate">{loc.address}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOsmMapTarget({
+                            address: loc.address,
+                            title: `${loc.label}: ${loc.address}`,
+                            thread,
+                          })
+                        }
+                        className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-600 hover:text-white dark:bg-slate-800 dark:text-emerald-300"
+                        title="Mostra mini-mappa OpenStreetMap"
+                      >
+                        Mappa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onScheduleFromEmail(
+                            thread.lastMessage.subject,
+                            `Rif. email da ${thread.lastMessage.fromName}: ${thread.lastMessage.snippet}`,
+                            thread.lastMessage.fromEmail,
+                            { location: loc.address }
+                          );
+                          onNotify('Indirizzo precompilato nel campo Luogo in Calendar.', 'success');
+                        }}
+                        className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] shadow-2xs hover:bg-[#0F6CBD] hover:text-white dark:bg-slate-800 dark:text-[#479EF5]"
+                        title="Usa questo indirizzo come Luogo in Google Calendar"
+                      >
+                        + Calendar
+                      </button>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                <span className="text-[11px] text-slate-400">
+                  Nessun indirizzo stradale rilevato automaticamente
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={detectingLocThreadId === thread.id}
+              onClick={() => void handleDetectAddressesWithGemini(thread)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              title="Analizza l'email con Gemini per trovare hotel, sedi o indirizzi (a costo €0)"
+            >
+              {detectingLocThreadId === thread.id ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <MapPin className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              )}
+              Cerca indirizzi con Gemini
+            </button>
+          </div>
         </div>
 
         {/* Gemini Thread Summary Card */}
@@ -4371,6 +4534,31 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
                     </div>
 
+                    <IcsInviteCard
+                      token={token}
+                      message={msg}
+                      userEmail={userEmail}
+                      userName={userName}
+                      onOpenMap={(address, title) =>
+                        setOsmMapTarget({ address, title, thread })
+                      }
+                      onWorkspaceMutated={onWorkspaceMutated}
+                      onAuthExpired={onAuthExpired}
+                      onNotify={onNotify}
+                      onIcsLocationsDetected={(locs) => {
+                        setIcsLocationsByThread((prev) => {
+                          const existing = prev[thread.id] || [];
+                          if (
+                            existing.length === locs.length &&
+                            existing.every((v, i) => v === locs[i])
+                          ) {
+                            return prev;
+                          }
+                          return { ...prev, [thread.id]: locs };
+                        });
+                      }}
+                    />
+
                     {visibleAttachments.length > 0 && (
                       <div className="mb-4 flex flex-wrap gap-2">
                         {visibleAttachments.map((att) => {
@@ -4498,10 +4686,20 @@ export const MailView: React.FC<MailViewProps> = ({
                 subject: '',
               })
             }
-            className="mr-1.5 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0]"
+            className="mr-1 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0]"
           >
             <PenSquare className="h-3.5 w-3.5" />
             Nuova email
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMailMergeOpen(true)}
+            className="mr-1.5 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+            title="Invia email personalizzate in blocco leggendo un Google Sheet (Mail Merge)"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Mail Merge</span>
           </button>
 
           <div className="h-5 w-px bg-slate-200 dark:bg-slate-800" />
@@ -7315,6 +7513,42 @@ export const MailView: React.FC<MailViewProps> = ({
           </div>
         </div>
       )}
+
+      <OsmMapModal
+        open={Boolean(osmMapTarget)}
+        initialAddress={osmMapTarget?.address || ''}
+        title={osmMapTarget?.title}
+        onClose={() => setOsmMapTarget(null)}
+        onUseInCalendar={
+          osmMapTarget?.thread
+            ? (addr) => {
+                const t = osmMapTarget.thread!;
+                onScheduleFromEmail(
+                  t.lastMessage.subject,
+                  `Rif. email da ${t.lastMessage.fromName}: ${t.lastMessage.snippet}`,
+                  t.lastMessage.fromEmail,
+                  { location: addr }
+                );
+                onNotify('Indirizzo inserito nel campo Luogo del nuovo evento.', 'success');
+              }
+            : undefined
+        }
+        onNotify={onNotify}
+      />
+
+      <MailMergeModal
+        open={mailMergeOpen}
+        onClose={() => setMailMergeOpen(false)}
+        token={token}
+        userEmail={userEmail}
+        signature={signature}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+        onSentBatch={() => {
+          void loadFolderThreads(undefined, true);
+          onWorkspaceMutated?.();
+        }}
+      />
     </div>
   );
 };
