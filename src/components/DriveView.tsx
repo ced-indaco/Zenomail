@@ -57,6 +57,7 @@ interface DriveViewProps {
     linkHtml?: string;
     attachment?: OutgoingAttachment;
   }) => void;
+  openFileRequest?: { file: DriveFile; nonce: number } | null;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -151,6 +152,7 @@ export const DriveView: React.FC<DriveViewProps> = ({
   isMobile = false,
   contacts = [],
   onAttachToCompose,
+  openFileRequest,
   onAuthExpired,
   onNotify,
 }) => {
@@ -292,6 +294,14 @@ export const DriveView: React.FC<DriveViewProps> = ({
       setViewerLoading(false);
     }
   };
+
+  const handleOpenInZenoRef = useRef(handleOpenInZeno);
+  handleOpenInZenoRef.current = handleOpenInZeno;
+
+  useEffect(() => {
+    if (!openFileRequest?.file) return;
+    void handleOpenInZenoRef.current(openFileRequest.file);
+  }, [openFileRequest?.nonce, openFileRequest?.file]);
 
   const handleDownload = async (file: DriveFile) => {
     setBusyFileId(file.id);

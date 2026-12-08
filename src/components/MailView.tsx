@@ -63,6 +63,7 @@ import {
   Star,
   Tag,
   Trash2,
+  UserCheck,
   UserPlus,
   Users,
   Video,
@@ -81,6 +82,7 @@ import {
   EmailAttachment,
   extractGroupInfoFromMessage,
   findDraftIdByMessageId,
+  getMailboxHistoryId,
   getSingleMessageAsThread,
   getTagDisplayName,
   getThread,
@@ -89,6 +91,7 @@ import {
   GmailLabel,
   hasHistoryUpdatesSince,
   isMessageRealGroupThread,
+  isThreadSoleToMe,
   listGmailFilters,
   listLabels,
   listMessages,
@@ -236,6 +239,7 @@ interface MailViewProps {
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
+  autoMailSyncTick?: number;
   scheduledRefreshTick?: number;
   snoozeRefreshTick?: number;
   draftDirtyTick?: number;
@@ -284,6 +288,7 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
 
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
+const SOLE_TO_ME_FOLDER_ID = '__SOLE_TO_ME__';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
 const SNOOZED_FOLDER_ID = '__SNOOZED__';
 const FOLLOWUP_FOLDER_ID = '__FOLLOWUPS__';
@@ -359,6 +364,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onAuthExpired,
   onNotify,
   refreshTrigger,
+  autoMailSyncTick = 0,
   scheduledRefreshTick,
   snoozeRefreshTick = 0,
   draftDirtyTick = 0,
@@ -376,7 +382,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
-  const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments' | 'sole_to_me'>('all');
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
   const [loadingList, setLoadingList] = useState(true);
@@ -564,6 +570,9 @@ export const MailView: React.FC<MailViewProps> = ({
   } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const folderAbortRef = useRef<AbortController | null>(null);
+  const silentSyncInFlightRef = useRef<boolean>(false);
+  const lastSilentSyncAtRef = useRef<number>(0);
+  const latestMailboxHistoryIdRef = useRef<string | undefined>(undefined);
   const allGroupsRef = useRef<DiscoveredGroup[]>([]);
   const readingPaneRef = useRef<HTMLElement | null>(null);
   const messageCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -711,14 +720,17 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, [foldersW, listW, bottomHPct, onChangePaneWidths]);
 
-  const loadLabelsAndFolders = useCallback(async () => {
-    try {
-      const list = await listLabels(token);
-      setLabels(list);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) onAuthExpired();
-    }
-  }, [token, onAuthExpired]);
+  const loadLabelsAndFolders = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const list = await listLabels(token, false, forceRefresh);
+        setLabels(list);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+      }
+    },
+    [token, onAuthExpired]
+  );
 
   // Discover groups automatically from loaded messages (ignoring newsletters & direct personal mail)
   useEffect(() => {
@@ -789,7 +801,10 @@ export const MailView: React.FC<MailViewProps> = ({
       let labelIds: string[] | undefined = undefined;
       const queryParts: string[] = [];
 
-      if (folder === GROUP_ALL_ID) {
+      if (folder === SOLE_TO_ME_FOLDER_ID) {
+        labelIds = ['INBOX'];
+        queryParts.push(userEmail.trim() ? `to:${userEmail.trim()}` : 'to:me');
+      } else if (folder === GROUP_ALL_ID) {
         const knownParts = allGroupsRef.current
           .slice(0, 15)
           .map((g) => `(${g.query})`);
@@ -818,7 +833,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
       return { labelIds, q: queryParts.join(' ') };
     },
-    [pinnedGroupEmails]
+    [pinnedGroupEmails, userEmail]
   );
 
   const patchThreadFlagsLocally = useCallback(
@@ -1031,7 +1046,7 @@ export const MailView: React.FC<MailViewProps> = ({
         const res = await (mailConversationView ? listThreads : listMessages)(token, {
           labelIds,
           q,
-          maxResults: 20,
+          maxResults: activeFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
           pageToken,
           signal: controller.signal,
         });
@@ -1050,7 +1065,16 @@ export const MailView: React.FC<MailViewProps> = ({
             ? res.threads.filter((t) =>
                 isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
               )
+            : activeFolder === SOLE_TO_ME_FOLDER_ID
+            ? res.threads.filter((t) => isThreadSoleToMe(t, userEmail))
             : res.threads;
+
+        const mailboxHid =
+          res.latestHistoryId ||
+          (await getMailboxHistoryId(token, controller.signal).catch(() => undefined));
+        if (mailboxHid) {
+          latestMailboxHistoryIdRef.current = mailboxHid;
+        }
 
         if (pageToken) {
           setThreads((prev) => {
@@ -1059,7 +1083,7 @@ export const MailView: React.FC<MailViewProps> = ({
             const nextEntry = {
               threads: combined,
               nextPageToken: res.nextPageToken,
-              historyId: res.latestHistoryId || cachedEntry?.historyId,
+              historyId: mailboxHid || cachedEntry?.historyId,
               ts: Date.now(),
             };
             folderCacheRef.current.set(folderCacheKey, nextEntry);
@@ -1071,7 +1095,7 @@ export const MailView: React.FC<MailViewProps> = ({
           const nextEntry = {
             threads: loadedThreads,
             nextPageToken: res.nextPageToken,
-            historyId: res.latestHistoryId,
+            historyId: mailboxHid,
             ts: Date.now(),
           };
           folderCacheRef.current.set(folderCacheKey, nextEntry);
@@ -1104,6 +1128,189 @@ export const MailView: React.FC<MailViewProps> = ({
       buildFolderQueryParams,
       onAuthExpired,
       onNotify,
+      pinnedGroupEmails,
+    ]
+  );
+
+  const syncActiveFolderSilently = useCallback(
+    async (forceCheck = false) => {
+      if (!token) return;
+      if (loadingList || loadingMore || silentSyncInFlightRef.current) return;
+      if (
+        activeFolder === SCHEDULED_FOLDER_ID ||
+        activeFolder === SNOOZED_FOLDER_ID ||
+        activeFolder === FOLLOWUP_FOLDER_ID
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (!forceCheck && now - lastSilentSyncAtRef.current < 4000) return;
+
+      const targetCacheKey = folderCacheKey;
+      const targetFolder = activeFolder;
+      const cached = folderCacheRef.current.get(targetCacheKey);
+      const startHistoryId = cached?.historyId || latestMailboxHistoryIdRef.current;
+
+      silentSyncInFlightRef.current = true;
+      lastSilentSyncAtRef.current = now;
+      try {
+        let nextHistoryId = startHistoryId;
+        if (startHistoryId && !searchQuery.trim()) {
+          const delta = await hasHistoryUpdatesSince(token, startHistoryId);
+          if (!delta.changed && !forceCheck) {
+            const refreshedHid = delta.latestHistoryId || startHistoryId;
+            latestMailboxHistoryIdRef.current = refreshedHid;
+            if (cached) {
+              folderCacheRef.current.set(targetCacheKey, {
+                ...cached,
+                historyId: refreshedHid,
+                ts: Date.now(),
+              });
+            }
+            return;
+          }
+          if (delta.latestHistoryId) {
+            nextHistoryId = delta.latestHistoryId;
+          }
+        }
+
+        const { labelIds, q } = buildFolderQueryParams(
+          targetFolder,
+          mailViewMode,
+          activeGmailCategory,
+          searchQuery
+        );
+
+        const res = await (mailConversationView ? listThreads : listMessages)(token, {
+          labelIds,
+          q,
+          maxResults: targetFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
+        });
+
+        const knownGroupEmails = Array.from(
+          new Set([
+            ...pinnedGroupEmails.map((e) => e.trim().toLowerCase()),
+            ...allGroupsRef.current.map((g) => g.email.trim().toLowerCase()),
+          ])
+        ).filter(Boolean);
+
+        const freshThreads =
+          targetFolder === GROUP_ALL_ID
+            ? res.threads.filter((t) =>
+                isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
+              )
+            : targetFolder === SOLE_TO_ME_FOLDER_ID
+            ? res.threads.filter((t) => isThreadSoleToMe(t, userEmail))
+            : res.threads;
+
+        const finalHid =
+          res.latestHistoryId ||
+          nextHistoryId ||
+          (await getMailboxHistoryId(token).catch(() => undefined));
+        if (finalHid) {
+          latestMailboxHistoryIdRef.current = finalHid;
+        }
+
+        // Only mutate visible state if user is still on the exact same folder/filter key
+        if (targetCacheKey === folderCacheKey) {
+          const freshIds = new Set(freshThreads.map((t) => t.id));
+          const oldestFreshTs =
+            freshThreads.length > 0
+              ? Math.min(...freshThreads.map((t) => t.lastMessage.internalDate))
+              : Infinity;
+
+          setThreads((prev) => {
+            const olderTail = prev.filter(
+              (t) => !freshIds.has(t.id) && t.lastMessage.internalDate < oldestFreshTs
+            );
+            const merged = [...freshThreads, ...olderTail];
+            const entry = {
+              threads: merged,
+              nextPageToken: res.nextPageToken,
+              historyId: finalHid,
+              ts: Date.now(),
+            };
+            folderCacheRef.current.set(targetCacheKey, entry);
+            void setCachedFolder(userEmail || 'default', targetCacheKey, entry);
+            return merged;
+          });
+
+          if (!nextPageToken && res.nextPageToken) {
+            setNextPageToken(res.nextPageToken);
+          }
+
+          // If currently opened thread received a new message, refresh it silently
+          const openId = selectedThreadIdRef.current;
+          if (openId) {
+            const updatedSummary = freshThreads.find((t) => t.id === openId);
+            if (
+              updatedSummary &&
+              activeThread &&
+              activeThread.id === openId &&
+              updatedSummary.messageCount > activeThread.messageCount
+            ) {
+              try {
+                const full = mailConversationView
+                  ? await getThread(token, openId)
+                  : await getSingleMessageAsThread(token, openId);
+                if (selectedThreadIdRef.current === openId) {
+                  threadCacheRef.current.set(itemCacheKey(openId), full);
+                  setActiveThread(full);
+                  setExpandedMessages((prev) => ({
+                    ...prev,
+                    ...(full.lastMessage ? { [full.lastMessage.id]: true } : {}),
+                  }));
+                }
+              } catch {
+                // ignore background active thread refresh failure
+              }
+            }
+          }
+        } else {
+          const entry = {
+            threads: freshThreads,
+            nextPageToken: res.nextPageToken,
+            historyId: finalHid,
+            ts: Date.now(),
+          };
+          folderCacheRef.current.set(targetCacheKey, entry);
+          void setCachedFolder(userEmail || 'default', targetCacheKey, entry);
+        }
+
+        if (forceCheck && targetFolder !== 'INBOX') {
+          Array.from(folderCacheRef.current.keys()).forEach((k) => {
+            if (k.startsWith('INBOX|')) folderCacheRef.current.delete(k);
+          });
+        }
+
+        void loadLabelsAndFolders(true);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        }
+      } finally {
+        silentSyncInFlightRef.current = false;
+      }
+    },
+    [
+      token,
+      userEmail,
+      activeFolder,
+      activeGmailCategory,
+      mailViewMode,
+      mailConversationView,
+      searchQuery,
+      folderCacheKey,
+      loadingList,
+      loadingMore,
+      nextPageToken,
+      activeThread,
+      pinnedGroupEmails,
+      buildFolderQueryParams,
+      itemCacheKey,
+      loadLabelsAndFolders,
+      onAuthExpired,
     ]
   );
 
@@ -1122,6 +1329,36 @@ export const MailView: React.FC<MailViewProps> = ({
       folderAbortRef.current?.abort();
     };
   }, [loadFolderThreads, refreshTrigger]);
+
+  // Automatic background refresh triggered by App unread monitor, 20s polling, or tab focus
+  useEffect(() => {
+    if (autoMailSyncTick > 0) {
+      void syncActiveFolderSilently(true);
+    }
+  }, [autoMailSyncTick, syncActiveFolderSilently]);
+
+  useEffect(() => {
+    if (!token) return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncActiveFolderSilently(false);
+      }
+    }, 20_000);
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void syncActiveFolderSilently(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [token, syncActiveFolderSilently]);
 
   // Invalidate Bozze cache whenever Compose auto-saves or discards a draft
   useEffect(() => {
@@ -2034,8 +2271,9 @@ export const MailView: React.FC<MailViewProps> = ({
     return threads.filter((t) => {
       if (filterMode === 'unread' && !t.isUnread) return false;
       if (filterMode === 'attachments' && !t.hasAttachments) return false;
+      if (filterMode === 'sole_to_me' && !isThreadSoleToMe(t, userEmail)) return false;
       if (
-        activeFolder === 'INBOX' &&
+        (activeFolder === 'INBOX' || activeFolder === SOLE_TO_ME_FOLDER_ID) &&
         inboxTagFilterId !== 'ALL' &&
         !(t.labelIds || t.lastMessage.labelIds || []).includes(inboxTagFilterId)
       ) {
@@ -2043,7 +2281,7 @@ export const MailView: React.FC<MailViewProps> = ({
       }
       return true;
     });
-  }, [threads, filterMode, activeFolder, inboxTagFilterId]);
+  }, [threads, filterMode, activeFolder, inboxTagFilterId, userEmail]);
 
   const targetThreadIds = useMemo(() => {
     if (checkedIds.length > 0) return checkedIds;
@@ -2086,6 +2324,7 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const activeFolderTitle = useMemo(() => {
+    if (activeFolder === SOLE_TO_ME_FOLDER_ID) return 'Solo per me';
     if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
     if (activeFolder === SNOOZED_FOLDER_ID) return 'Posticipate';
     if (activeFolder === FOLLOWUP_FOLDER_ID) return 'In attesa di risposta (Follow-up)';
@@ -2342,19 +2581,22 @@ export const MailView: React.FC<MailViewProps> = ({
     const activeIsUserLabel = labelById.get(activeFolder)?.type === 'user';
     const shouldRemoveFromCurrent =
       activeFolder === 'INBOX' ||
+      activeFolder === SOLE_TO_ME_FOLDER_ID ||
       activeFolder === 'SPAM' ||
       activeFolder === 'TRASH' ||
       activeIsUserLabel;
 
     const removeLabels: string[] = [];
-    if (activeFolder === 'INBOX' || isGroupFolder) removeLabels.push('INBOX');
+    if (activeFolder === 'INBOX' || activeFolder === SOLE_TO_ME_FOLDER_ID || isGroupFolder) {
+      removeLabels.push('INBOX');
+    }
     if (activeFolder === 'SPAM') removeLabels.push('SPAM');
     if (activeFolder === 'TRASH') removeLabels.push('TRASH');
     if (activeIsUserLabel) removeLabels.push(activeFolder);
 
     const rollback = shouldRemoveFromCurrent ? applyOptimisticRemoveThreads(idsToMove) : null;
     invalidateTargetFolderCaches(targetLabel.id);
-    if (isGroupFolder) invalidateTargetFolderCaches('INBOX');
+    if (isGroupFolder || activeFolder === SOLE_TO_ME_FOLDER_ID) invalidateTargetFolderCaches('INBOX');
     onNotify(`Spostato in "${getTagDisplayName(targetLabel.name)}".`, 'success');
 
     void (async () => {
@@ -5388,6 +5630,22 @@ export const MailView: React.FC<MailViewProps> = ({
 
               <button
                 type="button"
+                onClick={() => selectFolderFromAside(SOLE_TO_ME_FOLDER_ID)}
+                title="Email in cui sei l'unico destinatario nel campo A: (anche se altri sono in CC o BCC)"
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                  activeFolder === SOLE_TO_ME_FOLDER_ID
+                    ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                    : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <UserCheck className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span className="truncate">Solo per me</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => selectFolderFromAside(SCHEDULED_FOLDER_ID)}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
                   activeFolder === SCHEDULED_FOLDER_ID
@@ -5816,8 +6074,8 @@ export const MailView: React.FC<MailViewProps> = ({
             }`}
           >
             {/* List Header */}
-            <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5 dark:border-slate-800">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
+              <div className="flex min-w-0 items-center gap-2">
                 <input
                   type="checkbox"
                   checked={
@@ -5847,6 +6105,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       {f.label}
                     </option>
                   ))}
+                  <option value={SOLE_TO_ME_FOLDER_ID}>Solo per me</option>
                   <option value={SCHEDULED_FOLDER_ID}>
                     Programmate ({scheduledJobs.length})
                   </option>
@@ -5875,7 +6134,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <div
                   className="hidden items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 sm:flex dark:border-slate-700 dark:bg-slate-800"
                   title="Formato file usato quando trascini un'email dalla lista in una cartella del PC"
@@ -5902,12 +6161,18 @@ export const MailView: React.FC<MailViewProps> = ({
                     { id: 'all' as const, label: 'Tutti' },
                     { id: 'unread' as const, label: 'Da leggere' },
                     { id: 'attachments' as const, label: 'Allegati' },
+                    { id: 'sole_to_me' as const, label: 'Solo per me' },
                   ].map((f) => (
                     <button
                       key={f.id}
                       type="button"
                       onClick={() => setFilterMode(f.id)}
-                      className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                      title={
+                        f.id === 'sole_to_me'
+                          ? 'Mostra solo email dove sei l’unico destinatario (A:), ignorando CC/BCC'
+                          : undefined
+                      }
+                      className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
                         filterMode === f.id
                           ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
                           : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
@@ -6201,7 +6466,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                 setLoadingThread(true);
                                 setSelectedThreadId(item.threadId);
                                 const full = await getThread(token, item.threadId);
-                                setActiveThread(full);
+                                applyLoadedThread(full);
                               } catch (err) {
                                 if (err instanceof WorkspaceAuthError) onAuthExpired();
                                 else onNotify('Impossibile aprire conversazione.', 'error');
@@ -6256,7 +6521,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                 setLoadingThread(true);
                                 setSelectedThreadId(item.threadId);
                                 const full = await getThread(token, item.threadId);
-                                setActiveThread(full);
+                                applyLoadedThread(full);
                               } catch (err) {
                                 if (err instanceof WorkspaceAuthError) onAuthExpired();
                                 else onNotify('Impossibile aprire conversazione.', 'error');

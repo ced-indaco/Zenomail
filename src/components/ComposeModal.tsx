@@ -56,6 +56,7 @@ import {
 } from '../lib/zenoDragDrop';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
+import { isPublicMailDomain } from '../lib/presenceService';
 
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
@@ -71,6 +72,7 @@ export interface ComposeInitialState {
   references?: string;
   initialBodyText?: string;
   initialAttachments?: OutgoingAttachment[];
+  initialFollowUpDays?: number;
 }
 
 interface ComposeModalProps {
@@ -143,7 +145,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const userOrgDomain = useMemo(() => {
     if (!userEmail) return null;
     const parts = userEmail.split('@');
-    return parts.length > 1 ? parts[1].toLowerCase().trim() : null;
+    const dom = parts.length > 1 ? parts[1].toLowerCase().trim() : null;
+    return dom && !isPublicMailDomain(dom) ? dom : null;
   }, [userEmail]);
 
   const externalRecipients = useMemo(() => {
@@ -439,6 +442,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setDrivePickerOpen(false);
     setGeminiOpen(false);
     setScheduleOpen(false);
+    setMissingAttachmentWarning(null);
+    setFollowUpEnabled(Boolean(initial.initialFollowUpDays));
+    setFollowUpDays(initial.initialFollowUpDays || 3);
     setDraftStatus(initial.draftId ? 'saved' : 'idle');
 
     // Position bottom-right on first open if not placed yet (cascaded slightly for multi-draft sessions)
@@ -989,6 +995,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           activeDraftId: activeDraftIdRef.current,
           sessionInitial: {
             ...initial,
+            mode: 'draft',
             to: payload.to,
             cc: payload.cc,
             bcc: payload.bcc,
@@ -996,6 +1003,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             initialBodyHtml: payload.htmlBody,
             initialAttachments: payload.attachments,
             draftId: activeDraftIdRef.current,
+            initialFollowUpDays: followUpEnabled ? followUpDays : undefined,
           },
         });
         onClose();

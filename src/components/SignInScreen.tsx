@@ -1,9 +1,13 @@
 import React from 'react';
-import { Calendar, CheckSquare, Mail, MonitorDown, Users } from 'lucide-react';
+import { Calendar, CheckSquare, Mail, MonitorDown, Users, X } from 'lucide-react';
+import { SavedWorkspaceAccount } from '../lib/workspaceAuth';
 import { PWAInstallButton } from './PWAComponents';
 
 interface SignInScreenProps {
   onSignIn: () => void;
+  onSignInWithHint?: (email?: string) => void;
+  onRemoveSavedAccount?: (email: string) => void;
+  savedAccounts?: SavedWorkspaceAccount[];
   isLoggingIn: boolean;
   errorMessage?: string | null;
   lastUserEmail?: string;
@@ -11,10 +15,21 @@ interface SignInScreenProps {
 
 export const SignInScreen: React.FC<SignInScreenProps> = ({
   onSignIn,
+  onSignInWithHint,
+  onRemoveSavedAccount,
+  savedAccounts = [],
   isLoggingIn,
   errorMessage,
   lastUserEmail,
 }) => {
+  const handleSelectAccount = (email: string) => {
+    if (onSignInWithHint) {
+      onSignInWithHint(email);
+    } else {
+      onSignIn();
+    }
+  };
+
   return (
     <div className="flex min-h-screen flex-col bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
       <header className="flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-800 dark:bg-slate-900">
@@ -124,14 +139,69 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                 </div>
               )}
 
-              {lastUserEmail && (
-                <div className="mt-4 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
-                  Ultimo accesso salvato: <strong>{lastUserEmail}</strong> — le tue personalizzazioni
-                  (temi, colori, firma, larghezze e vista posta) verranno ripristinate automaticamente.
+              {savedAccounts.length > 0 ? (
+                <div className="mt-5 space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Accesso rapido account salvati
+                  </p>
+                  <div className="space-y-1.5">
+                    {savedAccounts.map((acc) => (
+                      <div
+                        key={acc.email}
+                        className="group flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2 transition-colors hover:border-[#0F6CBD]/50 hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5]/50 dark:hover:bg-sky-950/30"
+                      >
+                        <button
+                          type="button"
+                          disabled={isLoggingIn}
+                          onClick={() => handleSelectAccount(acc.email)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                        >
+                          {acc.photoUrl ? (
+                            <img
+                              src={acc.photoUrl}
+                              alt={acc.displayName}
+                              className="h-8 w-8 shrink-0 rounded-full object-cover"
+                            />
+                          ) : (
+                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/15 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/20 dark:text-[#479EF5]">
+                              {(acc.displayName || acc.email).charAt(0).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {acc.displayName}
+                            </span>
+                            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {acc.email}
+                            </span>
+                          </span>
+                        </button>
+                        {onRemoveSavedAccount && (
+                          <button
+                            type="button"
+                            disabled={isLoggingIn}
+                            onClick={() => onRemoveSavedAccount(acc.email)}
+                            title="Rimuovi da questo dispositivo"
+                            aria-label={`Rimuovi ${acc.email}`}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
+              ) : (
+                lastUserEmail && (
+                  <div className="mt-4 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-[#0F6CBD] dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5]">
+                    Ultimo accesso salvato: <strong>{lastUserEmail}</strong> — le tue personalizzazioni
+                    (temi, colori, firma, larghezze e vista posta) verranno ripristinate automaticamente.
+                  </div>
+                )
               )}
 
-              <div className="mt-6">
+              <div className="mt-5">
                 <button
                   type="button"
                   onClick={onSignIn}
@@ -165,7 +235,13 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                         <path fill="none" d="M0 0h48v48H0z" />
                       </svg>
                     </div>
-                    <span>{isLoggingIn ? 'Connessione in corso...' : 'Sign in with Google'}</span>
+                    <span>
+                      {isLoggingIn
+                        ? 'Connessione in corso...'
+                        : savedAccounts.length > 0
+                        ? 'Accedi con un altro account Google'
+                        : 'Sign in with Google'}
+                    </span>
                   </div>
                 </button>
               </div>

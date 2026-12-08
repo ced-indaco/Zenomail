@@ -22,6 +22,7 @@ export default defineConfig(() => {
           'assets/aistudio/ZenoFavicon1_9e0c0ab3.png',
           'assets/aistudio/ZenoFavicon2_0e6ac1a5.png',
           'assets/aistudio/ZenoIcona_93c67074.png',
+          'assets/aistudio/ZenoIconaGold_f2bce325.png',
           'assets/aistudio/ZenoIconaWhite_593b7ed1.png',
           'assets/aistudio/KS_df37eb08.png',
         ],

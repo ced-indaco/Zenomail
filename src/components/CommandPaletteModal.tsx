@@ -65,6 +65,8 @@ interface CommandPaletteModalProps {
   onNavigateModule: (mod: PaletteModuleId) => void;
   onOpenCompose: (to?: string, name?: string) => void;
   onOpenNewCalendarEvent: () => void;
+  onOpenNewTask: () => void;
+  onOpenDriveFile: (file: DriveFile) => void;
   onOpenThreadInMail: (threadId: string) => void;
   onOpenFollowUpsFolder: () => void;
   onSearchInMail: (query: string) => void;
@@ -96,6 +98,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onNavigateModule,
   onOpenCompose,
   onOpenNewCalendarEvent,
+  onOpenNewTask,
+  onOpenDriveFile,
   onOpenThreadInMail,
   onOpenFollowUpsFolder,
   onSearchInMail,
@@ -251,6 +255,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         keywords: 'calendario appuntamento riunione meet evento',
         icon: <Calendar className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
         onSelect: run(() => onOpenNewCalendarEvent()),
+      },
+      {
+        id: 'act-new-task',
+        section: 'Azioni',
+        title: 'Crea attività (Google Tasks)',
+        subtitle: 'Aggiungi una nuova attività o promemoria da fare',
+        keywords: 'crea nuova attivita task todo cose da fare scadenza',
+        icon: <CheckSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
+        onSelect: run(() => onOpenNewTask()),
       },
       {
         id: 'act-myday',
@@ -409,7 +422,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       section: 'Moduli',
       title: m.title,
       subtitle: m.subtitle,
-      keywords: m.keywords,
+      keywords: `apri vai ${m.keywords}`,
       icon: m.icon,
       onSelect: run(() => onNavigateModule(m.id)),
     }));
@@ -439,6 +452,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onOpenCompose,
     onOpenFollowUpsFolder,
     onOpenNewCalendarEvent,
+    onOpenNewTask,
     onOpenSettings,
     onSelectTheme,
     onToggleGeminiPanel,
@@ -501,11 +515,19 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         onSelect: run(() => onOpenThreadInMail(f.threadId)),
       }));
 
+    const contactPhraseMatch = q.match(
+      /^(?:nuova\s+(?:email|mail)|scrivi|invia(?:\s+(?:email|mail))?|email|mail)\s+(?:a|per)\s*(.*)$/i
+    );
+    const contactTerms = contactPhraseMatch
+      ? contactPhraseMatch[1].trim().split(/\s+/).filter(Boolean)
+      : terms;
+
     const matchedContacts: PaletteItem[] = contacts
       .filter((c) => {
         if (!c.email) return false;
         const hay = `${c.name || ''} ${c.email} ${c.organization || ''}`.toLowerCase();
-        return matchesText(hay);
+        if (contactPhraseMatch && contactTerms.length === 0) return true;
+        return contactTerms.every((term) => hay.includes(term));
       })
       .slice(0, 5)
       .map((c) => ({
@@ -551,15 +573,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       id: `drv-${df.id}`,
       section: 'Drive',
       title: df.name,
-      subtitle: 'Apri in Google Drive',
+      subtitle: 'Apri in Zeno Drive',
       icon: <FolderOpen className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
-      onSelect: run(() => {
-        if (df.webViewLink) {
-          window.open(df.webViewLink, '_blank', 'noopener,noreferrer');
-        } else {
-          onNavigateModule('drive');
-        }
-      }),
+      onSelect: run(() => onOpenDriveFile(df)),
     }));
 
     const searchInMailFallback: PaletteItem[] =
@@ -599,6 +615,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onClose,
     onNavigateModule,
     onOpenCompose,
+    onOpenDriveFile,
     onOpenThreadInMail,
     onSearchInMail,
     query,

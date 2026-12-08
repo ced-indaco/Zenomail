@@ -80,6 +80,7 @@ export interface ThreadSummary {
   labelIds?: string[];
   messages: ParsedMessage[];
   lastMessage: ParsedMessage;
+  messageToList?: { fromEmail: string; to: string }[];
   isUnread: boolean;
   isStarred: boolean;
   hasAttachments: boolean;
@@ -345,6 +346,82 @@ export function parseEmailAddress(raw: string): { name: string; email: string } 
   }
 
   return { name: unquoted || 'Sconosciuto', email: unquoted };
+}
+
+export function splitEmailHeaderList(rawHeader?: string | null): string[] {
+  if (!rawHeader || !rawHeader.trim()) return [];
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let angleDepth = 0;
+
+  for (let i = 0; i < rawHeader.length; i++) {
+    const ch = rawHeader[i];
+    if (ch === '"' && rawHeader[i - 1] !== '\\') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (!inQuotes && ch === '<') {
+      angleDepth += 1;
+      current += ch;
+    } else if (!inQuotes && ch === '>' && angleDepth > 0) {
+      angleDepth -= 1;
+      current += ch;
+    } else if (!inQuotes && angleDepth === 0 && ch === ',') {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+export function extractEmailAddressesFromHeader(rawHeader?: string | null): string[] {
+  const tokens = splitEmailHeaderList(rawHeader);
+  const emails: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    const parsed = parseEmailAddress(token);
+    const email = (parsed.email || '').trim().toLowerCase();
+    if (email && email.includes('@') && !seen.has(email)) {
+      seen.add(email);
+      emails.push(email);
+    }
+  }
+  return emails;
+}
+
+export function isSoleToRecipient(
+  msg: Pick<ParsedMessage, 'to'> | undefined | null,
+  userEmail: string
+): boolean {
+  const cleanUser = (userEmail || '').trim().toLowerCase();
+  if (!cleanUser || !msg) return false;
+  const toEmails = extractEmailAddressesFromHeader(msg.to);
+  return toEmails.length === 1 && toEmails[0] === cleanUser;
+}
+
+export function isThreadSoleToMe(thread: ThreadSummary, userEmail: string): boolean {
+  const cleanUser = (userEmail || '').trim().toLowerCase();
+  if (!cleanUser) return false;
+
+  const entries: { fromEmail: string; to: string }[] =
+    thread.messages && thread.messages.length > 0
+      ? thread.messages.map((m) => ({ fromEmail: m.fromEmail, to: m.to }))
+      : thread.messageToList && thread.messageToList.length > 0
+      ? thread.messageToList
+      : [{ fromEmail: thread.lastMessage.fromEmail, to: thread.lastMessage.to }];
+
+  // Check newest incoming message first so replying in a 1-on-1 thread preserves "Solo per me"
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if ((entry.fromEmail || '').trim().toLowerCase() !== cleanUser) {
+      return isSoleToRecipient({ to: entry.to }, cleanUser);
+    }
+  }
+
+  return isSoleToRecipient(thread.lastMessage, cleanUser);
 }
 
 interface RawGmailPart {
@@ -997,6 +1074,7 @@ export async function listThreads(
       labelIds: Array.from(new Set(parsedMsgs.flatMap((m) => m.labelIds || []))),
       messages: [],
       lastMessage,
+      messageToList: parsedMsgs.map((m) => ({ fromEmail: m.fromEmail, to: m.to })),
       isUnread: parsedMsgs.some((m) => m.isUnread),
       isStarred: parsedMsgs.some((m) => m.isStarred),
       hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
@@ -1010,6 +1088,25 @@ export async function listThreads(
     resultSizeEstimate: listRes.resultSizeEstimate,
     latestHistoryId,
   };
+}
+
+export async function getMailboxHistoryId(
+  token: string,
+  signal?: AbortSignal
+): Promise<string | undefined> {
+  try {
+    const profile = await gmailFetch<{ historyId?: string }>(
+      token,
+      '/profile',
+      {},
+      { signal, maxRetries: 0 }
+    );
+    return profile.historyId;
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return undefined;
+  }
 }
 
 export async function hasHistoryUpdatesSince(
@@ -1057,6 +1154,7 @@ export async function getThread(token: string, threadId: string): Promise<Thread
     labelIds: Array.from(new Set(parsedMsgs.flatMap((m) => m.labelIds || []))),
     messages: parsedMsgs,
     lastMessage,
+    messageToList: parsedMsgs.map((m) => ({ fromEmail: m.fromEmail, to: m.to })),
     isUnread: parsedMsgs.some((m) => m.isUnread),
     isStarred: parsedMsgs.some((m) => m.isStarred),
     hasAttachments: parsedMsgs.some((m) => m.attachments.some((a) => !a.isInline)),
@@ -1628,10 +1726,13 @@ export async function downloadAttachmentStandardBase64(
   return pad ? std + '='.repeat(4 - pad) : std;
 }
 
-export async function getInboxStatus(token: string): Promise<{ unreadCount: number }> {
+export async function getInboxStatus(
+  token: string
+): Promise<{ unreadCount: number; totalCount: number }> {
   const label = await gmailFetch<GmailLabel>(token, '/labels/INBOX');
   return {
     unreadCount: label.messagesUnread ?? label.threadsUnread ?? 0,
+    totalCount: label.messagesTotal ?? label.threadsTotal ?? 0,
   };
 }
 

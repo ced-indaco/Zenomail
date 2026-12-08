@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -29,6 +29,7 @@ interface TasksViewProps {
   token: string;
   isMobile?: boolean;
   refreshTrigger?: number;
+  focusNewTaskNonce?: number;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -37,6 +38,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
   token,
   isMobile = false,
   refreshTrigger = 0,
+  focusNewTaskNonce = 0,
   onAuthExpired,
   onNotify,
 }) => {
@@ -49,6 +51,15 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const [newTitle, setNewTitle] = useState('');
   const [newDue, setNewDue] = useState('');
   const [newNotes, setNewNotes] = useState('');
+  const newTitleInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!focusNewTaskNonce) return;
+    const frame = window.requestAnimationFrame(() => {
+      newTitleInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusNewTaskNonce]);
 
   // Checklist sub-items UI state keyed by parent task ID
   const [subItemDrafts, setSubItemDrafts] = useState<Record<string, string>>({});
@@ -369,6 +380,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
             <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex flex-col gap-2.5 sm:flex-row">
                 <input
+                  ref={newTitleInputRef}
                   type="text"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}

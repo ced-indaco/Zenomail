@@ -42,15 +42,99 @@ const firestoreDatabaseId =
   'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813';
 export const db = getFirestore(app, firestoreDatabaseId);
 
-const provider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => provider.addScope(scope));
-provider.setCustomParameters({
-  prompt: 'select_account',
-});
-
 let isSigningIn = false;
 // In-memory access token cache (never stored in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+
+const SAVED_ACCOUNTS_KEY = 'zeno_saved_accounts_v1';
+
+export interface SavedWorkspaceAccount {
+  email: string;
+  displayName: string;
+  photoUrl?: string;
+  lastUsedAt: number;
+}
+
+export function loadSavedAccounts(): SavedWorkspaceAccount[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const deduped = new Map<string, SavedWorkspaceAccount>();
+    for (const item of parsed) {
+      if (!item || typeof item.email !== 'string') continue;
+      const email = item.email.trim().toLowerCase();
+      if (!email) continue;
+      deduped.set(email, {
+        email,
+        displayName:
+          typeof item.displayName === 'string' && item.displayName.trim()
+            ? item.displayName.trim()
+            : email.split('@')[0],
+        photoUrl: typeof item.photoUrl === 'string' && item.photoUrl ? item.photoUrl : undefined,
+        lastUsedAt: typeof item.lastUsedAt === 'number' ? item.lastUsedAt : 0,
+      });
+    }
+    return Array.from(deduped.values()).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  } catch {
+    return [];
+  }
+}
+
+export function upsertSavedAccount(account: {
+  email: string;
+  displayName?: string | null;
+  photoUrl?: string | null;
+}): SavedWorkspaceAccount[] {
+  const email = account.email.trim().toLowerCase();
+  if (!email) return loadSavedAccounts();
+  const existing = loadSavedAccounts().filter((a) => a.email !== email);
+  const next: SavedWorkspaceAccount[] = [
+    {
+      email,
+      displayName: (account.displayName || '').trim() || email.split('@')[0],
+      photoUrl: account.photoUrl || undefined,
+      lastUsedAt: Date.now(),
+    },
+    ...existing,
+  ].slice(0, 8);
+  try {
+    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+export function removeSavedAccount(emailToRemove: string): SavedWorkspaceAccount[] {
+  const target = emailToRemove.trim().toLowerCase();
+  const next = loadSavedAccounts().filter((a) => a.email !== target);
+  try {
+    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+function buildGoogleProvider(options?: {
+  loginHint?: string;
+  forceSelectAccount?: boolean;
+}): GoogleAuthProvider {
+  const authProvider = new GoogleAuthProvider();
+  SCOPES.forEach((scope) => authProvider.addScope(scope));
+  if (options?.loginHint?.trim() && !options?.forceSelectAccount) {
+    authProvider.setCustomParameters({
+      login_hint: options.loginHint.trim(),
+    });
+  } else {
+    authProvider.setCustomParameters({
+      prompt: 'select_account',
+    });
+  }
+  return authProvider;
+}
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
@@ -71,19 +155,27 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
+export const googleSignIn = async (options?: {
+  loginHint?: string;
+  forceSelectAccount?: boolean;
+}): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    provider.setCustomParameters({
-      prompt: 'select_account',
-    });
-    const result = await signInWithPopup(auth, provider);
+    const authProvider = buildGoogleProvider(options);
+    const result = await signInWithPopup(auth, authProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Impossibile ottenere il token di accesso da Google.');
     }
 
     cachedAccessToken = credential.accessToken;
+    if (result.user.email) {
+      upsertSavedAccount({
+        email: result.user.email,
+        displayName: result.user.displayName,
+        photoUrl: result.user.photoURL,
+      });
+    }
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
@@ -95,19 +187,20 @@ export const refreshAccessToken = async (
 ): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    const refreshProvider = new GoogleAuthProvider();
-    SCOPES.forEach((scope) => refreshProvider.addScope(scope));
-    if (emailHint && emailHint.trim()) {
-      refreshProvider.setCustomParameters({
-        login_hint: emailHint.trim(),
-      });
-    }
+    const refreshProvider = buildGoogleProvider({ loginHint: emailHint });
     const result = await signInWithPopup(auth, refreshProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Impossibile rinnovare il token di accesso Google.');
     }
     cachedAccessToken = credential.accessToken;
+    if (result.user.email) {
+      upsertSavedAccount({
+        email: result.user.email,
+        displayName: result.user.displayName,
+        photoUrl: result.user.photoURL,
+      });
+    }
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;

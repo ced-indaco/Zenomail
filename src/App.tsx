@@ -33,6 +33,7 @@ import {
   StickyNote,
   Terminal,
   Type,
+  UserPlus,
   Users,
   Video,
   X,
@@ -48,12 +49,17 @@ import {
   clearCachedToken,
   googleSignIn,
   initAuth,
+  loadSavedAccounts,
   logout,
   refreshAccessToken,
+  removeSavedAccount,
+  SavedWorkspaceAccount,
+  upsertSavedAccount,
 } from './lib/workspaceAuth';
 import {
   ChatAppNotConfiguredError,
   createTask,
+  DriveFile,
   listChatMessages,
   listChatSpaces,
   listContacts,
@@ -180,11 +186,15 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [savedAccounts, setSavedAccounts] = useState<SavedWorkspaceAccount[]>(() =>
+    loadSavedAccounts()
+  );
 
   const [activeModule, setActiveModule] = useState<ActiveModule>('mail');
   const [searchDraft, setSearchDraft] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const [autoMailSyncTick, setAutoMailSyncTick] = useState(0);
   const [scheduledRefreshTick, setScheduledRefreshTick] = useState(0);
   const [snoozeRefreshTick, setSnoozeRefreshTick] = useState(0);
   const [draftDirtyTick, setDraftDirtyTick] = useState(0);
@@ -281,6 +291,11 @@ export default function App() {
     folderId: string;
     nonce: number;
   } | null>(null);
+  const [focusNewTaskNonce, setFocusNewTaskNonce] = useState(0);
+  const [openDriveFileRequest, setOpenDriveFileRequest] = useState<{
+    file: DriveFile;
+    nonce: number;
+  } | null>(null);
 
   interface PendingSendItem {
     id: string;
@@ -294,6 +309,8 @@ export default function App() {
   const pendingSendRef = useRef<PendingSendItem | null>(null);
   pendingSendRef.current = pendingSend;
   const prevUnreadCountRef = useRef<number | null>(null);
+  const prevInboxTotalRef = useRef<number | null>(null);
+  const lastFocusPollAtRef = useRef<number>(0);
   const drivePrefsFileIdRef = useRef<string | null>(null);
   const loadedEmailRef = useRef<string>('');
   const driveSyncTimerRef = useRef<number | null>(null);
@@ -431,12 +448,13 @@ export default function App() {
     notify('Invio annullato. La bozza è ancora disponibile.', 'success');
   }, [notify]);
 
-  const handleDispatchPendingSendImmediate = useCallback(async () => {
-    const current = pendingSendRef.current;
-    const curToken = tokenRef.current;
-    if (!current || !curToken) return;
-    setPendingSend(null);
-    try {
+  const handleDispatchPendingSendImmediate = useCallback(
+    async (overrideItem?: PendingSendItem) => {
+      const current = overrideItem || pendingSendRef.current;
+      const curToken = tokenRef.current;
+      if (!current || !curToken) return;
+      setPendingSend((prev) => (prev?.id === current.id ? null : prev));
+      try {
       const res = await sendEmail(curToken, current.payload);
       if (current.activeDraftId) {
         await deleteDraft(curToken, current.activeDraftId).catch(() => {});
@@ -593,6 +611,13 @@ export default function App() {
 
     loadedEmailRef.current = email;
     setLastSignedInEmail(email);
+    setSavedAccounts(
+      upsertSavedAccount({
+        email,
+        displayName: user?.displayName,
+        photoUrl: user?.photoURL,
+      })
+    );
 
     const localPrefs = loadLocalUserPreferences(email);
     setPreferences(localPrefs);
@@ -663,11 +688,20 @@ export default function App() {
   const pollInboxUnread = useCallback(async () => {
     if (!token || needsAuth) return;
     try {
-      const { unreadCount: nextCount } = await getInboxStatus(token);
+      const { unreadCount: nextCount, totalCount: nextTotal } = await getInboxStatus(token);
       setUnreadCount(nextCount);
 
       const prevCount = prevUnreadCountRef.current;
+      const prevTotal = prevInboxTotalRef.current;
       prevUnreadCountRef.current = nextCount;
+      prevInboxTotalRef.current = nextTotal;
+
+      if (
+        (prevCount !== null && nextCount !== prevCount) ||
+        (prevTotal !== null && nextTotal !== prevTotal)
+      ) {
+        setAutoMailSyncTick((n) => n + 1);
+      }
 
       if (prevCount !== null && nextCount > prevCount) {
         const osAllowed =
@@ -796,6 +830,7 @@ export default function App() {
     if (!token || needsAuth || sessionRefreshNeeded) {
       if (!token || needsAuth) {
         prevUnreadCountRef.current = null;
+        prevInboxTotalRef.current = null;
         setUnreadCount(0);
         setChatUnreadBySpace({});
         chatLastSeenMsgRef.current = {};
@@ -810,7 +845,17 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void pollInboxUnread();
       }
-    }, 45_000);
+    }, 20_000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusPollAtRef.current < 5000) return;
+      lastFocusPollAtRef.current = now;
+      void pollInboxUnread();
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     void pollChatNotifications();
     const chatTimer = window.setInterval(() => {
@@ -822,6 +867,8 @@ export default function App() {
     return () => {
       window.clearInterval(mailTimer);
       window.clearInterval(chatTimer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [token, needsAuth, sessionRefreshNeeded, refreshTrigger, pollInboxUnread, pollChatNotifications]);
 
@@ -1313,19 +1360,72 @@ export default function App() {
     }
   }, [settingsOpen]);
 
-  const handleLogin = async () => {
+  const applyAuthenticatedAccount = useCallback(
+    (nextUser: User, nextToken: string) => {
+      const prevEmail = userEmailRef.current;
+      const nextEmail = (nextUser.email || '').trim().toLowerCase();
+
+      if (nextUser.email) {
+        setSavedAccounts(
+          upsertSavedAccount({
+            email: nextUser.email,
+            displayName: nextUser.displayName,
+            photoUrl: nextUser.photoURL,
+          })
+        );
+      }
+
+      if (prevEmail && nextEmail && prevEmail !== nextEmail) {
+        void setOwnOfflineOnLogout({
+          email: prevEmail,
+          autoAbsenceType: autoAbsenceTypeRef.current,
+          autoAbsenceUntil: autoAbsenceUntilRef.current,
+        }).catch(() => {});
+
+        loadedEmailRef.current = '';
+        drivePrefsFileIdRef.current = null;
+        prevUnreadCountRef.current = null;
+        prevInboxTotalRef.current = null;
+        chatLastSeenMsgRef.current = {};
+        chatNotifiedMsgNamesRef.current.clear();
+        chatUnavailableRef.current = false;
+        setComposeSessions([]);
+        setContacts([]);
+        setUnreadCount(0);
+        setChatUnreadBySpace({});
+        setActiveMailContext(null);
+        setManualBusy(false);
+        setManualMeetCallUntilMs(0);
+        setAutoAbsenceType('none');
+        setAutoAbsenceUntil(0);
+        setSearchDraft('');
+        setSearchQuery('');
+        setPendingSend(null);
+        setPreferences(loadLocalUserPreferences(nextEmail));
+        setFollowUps(loadFollowUps(nextEmail));
+      }
+
+      lastActivityAtRef.current = Date.now();
+      setManualBusy(false);
+      setManualMeetCallUntilMs(0);
+      setUser(nextUser);
+      setToken(nextToken);
+      setSessionRefreshNeeded(false);
+      setNeedsAuth(false);
+      setRefreshTrigger((n) => n + 1);
+    },
+    []
+  );
+
+  const handleLogin = async (targetEmail?: string) => {
     setIsLoggingIn(true);
     setAuthError(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn(
+        targetEmail ? { loginHint: targetEmail } : { forceSelectAccount: true }
+      );
       if (result) {
-        lastActivityAtRef.current = Date.now();
-        setManualBusy(false);
-        setManualMeetCallUntilMs(0);
-        setUser(result.user);
-        setToken(result.accessToken);
-        setSessionRefreshNeeded(false);
-        setNeedsAuth(false);
+        applyAuthenticatedAccount(result.user, result.accessToken);
       }
     } catch (err) {
       setAuthError(
@@ -1336,6 +1436,39 @@ export default function App() {
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleSwitchOrAddAccount = async (targetEmail?: string) => {
+    setProfileMenuOpen(false);
+    setPresenceMenuOpen(false);
+    setIsLoggingIn(true);
+    try {
+      const result = await googleSignIn(
+        targetEmail ? { loginHint: targetEmail } : { forceSelectAccount: true }
+      );
+      if (result) {
+        const nextEmail = result.user.email || 'account Google';
+        applyAuthenticatedAccount(result.user, result.accessToken);
+        notify(`Account attivo: ${nextEmail}`, 'success');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Impossibile cambiare o aggiungere account Google.',
+        'error'
+      );
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleRemoveSavedAccount = (emailToRemove: string) => {
+    setSavedAccounts(removeSavedAccount(emailToRemove));
   };
 
   const handleRefreshGoogleSession = async () => {
@@ -1447,7 +1580,10 @@ export default function App() {
     return (
       <>
         <SignInScreen
-          onSignIn={handleLogin}
+          onSignIn={() => handleLogin()}
+          onSignInWithHint={(email) => handleLogin(email)}
+          onRemoveSavedAccount={handleRemoveSavedAccount}
+          savedAccounts={savedAccounts}
           isLoggingIn={isLoggingIn}
           errorMessage={authError}
           lastUserEmail={getLastSignedInEmail()}
@@ -1920,9 +2056,84 @@ export default function App() {
             </button>
 
             {profileMenuOpen && (
-              <div className="absolute right-0 top-11 z-50 w-72 rounded-xl border border-slate-200 bg-white p-3 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+              <div className="absolute right-0 top-11 z-50 w-76 max-w-[calc(100vw-24px)] rounded-xl border border-slate-200 bg-white p-3 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
                 <p className="truncate text-sm font-semibold">{userName}</p>
                 <p className="truncate text-xs text-slate-500 dark:text-slate-400">{userEmail}</p>
+
+                {/* Saved Multi-Account Switcher */}
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    <span>Account in Zeno</span>
+                    <span className="text-[10px] font-normal text-slate-400">Cambio rapido</span>
+                  </div>
+                  <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto zeno-scroll">
+                    {savedAccounts.map((acc) => {
+                      const isCurrent =
+                        acc.email.toLowerCase() === userEmail.trim().toLowerCase();
+                      return (
+                        <div
+                          key={acc.email}
+                          className={`flex items-center gap-2 rounded-md px-1.5 py-1 text-xs ${
+                            isCurrent
+                              ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                              : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={isCurrent || isLoggingIn}
+                            onClick={() => handleSwitchOrAddAccount(acc.email)}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                          >
+                            {acc.photoUrl ? (
+                              <img
+                                src={acc.photoUrl}
+                                alt={acc.displayName}
+                                className="h-6 w-6 shrink-0 rounded-full object-cover"
+                              />
+                            ) : (
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-200 text-[10px] font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                                {(acc.displayName || acc.email).charAt(0).toUpperCase()}
+                              </span>
+                            )}
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-semibold leading-tight">
+                                {acc.displayName}
+                              </span>
+                              <span className="block truncate text-[10px] opacity-80">
+                                {acc.email}
+                              </span>
+                            </span>
+                          </button>
+                          {isCurrent ? (
+                            <span className="shrink-0 rounded bg-[#0F6CBD]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] dark:bg-[#479EF5]/20 dark:text-[#479EF5]">
+                              Attivo
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSavedAccount(acc.email)}
+                              title="Rimuovi dall'elenco"
+                              aria-label={`Rimuovi ${acc.email}`}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoggingIn}
+                    onClick={() => handleSwitchOrAddAccount()}
+                    className="mt-1.5 flex w-full items-center gap-2 rounded-md border border-dashed border-slate-300 px-2 py-1.5 text-left text-[11px] font-semibold text-[#0F6CBD] hover:border-[#0F6CBD] hover:bg-sky-50/70 disabled:opacity-50 dark:border-slate-700 dark:text-[#479EF5] dark:hover:border-[#479EF5] dark:hover:bg-sky-950/30"
+                  >
+                    <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                    <span>Aggiungi o cambia account Google</span>
+                  </button>
+                </div>
 
                 {/* Automatic / Manual Device Mode Selector */}
                 <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950/60">
@@ -2316,6 +2527,7 @@ export default function App() {
         >
           <div className={activeModule === 'mail' ? 'flex-1 min-h-0 w-full' : 'hidden'}>
             <MailView
+              key={userEmail || 'anon'}
               isActive={activeModule === 'mail'}
               isMobile={isMobile}
               token={token}
@@ -2374,6 +2586,7 @@ export default function App() {
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
               refreshTrigger={refreshTrigger}
+              autoMailSyncTick={autoMailSyncTick}
               scheduledRefreshTick={scheduledRefreshTick}
               snoozeRefreshTick={snoozeRefreshTick}
               draftDirtyTick={draftDirtyTick}
@@ -2399,6 +2612,7 @@ export default function App() {
 
           {activeModule === 'calendar' && (
             <CalendarView
+              key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
               initialDraftEvent={draftEventFromMail}
@@ -2411,6 +2625,7 @@ export default function App() {
 
           {activeModule === 'contacts' && (
             <ContactsView
+              key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
               contacts={contacts}
@@ -2440,6 +2655,7 @@ export default function App() {
 
           {activeModule === 'groups' && (
             <GroupsView
+              key={userEmail || 'anon'}
               token={token}
               userEmail={userEmail}
               selfPhotoUrl={user?.photoURL || null}
@@ -2460,9 +2676,11 @@ export default function App() {
 
           {activeModule === 'tasks' && (
             <TasksView
+              key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
               refreshTrigger={refreshTrigger}
+              focusNewTaskNonce={focusNewTaskNonce}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -2470,9 +2688,11 @@ export default function App() {
 
           {activeModule === 'drive' && (
             <DriveView
+              key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
               contacts={contacts}
+              openFileRequest={openDriveFileRequest}
               onAttachToCompose={({ subject, linkHtml, attachment }) => {
                 handleOpenCompose({
                   mode: 'new',
@@ -2489,6 +2709,7 @@ export default function App() {
 
           {activeModule === 'sheets' && (
             <SheetsView
+              key={userEmail || 'anon'}
               token={token}
               userEmail={userEmail}
               signature={preferences.signature}
@@ -2502,6 +2723,7 @@ export default function App() {
 
           {activeModule === 'docs' && (
             <DocsView
+              key={userEmail || 'anon'}
               token={token}
               contacts={contacts}
               searchQuery={searchQuery}
@@ -2513,6 +2735,7 @@ export default function App() {
 
           {activeModule === 'notes' && (
             <NotesView
+              key={userEmail || 'anon'}
               token={token}
               userEmail={userEmail}
               userName={userName}
@@ -2533,6 +2756,7 @@ export default function App() {
 
           {activeModule === 'chat' && (
             <ChatView
+              key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
               contacts={contacts}
@@ -2571,6 +2795,7 @@ export default function App() {
 
           {activeModule === 'meet' && (
             <MeetView
+              key={userEmail || 'anon'}
               token={token}
               onShareMeetByEmail={(meetUri, code) => {
                 handleOpenCompose({
@@ -2588,6 +2813,7 @@ export default function App() {
 
           {activeModule === 'rules' && (
             <RulesView
+              key={userEmail || 'anon'}
               token={token}
               searchQuery={searchQuery}
               refreshTrigger={refreshTrigger}
@@ -2604,6 +2830,7 @@ export default function App() {
 
           {activeModule === 'gemini' && (
             <GeminiView
+              key={userEmail || 'anon'}
               token={token}
               userName={userName}
               userEmail={userEmail}
@@ -2647,6 +2874,7 @@ export default function App() {
 
         {myDayOpen && (
           <MyDayPanel
+            key={userEmail || 'anon'}
             token={token}
             isMobile={isMobile}
             onClose={() => {
@@ -2776,8 +3004,13 @@ export default function App() {
                 }
               }}
               onQueueSend={(queueData) => {
+                const previousPending = pendingSendRef.current;
+                if (previousPending) {
+                  pendingSendRef.current = null;
+                  void handleDispatchPendingSendImmediate(previousPending);
+                }
                 setPendingSend({
-                  id: `ps-${Date.now()}`,
+                  id: `ps-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                   payload: queueData.payload,
                   followUpDays: queueData.followUpDays,
                   activeDraftId: queueData.activeDraftId,
@@ -3185,6 +3418,14 @@ export default function App() {
             description: '',
             attendees: '',
           });
+        }}
+        onOpenNewTask={() => {
+          setActiveModule('tasks');
+          setFocusNewTaskNonce(Date.now());
+        }}
+        onOpenDriveFile={(file) => {
+          setActiveModule('drive');
+          setOpenDriveFileRequest({ file, nonce: Date.now() });
         }}
         onOpenThreadInMail={(threadId) => {
           setActiveModule('mail');
