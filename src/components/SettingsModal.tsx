@@ -28,6 +28,7 @@ import {
   Trash2,
   Type,
   Underline,
+  Upload,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -49,7 +50,17 @@ import {
   setDesktopNotificationsEnabled,
   setInAppAlertsEnabled,
 } from '../lib/notifications';
-import { CustomThemeColors, getThemeById, ZENO_FONTS, ZENO_THEMES } from '../lib/themes';
+import {
+  clampBgBlurPx,
+  clampBgOpacityPct,
+  CustomBackgroundConfig,
+  CustomThemeColors,
+  getThemeById,
+  sanitizeBackgroundImageUrl,
+  ZENO_BG_PRESETS,
+  ZENO_FONTS,
+  ZENO_THEMES,
+} from '../lib/themes';
 import {
   DEFAULT_PANE_WIDTHS,
   PaneWidths,
@@ -100,6 +111,48 @@ async function compressSignatureImage(file: File, maxWidth = 420): Promise<strin
         const out = isPngOrWebp
           ? canvas.toDataURL('image/png')
           : canvas.toDataURL('image/jpeg', 0.88);
+        resolve(out);
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function compressBackgroundImage(file: File): Promise<string> {
+  if (file.size > 12 * 1024 * 1024) {
+    throw new Error('Immagine troppo pesante (massimo 12 MB).');
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Lettura immagine sfondo fallita.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato immagine non supportato.'));
+      img.onload = () => {
+        const renderAt = (maxW: number, quality: number) => {
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return dataUrl;
+          ctx.drawImage(img, 0, 0, w, h);
+          const webp = canvas.toDataURL('image/webp', quality);
+          if (webp.startsWith('data:image/webp')) return webp;
+          return canvas.toDataURL('image/jpeg', quality);
+        };
+
+        let out = renderAt(1600, 0.8);
+        if (out.length > 520_000) {
+          out = renderAt(1280, 0.7);
+        }
+        if (out.length > 520_000) {
+          out = renderAt(1024, 0.62);
+        }
         resolve(out);
       };
       img.src = dataUrl;
@@ -206,7 +259,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const sigEditorRef = useRef<HTMLDivElement>(null);
   const sigImageInputRef = useRef<HTMLInputElement>(null);
+  const bgFileInputRef = useRef<HTMLInputElement>(null);
   const oooSectionRef = useRef<HTMLDivElement>(null);
+  const [bgUrlDraft, setBgUrlDraft] = useState('');
+  const [bgUploading, setBgUploading] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -217,6 +273,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       setImageUrlPromptOpen(false);
       setImageUrlDraft('');
+      setBgUrlDraft(preferences.customBackground?.imageUrl || '');
       setOooAbsenceType(preferences.oooAbsenceType || 'ferie');
       if (sigEditorRef.current) {
         sigEditorRef.current.innerHTML = sanitizeSignatureHtml(preferences.signature);
@@ -406,6 +463,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
+  const updateCustomBackground = (patch: Partial<CustomBackgroundConfig>) => {
+    const current = preferences.customBackground || {
+      mode: 'none' as const,
+      opacityPct: 86,
+      blurPx: 4,
+    };
+    onUpdatePreferences({
+      customBackground: {
+        ...current,
+        ...patch,
+      },
+    });
+  };
+
+  const handleUploadBackgroundImage = async (file: File) => {
+    if (!file.type.startsWith('image/')) {
+      onNotify?.('Seleziona un file immagine valido (JPG, PNG, WebP).', 'error');
+      return;
+    }
+    setBgUploading(true);
+    try {
+      const compressed = await compressBackgroundImage(file);
+      updateCustomBackground({
+        mode: 'image',
+        imageDataUrl: compressed,
+        imageUrl: undefined,
+        presetId: undefined,
+      });
+      setBgUrlDraft('');
+      onNotify?.('Sfondo personalizzato applicato.', 'success');
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : 'Impossibile caricare l’immagine di sfondo.',
+        'error'
+      );
+    } finally {
+      setBgUploading(false);
+    }
+  };
+
+  const handleApplyBackgroundUrl = () => {
+    const safe = sanitizeBackgroundImageUrl(bgUrlDraft);
+    if (!safe || !safe.startsWith('https://')) {
+      onNotify?.('Inserisci un indirizzo immagine valido che inizi con https://', 'error');
+      return;
+    }
+    updateCustomBackground({
+      mode: 'image',
+      imageUrl: safe,
+      imageDataUrl: undefined,
+      presetId: undefined,
+    });
+    onNotify?.('Sfondo da link applicato.', 'success');
+  };
+
   const updatePaneWidth = (patch: Partial<PaneWidths>) => {
     onUpdatePreferences({
       paneWidths: {
@@ -568,6 +680,238 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Sfondo personalizzato */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ImageIcon className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Sfondo personalizzato (immagine o tema ambientale)
+                </span>
+              </div>
+              {preferences.customBackground?.mode !== 'none' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateCustomBackground({
+                      mode: 'none',
+                      presetId: undefined,
+                      imageDataUrl: undefined,
+                      imageUrl: undefined,
+                    });
+                    setBgUrlDraft('');
+                  }}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Nessuno (predefinito)
+                </button>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Scegli uno sfondo ambientale oppure carica un’immagine dal tuo dispositivo mantenendo i riquadri leggibili.
+            </p>
+
+            {/* Preset gallery */}
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+              <button
+                type="button"
+                onClick={() =>
+                  updateCustomBackground({
+                    mode: 'none',
+                    presetId: undefined,
+                  })
+                }
+                className={`flex flex-col items-start gap-1.5 rounded-lg border p-2 text-left transition-colors ${
+                  preferences.customBackground?.mode === 'none'
+                    ? 'border-[#0F6CBD] bg-sky-50/70 dark:border-[#479EF5] dark:bg-sky-950/40'
+                    : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                <div className="flex h-10 w-full items-center justify-center rounded border border-dashed border-slate-300 bg-slate-100 text-[10px] font-semibold text-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  Predefinito
+                </div>
+                <span className="w-full truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                  Nessuno
+                </span>
+              </button>
+
+              {ZENO_BG_PRESETS.map((preset) => {
+                const active =
+                  preferences.customBackground?.mode === 'preset' &&
+                  preferences.customBackground?.presetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      updateCustomBackground({
+                        mode: 'preset',
+                        presetId: preset.id,
+                      })
+                    }
+                    className={`flex flex-col items-start gap-1.5 rounded-lg border p-2 text-left transition-colors ${
+                      active
+                        ? 'border-[#0F6CBD] bg-sky-50/70 dark:border-[#479EF5] dark:bg-sky-950/40'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <div
+                      className="relative h-10 w-full overflow-hidden rounded border border-slate-300/70 dark:border-slate-600"
+                      style={{
+                        background: preset.cssBackground,
+                        backgroundSize: preset.cssSize || 'cover',
+                        backgroundRepeat: preset.cssRepeat || 'no-repeat',
+                      }}
+                    >
+                      {active && (
+                        <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#0F6CBD] text-white shadow-xs">
+                          <Check className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </div>
+                    <span className="w-full truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                      {preset.name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Custom Image Upload or HTTPS URL */}
+            <div className="mt-3 flex flex-col gap-2.5 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={bgFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleUploadBackgroundImage(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={bgUploading}
+                  onClick={() => bgFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {bgUploading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  )}
+                  Carica immagine da PC/Telefono
+                </button>
+
+                <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={bgUrlDraft}
+                    onChange={(e) => setBgUrlDraft(e.target.value)}
+                    placeholder="Oppure incolla link immagine https://..."
+                    className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyBackgroundUrl}
+                    disabled={!bgUrlDraft.trim()}
+                    className="h-8 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-45"
+                  >
+                    Applica
+                  </button>
+                </div>
+              </div>
+
+              {preferences.customBackground?.mode === 'image' &&
+                (preferences.customBackground.imageDataUrl || preferences.customBackground.imageUrl) && (
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <img
+                        src={
+                          preferences.customBackground.imageDataUrl ||
+                          preferences.customBackground.imageUrl
+                        }
+                        alt="Anteprima sfondo personalizzato"
+                        referrerPolicy="no-referrer"
+                        className="h-10 w-16 shrink-0 rounded border border-slate-300 object-cover dark:border-slate-600"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          Immagine personalizzata attiva
+                        </p>
+                        <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          {preferences.customBackground.imageDataUrl
+                            ? 'Salvata nel profilo e sincronizzata con Google Drive'
+                            : preferences.customBackground.imageUrl}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateCustomBackground({
+                          mode: 'none',
+                          imageDataUrl: undefined,
+                          imageUrl: undefined,
+                        });
+                        setBgUrlDraft('');
+                      }}
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                      title="Rimuovi immagine di sfondo"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+            </div>
+
+            {/* Opacity & Blur sliders */}
+            {preferences.customBackground?.mode !== 'none' && (
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                  <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                    <span>Copertura pannelli (leggibilità)</span>
+                    <span className="font-mono tabular-nums">
+                      {clampBgOpacityPct(preferences.customBackground?.opacityPct)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={45}
+                    max={96}
+                    value={clampBgOpacityPct(preferences.customBackground?.opacityPct)}
+                    onChange={(e) =>
+                      updateCustomBackground({ opacityPct: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full accent-[#0F6CBD]"
+                  />
+                </label>
+
+                <label className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                  <div className="flex justify-between font-medium text-slate-700 dark:text-slate-200">
+                    <span>Sfocatura sfondo</span>
+                    <span className="font-mono tabular-nums">
+                      {clampBgBlurPx(preferences.customBackground?.blurPx)} px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={24}
+                    value={clampBgBlurPx(preferences.customBackground?.blurPx)}
+                    onChange={(e) =>
+                      updateCustomBackground({ blurPx: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full accent-[#0F6CBD]"
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Larghezza dei riquadri */}

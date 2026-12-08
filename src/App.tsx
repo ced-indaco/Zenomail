@@ -374,13 +374,15 @@ export default function App() {
       theme,
       preferences.fontId,
       preferences.customColors,
-      preferences.uiFontSizePct
+      preferences.uiFontSizePct,
+      preferences.customBackground
     );
   }, [
     preferences.themeId,
     preferences.fontId,
     preferences.customColors,
     preferences.uiFontSizePct,
+    preferences.customBackground,
   ]);
 
   useEffect(() => {
@@ -1751,13 +1753,17 @@ export default function App() {
 
   return (
     <div
-      className={`flex flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 ${
+      className={`relative flex flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 ${
         isMobile ? 'h-dvh-screen' : 'h-screen'
       }`}
     >
+      {preferences.customBackground?.mode !== 'none' && (
+        <div id="zeno-wallpaper-layer" aria-hidden="true" />
+      )}
+
       {/* Top Header Bar (Adapts automatically between Smartphone & Desktop) */}
       <header
-        className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white ${
+        className={`relative z-10 flex shrink-0 items-center justify-between border-b border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white ${
           isMobile ? 'pt-safe min-h-13 gap-2 px-3' : 'h-12 gap-6 px-4'
         }`}
       >
@@ -2290,7 +2296,7 @@ export default function App() {
 
       {/* Body: Left Outlook App Rail (Desktop) + Active Module */}
       <div
-        className="flex min-h-0 flex-1 overflow-hidden"
+        className="relative z-10 flex min-h-0 flex-1 overflow-hidden"
         style={{ '--zeno-nav-w': `${preferences.paneWidths.navWidthPx}px` } as React.CSSProperties}
       >
         {/* Left Text Navigation Column (Desktop only) */}
@@ -3567,7 +3573,7 @@ export default function App() {
       {/* Toast Notification */}
       {toast && (
         <div
-          className={`fixed z-50 rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
+          className={`fixed z-[70] rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
             isMobile ? 'bottom-20 left-4 right-4 text-center' : 'bottom-4 right-4'
           } ${toast.type === 'error' ? 'bg-red-600' : 'bg-slate-900 dark:bg-[#0F6CBD]'}`}
         >

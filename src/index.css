@@ -826,3 +826,73 @@ html:not([data-theme="plastix-ceramix"]) textarea:focus {
   }
 }
 
+/* ==========================================================================
+   Custom Wallpaper Layer & Translucent Surfaces (html[data-custom-bg="1"])
+   ========================================================================== */
+#zeno-wallpaper-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: var(--zeno-bg-layer, none);
+  background-size: var(--zeno-bg-size, cover);
+  background-position: center;
+  background-repeat: var(--zeno-bg-repeat, no-repeat);
+  filter: blur(var(--zeno-bg-blur, 0px));
+  transform: scale(1.04);
+  transform-origin: center;
+}
+
+html[data-custom-bg="1"] .bg-\[\#F5F7FA\],
+html[data-custom-bg="1"].dark .dark\:bg-\[\#0B1120\] {
+  background-color: color-mix(in srgb, var(--zeno-canvas) var(--zeno-canvas-alpha, 62%), transparent);
+}
+
+html[data-custom-bg="1"]:not(.dark) .bg-\[\#EEF2F6\],
+html[data-custom-bg="1"]:not(.dark) .bg-\[\#F8FAFC\],
+html[data-custom-bg="1"].dark .dark\:bg-slate-950 {
+  background-color: color-mix(in srgb, var(--zeno-rail) var(--zeno-rail-alpha, 80%), transparent);
+  backdrop-filter: blur(10px);
+}
+
+html[data-custom-bg="1"]:not(.dark) header,
+html[data-custom-bg="1"]:not(.dark) .bg-white:not([data-email-paper="1"]):not([role="dialog"]):not(.z-50) {
+  background-color: color-mix(in srgb, var(--zeno-surface) var(--zeno-surface-alpha, 86%), transparent);
+  backdrop-filter: blur(10px);
+}
+
+html[data-custom-bg="1"].dark header,
+html[data-custom-bg="1"].dark .dark\:bg-slate-900:not([role="dialog"]):not(.z-50),
+html[data-custom-bg="1"].dark .dark\:bg-slate-900\/80:not([role="dialog"]) {
+  background-color: color-mix(in srgb, var(--zeno-surface) var(--zeno-surface-alpha, 86%), transparent);
+  backdrop-filter: blur(10px);
+}
+
+html[data-theme="plastix-ceramix"][data-custom-bg="1"] header {
+  background-color: color-mix(in srgb, #f4f5f7 var(--zeno-surface-alpha, 86%), transparent);
+  backdrop-filter: blur(10px);
+}
+
+html[data-theme="plastix-ceramix"][data-custom-bg="1"] nav[aria-label="Moduli Workspace"] {
+  background-color: color-mix(in srgb, #111115 var(--zeno-rail-alpha, 82%), transparent);
+  backdrop-filter: blur(10px);
+}
+
+/* Keep dialogs, popovers & email HTML reading paper crisp and opaque for contrast */
+html[data-custom-bg="1"] [role="dialog"] > div,
+html[data-custom-bg="1"] [role="dialog"].bg-white,
+html[data-custom-bg="1"]:not(.dark) [role="dialog"] .bg-white {
+  background-color: var(--zeno-surface);
+  backdrop-filter: none;
+}
+
+html[data-custom-bg="1"].dark [role="dialog"] > div,
+html[data-custom-bg="1"].dark [role="dialog"] .dark\:bg-slate-900 {
+  background-color: var(--zeno-surface);
+  backdrop-filter: none;
+}
+
+html[data-custom-bg="1"] [data-email-paper="1"] {
+  background-color: #ffffff;
+  backdrop-filter: none;
+}

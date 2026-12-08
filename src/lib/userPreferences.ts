@@ -1,5 +1,16 @@
 import { WorkspaceAuthError } from './gmailApi';
-import { CustomThemeColors, FontId, ThemeId, ZENO_FONTS, ZENO_THEMES } from './themes';
+import {
+  clampBgBlurPx,
+  clampBgOpacityPct,
+  CustomBackgroundConfig,
+  CustomThemeColors,
+  FontId,
+  sanitizeBackgroundImageUrl,
+  ThemeId,
+  ZENO_BG_PRESETS,
+  ZENO_FONTS,
+  ZENO_THEMES,
+} from './themes';
 
 export type ReadingPaneLayout = 'right' | 'bottom' | 'hidden';
 export type ConversationOrder = 'oldest-first' | 'newest-first';
@@ -18,6 +29,7 @@ export interface UserPreferences {
   fontId: FontId;
   uiFontSizePct: number; // 85..150 (default 100)
   customColors: CustomThemeColors;
+  customBackground: CustomBackgroundConfig;
   paneWidths: PaneWidths;
   readingPaneLayout: ReadingPaneLayout;
   conversationOrder: ConversationOrder;
@@ -74,6 +86,11 @@ export function getDefaultPreferences(): UserPreferences {
     fontId: legacyFont,
     uiFontSizePct: 100,
     customColors: {},
+    customBackground: {
+      mode: 'none',
+      opacityPct: 86,
+      blurPx: 4,
+    },
     paneWidths: { ...DEFAULT_PANE_WIDTHS },
     readingPaneLayout: legacyPane,
     conversationOrder: legacyOrder,
@@ -134,6 +151,36 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
       border: typeof raw.customColors?.border === 'string' ? raw.customColors.border : undefined,
       accent: typeof raw.customColors?.accent === 'string' ? raw.customColors.accent : undefined,
     },
+    customBackground: (() => {
+      const bgRaw = raw.customBackground;
+      const mode: CustomBackgroundConfig['mode'] =
+        bgRaw?.mode === 'preset' || bgRaw?.mode === 'image' ? bgRaw.mode : 'none';
+      const presetId =
+        typeof bgRaw?.presetId === 'string' && ZENO_BG_PRESETS.some((p) => p.id === bgRaw.presetId)
+          ? bgRaw.presetId
+          : undefined;
+      const safeDataUrl =
+        typeof bgRaw?.imageDataUrl === 'string' && bgRaw.imageDataUrl.startsWith('data:image/')
+          ? sanitizeBackgroundImageUrl(bgRaw.imageDataUrl)
+          : '';
+      const safeRemoteUrl =
+        typeof bgRaw?.imageUrl === 'string' && bgRaw.imageUrl.startsWith('https://')
+          ? sanitizeBackgroundImageUrl(bgRaw.imageUrl)
+          : '';
+      return {
+        mode:
+          mode === 'preset' && !presetId
+            ? 'none'
+            : mode === 'image' && !safeDataUrl && !safeRemoteUrl
+            ? 'none'
+            : mode,
+        presetId,
+        imageDataUrl: safeDataUrl || undefined,
+        imageUrl: safeRemoteUrl || undefined,
+        opacityPct: clampBgOpacityPct(bgRaw?.opacityPct),
+        blurPx: clampBgBlurPx(bgRaw?.blurPx),
+      };
+    })(),
     paneWidths: {
       navWidthPx: clamp(raw.paneWidths?.navWidthPx, 92, 200, DEFAULT_PANE_WIDTHS.navWidthPx),
       mailFoldersWidthPx: clamp(

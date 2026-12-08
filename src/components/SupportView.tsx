@@ -100,6 +100,30 @@ function getPriorityLabel(prio: TicketPriority): string {
   return TICKET_PRIORITIES.find((p) => p.id === prio)?.label || 'Normale';
 }
 
+function formatSupportError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const raw = err.message?.trim() || '';
+  if (!raw) return fallback;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed?.error) {
+        const msg = String(parsed.error);
+        if (/permission|insufficient/i.test(msg)) {
+          return 'Permessi insufficienti sul database Assistenza. Riprova tra un istante o verifica l’accesso Google.';
+        }
+        if (/timeout|scaduto/i.test(msg)) {
+          return msg;
+        }
+        return msg;
+      }
+    } catch {
+      // ignore JSON parse failure
+    }
+  }
+  return raw;
+}
+
 const TicketAttachmentImage: React.FC<{
   token: string;
   attachment: TicketAttachment;
@@ -480,7 +504,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       }
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile aprire il ticket di assistenza.',
+        formatSupportError(err, 'Impossibile aprire il ticket di assistenza.'),
         'error'
       );
     } finally {
@@ -510,7 +534,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       }
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile inviare la risposta sul ticket.',
+        formatSupportError(err, 'Impossibile inviare la risposta sul ticket.'),
         'error'
       );
     } finally {
@@ -538,7 +562,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       }
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile aggiornare lo stato del ticket.',
+        formatSupportError(err, 'Impossibile aggiornare lo stato del ticket.'),
         'error'
       );
     } finally {
@@ -560,7 +584,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       onNotify('Operatore aggiunto al team helpdesk.', 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile aggiungere l’operatore.',
+        formatSupportError(err, 'Impossibile aggiungere l’operatore.'),
         'error'
       );
     } finally {
@@ -574,7 +598,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       onNotify(`Operatore ${emailToRemove} rimosso.`, 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Impossibile rimuovere l’operatore.',
+        formatSupportError(err, 'Impossibile rimuovere l’operatore.'),
         'error'
       );
     }

@@ -197,6 +197,30 @@ export function isPublicMailDomain(domain: string): boolean {
   return !domain || PUBLIC_MAIL_DOMAINS.has(domain.trim().toLowerCase());
 }
 
+export const INTERNAL_WORKSPACE_DOMAINS = new Set<string>([
+  'indaco-servizi.eu',
+  'ks-servizi.eu',
+  'spmitalia.it',
+  'mcpitalia.it',
+  'itco-italia.it',
+  'whybrid.it',
+  'am-italia.it',
+  'esa-italia.it',
+  'giorgi-italia.it',
+  'gf-italia.it',
+  'cams.srl',
+  'ergata.it',
+  'gruppoks.it',
+  'klimec.it',
+  'masrl.it',
+  'mcautomationsrl.it',
+]);
+
+export function isInternalWorkspaceDomain(domain: string): boolean {
+  if (!domain) return false;
+  return INTERNAL_WORKSPACE_DOMAINS.has(domain.trim().toLowerCase());
+}
+
 const hashCache = new Map<string, string>();
 
 export async function emailToPresenceId(email: string): Promise<string> {

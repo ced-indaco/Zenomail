@@ -443,6 +443,111 @@ export interface CustomThemeColors {
   accent?: string;
 }
 
+export interface CustomBackgroundConfig {
+  mode: 'none' | 'preset' | 'image';
+  presetId?: string;
+  imageDataUrl?: string;
+  imageUrl?: string;
+  opacityPct?: number; // 45..96 (default 86)
+  blurPx?: number; // 0..24 (default 4)
+}
+
+export interface ZenoBgPreset {
+  id: string;
+  name: string;
+  description: string;
+  cssBackground: string;
+  cssSize?: string;
+  cssRepeat?: string;
+  recommendedDark?: boolean;
+}
+
+export const ZENO_BG_PRESETS: ZenoBgPreset[] = [
+  {
+    id: 'aurora-nord',
+    name: 'Aurora Boreale',
+    description: 'Seta azzurro glaciale e lavanda',
+    cssBackground:
+      'radial-gradient(120% 90% at 12% 10%, #bae6fd 0%, transparent 55%), radial-gradient(95% 85% at 88% 18%, #ddd6fe 0%, transparent 52%), linear-gradient(145deg, #e0f2fe 0%, #eef2ff 50%, #f8fafc 100%)',
+  },
+  {
+    id: 'pietra-alpina',
+    name: 'Pietra Alpina',
+    description: 'Tonalità minerale neutra e riposante',
+    cssBackground:
+      'radial-gradient(100% 80% at 80% 15%, #cbd5e1 0%, transparent 55%), radial-gradient(90% 80% at 15% 85%, #e2e8f0 0%, transparent 55%), linear-gradient(135deg, #f1f5f9 0%, #cbd5e1 100%)',
+  },
+  {
+    id: 'tramonto-caldo',
+    name: 'Tramonto Caldo',
+    description: 'Sabbia dorata, pesca e ambra tenue',
+    cssBackground:
+      'radial-gradient(110% 85% at 15% 15%, #fde68a 0%, transparent 55%), radial-gradient(90% 85% at 85% 80%, #fecdd3 0%, transparent 55%), linear-gradient(140deg, #fffbeb 0%, #ffedd5 55%, #fef2f2 100%)',
+  },
+  {
+    id: 'carta-tecnica',
+    name: 'Carta Tecnica',
+    description: 'Griglia di progettazione sottile',
+    cssBackground:
+      'linear-gradient(to right, rgba(15, 108, 189, 0.09) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 108, 189, 0.09) 1px, transparent 1px), linear-gradient(160deg, #f1f5f9 0%, #e2e8f0 100%)',
+    cssSize: '28px 28px, 28px 28px, 100% 100%',
+    cssRepeat: 'repeat, repeat, no-repeat',
+  },
+  {
+    id: 'indaco-velluto',
+    name: 'Indaco Velluto',
+    description: 'Blu notte e riflessi cobalto',
+    cssBackground:
+      'radial-gradient(105% 80% at 18% 15%, #1d4ed8 0%, transparent 58%), radial-gradient(95% 85% at 85% 85%, #4338ca 0%, transparent 55%), linear-gradient(150deg, #090d1f 0%, #111936 55%, #0f172a 100%)',
+    recommendedDark: true,
+  },
+  {
+    id: 'bosco-scuro',
+    name: 'Bosco Notturno',
+    description: 'Verde abete profondo e petrolio',
+    cssBackground:
+      'radial-gradient(110% 80% at 20% 20%, #0f766e 0%, transparent 55%), radial-gradient(90% 80% at 85% 80%, #15803d 0%, transparent 52%), linear-gradient(145deg, #04120e 0%, #071e1a 55%, #0a1412 100%)',
+    recommendedDark: true,
+  },
+  {
+    id: 'acciaio-blu',
+    name: 'Acciaio & Cobalto',
+    description: 'Sfumatura industriale antracite-blu',
+    cssBackground:
+      'radial-gradient(100% 75% at 82% 14%, #0284c7 0%, transparent 54%), radial-gradient(85% 85% at 12% 88%, #334155 0%, transparent 55%), linear-gradient(155deg, #0f172a 0%, #1e293b 55%, #0b1120 100%)',
+    recommendedDark: true,
+  },
+  {
+    id: 'oro-zeno',
+    name: 'Luce Zeno',
+    description: 'Accento caldo oro e blu cobalto',
+    cssBackground:
+      'radial-gradient(115% 85% at 14% 12%, #facc15 0%, transparent 48%), radial-gradient(95% 85% at 88% 84%, #60a5fa 0%, transparent 50%), linear-gradient(145deg, #fef9c3 0%, #f1f5f9 55%, #dbeafe 100%)',
+  },
+];
+
+export function sanitizeBackgroundImageUrl(raw: string | undefined): string {
+  const val = (raw || '').trim();
+  if (!val) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(val)) {
+    return val;
+  }
+  if (/^https:\/\/[^\s"'<>\\]+$/i.test(val)) {
+    return val;
+  }
+  return '';
+}
+
+export function clampBgOpacityPct(val: number | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 86;
+  return Math.min(96, Math.max(45, Math.round(val)));
+}
+
+export function clampBgBlurPx(val: number | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 4;
+  return Math.min(24, Math.max(0, Math.round(val)));
+}
+
 function darkenHex(hex: string, amount = 0.14): string {
   const clean = hex.replace('#', '');
   if (!/^[0-9a-fA-F]{6}$/.test(clean)) return hex;
@@ -470,7 +575,8 @@ export function applyThemeToDocument(
   theme: ZenoTheme,
   fontId: FontId = 'theme',
   customColors?: CustomThemeColors,
-  uiFontSizePct = 100
+  uiFontSizePct = 100,
+  customBackground?: CustomBackgroundConfig
 ): void {
   const root = document.documentElement;
   root.setAttribute('data-theme', theme.id);
@@ -510,6 +616,50 @@ export function applyThemeToDocument(
   } else {
     root.style.setProperty('--zeno-ui-font', selectedFont.cssFamily);
     root.style.setProperty('--zeno-display-font', selectedFont.cssFamily);
+  }
+
+  let resolvedBg = '';
+  let resolvedBgSize = 'cover';
+  let resolvedBgRepeat = 'no-repeat';
+
+  if (customBackground?.mode === 'preset' && customBackground.presetId) {
+    const preset = ZENO_BG_PRESETS.find((p) => p.id === customBackground.presetId);
+    if (preset) {
+      resolvedBg = preset.cssBackground;
+      resolvedBgSize = preset.cssSize || 'cover';
+      resolvedBgRepeat = preset.cssRepeat || 'no-repeat';
+    }
+  } else if (customBackground?.mode === 'image') {
+    const safeUrl = sanitizeBackgroundImageUrl(
+      customBackground.imageDataUrl || customBackground.imageUrl
+    );
+    if (safeUrl) {
+      resolvedBg = `url("${safeUrl}")`;
+      resolvedBgSize = 'cover';
+      resolvedBgRepeat = 'no-repeat';
+    }
+  }
+
+  if (resolvedBg) {
+    const opacityPct = clampBgOpacityPct(customBackground?.opacityPct);
+    const blurPx = clampBgBlurPx(customBackground?.blurPx);
+    root.setAttribute('data-custom-bg', '1');
+    root.style.setProperty('--zeno-bg-layer', resolvedBg);
+    root.style.setProperty('--zeno-bg-size', resolvedBgSize);
+    root.style.setProperty('--zeno-bg-repeat', resolvedBgRepeat);
+    root.style.setProperty('--zeno-bg-blur', `${blurPx}px`);
+    root.style.setProperty('--zeno-surface-alpha', `${opacityPct}%`);
+    root.style.setProperty('--zeno-rail-alpha', `${Math.max(40, opacityPct - 6)}%`);
+    root.style.setProperty('--zeno-canvas-alpha', `${Math.max(18, opacityPct - 24)}%`);
+  } else {
+    root.removeAttribute('data-custom-bg');
+    root.style.removeProperty('--zeno-bg-layer');
+    root.style.removeProperty('--zeno-bg-size');
+    root.style.removeProperty('--zeno-bg-repeat');
+    root.style.removeProperty('--zeno-bg-blur');
+    root.style.removeProperty('--zeno-surface-alpha');
+    root.style.removeProperty('--zeno-rail-alpha');
+    root.style.removeProperty('--zeno-canvas-alpha');
   }
 
   const metaTheme = document.querySelector('meta[name="theme-color"]');

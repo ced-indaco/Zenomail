@@ -56,7 +56,7 @@ import {
 } from '../lib/zenoDragDrop';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
-import { isPublicMailDomain } from '../lib/presenceService';
+import { isInternalWorkspaceDomain, isPublicMailDomain } from '../lib/presenceService';
 
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
@@ -151,6 +151,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const externalRecipients = useMemo(() => {
     if (!userOrgDomain) return [];
+    const senderInWorkspaceGroup = isInternalWorkspaceDomain(userOrgDomain);
     const extractMails = (raw: string): string[] => {
       if (!raw) return [];
       const matches =
@@ -164,7 +165,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     return unique.filter((email) => {
       const parts = email.split('@');
       if (parts.length < 2) return false;
-      return parts[1].toLowerCase().trim() !== userOrgDomain;
+      const recipientDomain = parts[1].toLowerCase().trim();
+      if (senderInWorkspaceGroup) {
+        return !isInternalWorkspaceDomain(recipientDomain);
+      }
+      return recipientDomain !== userOrgDomain;
     });
   }, [to, cc, bcc, userOrgDomain]);
 

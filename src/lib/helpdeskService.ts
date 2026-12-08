@@ -16,6 +16,7 @@ import {
   writeBatch,
   type Firestore,
   type Unsubscribe,
+  type WriteBatch,
 } from 'firebase/firestore';
 import { auth, db } from './workspaceAuth';
 import {
@@ -150,6 +151,8 @@ let cachedDriveFolderByEmail = new Map<string, string>();
 let connectionTested = false;
 let activeHelpdeskDb: Firestore = db;
 let defaultFallbackDb: Firestore | null = null;
+let verifiedDbUid = '';
+let resolveDbPromise: Promise<Firestore> | null = null;
 
 function getDefaultFirestoreDb(): Firestore {
   if (!defaultFallbackDb) {
@@ -162,21 +165,127 @@ function getHelpdeskDb(): Firestore {
   return activeHelpdeskDb;
 }
 
-function isPermissionDeniedError(err: unknown): boolean {
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function isFallbackTriggerError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
   const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
   return (
     code === 'permission-denied' ||
-    /missing or insufficient permissions/i.test(msg)
+    code === 'not-found' ||
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    /missing or insufficient permissions|client is offline|not[- ]found|timeout/i.test(msg)
   );
+}
+
+async function probeFirestoreDb(candidate: Firestore): Promise<boolean> {
+  try {
+    await withTimeout(
+      getDocFromServer(doc(candidate, TICKETS_COLLECTION, '__probe__')),
+      4500,
+      'Probe timeout'
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveWorkingHelpdeskDb(): Promise<Firestore> {
+  const uid = auth.currentUser?.uid || '';
+  if (verifiedDbUid && verifiedDbUid === uid && resolveDbPromise) {
+    return resolveDbPromise;
+  }
+
+  const candidateDefault = getDefaultFirestoreDb();
+  const candidates = candidateDefault === db ? [db] : [candidateDefault, db];
+
+  const run = (async (): Promise<Firestore> => {
+    const results = await Promise.all(
+      candidates.map(async (c) => ({ db: c, ok: await probeFirestoreDb(c) }))
+    );
+    const working = results.find((r) => r.ok)?.db;
+    if (working) {
+      activeHelpdeskDb = working;
+      verifiedDbUid = uid;
+      return working;
+    }
+    return activeHelpdeskDb;
+  })();
+
+  if (uid) {
+    resolveDbPromise = run;
+  }
+  const chosen = await run;
+  if (chosen !== activeHelpdeskDb && uid) {
+    resolveDbPromise = null;
+  }
+  return chosen;
+}
+
+async function commitBatchWithFallback(
+  buildBatch: (targetDb: Firestore) => WriteBatch,
+  path: string
+): Promise<void> {
+  const primary = await resolveWorkingHelpdeskDb();
+  const candidateDefault = getDefaultFirestoreDb();
+  const alternate = primary === candidateDefault ? db : candidateDefault;
+
+  try {
+    await withTimeout(
+      buildBatch(primary).commit(),
+      12000,
+      'Salvataggio ticket scaduto: verifica la connessione e riprova.'
+    );
+    activeHelpdeskDb = primary;
+    return;
+  } catch (err) {
+    if (alternate !== primary && isFallbackTriggerError(err)) {
+      try {
+        await withTimeout(
+          buildBatch(alternate).commit(),
+          12000,
+          'Salvataggio ticket scaduto sul database Firestore.'
+        );
+        activeHelpdeskDb = alternate;
+        verifiedDbUid = auth.currentUser?.uid || verifiedDbUid;
+        resolveDbPromise = Promise.resolve(alternate);
+        return;
+      } catch (altErr) {
+        handleFirestoreError(altErr, OperationType.WRITE, path);
+      }
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
 export async function testHelpdeskFirestoreConnection(): Promise<void> {
   if (connectionTested) return;
   connectionTested = true;
   try {
-    await getDocFromServer(doc(getHelpdeskDb(), 'test', 'connection'));
+    await withTimeout(
+      getDocFromServer(doc(getHelpdeskDb(), 'test', 'connection')),
+      4000,
+      'Connection test timeout'
+    );
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Verifica la configurazione Firebase: il client Firestore risulta offline.');
@@ -339,21 +448,15 @@ export async function resolveUserHelpdeskRole(
     const myHash = await emailToPresenceId(cleanEmail);
     if (myHash) {
       try {
-        const snap = await getDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, myHash));
+        const targetDb = await resolveWorkingHelpdeskDb();
+        const snap = await withTimeout(
+          getDoc(doc(targetDb, OPERATORS_COLLECTION, myHash)),
+          5000,
+          'Timeout lettura ruolo helpdesk'
+        );
         isDynamicOp = snap.exists();
-      } catch (err) {
-        if (isPermissionDeniedError(err) && getHelpdeskDb() === db) {
-          try {
-            const fallbackDb = getDefaultFirestoreDb();
-            if (fallbackDb !== db) {
-              const snap = await getDoc(doc(fallbackDb, OPERATORS_COLLECTION, myHash));
-              activeHelpdeskDb = fallbackDb;
-              isDynamicOp = snap.exists();
-            }
-          } catch {
-            // Keep isDefaultOp / isHelpdeskAdmin intact
-          }
-        }
+      } catch {
+        // Keep isDefaultOp / isHelpdeskAdmin intact
       }
     }
   }
@@ -492,8 +595,9 @@ export function subscribeTickets(params: {
       },
       (err) => {
         if (disposed) return;
-        if (allowFallback && isPermissionDeniedError(err)) {
-          const fallbackDb = getDefaultFirestoreDb();
+        if (allowFallback && isFallbackTriggerError(err)) {
+          const fallbackDb =
+            targetDb === getDefaultFirestoreDb() ? db : getDefaultFirestoreDb();
           if (fallbackDb !== targetDb) {
             if (activeUnsub) {
               activeUnsub();
@@ -509,8 +613,11 @@ export function subscribeTickets(params: {
     );
   };
 
-  const primary = getHelpdeskDb();
-  attach(primary, primary === db);
+  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
+    if (!disposed) {
+      attach(resolvedDb, true);
+    }
+  });
 
   return () => {
     disposed = true;
@@ -528,25 +635,40 @@ export function subscribeTicketMessages(
 ): Unsubscribe {
   const safeTicketId = sanitizeDocId(ticketId);
   const path = `${TICKETS_COLLECTION}/${safeTicketId}/messages`;
-  const q = query(
-    collection(getHelpdeskDb(), TICKETS_COLLECTION, safeTicketId, 'messages'),
-    orderBy('createdAt', 'asc'),
-    limit(200)
-  );
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      const items = snap.docs.map((d) =>
-        mapTicketMessageDoc(d.id, d.data() as Record<string, unknown>)
-      );
-      onUpdate(items);
-    },
-    (err) => {
-      if (onError) onError(err);
-      else handleFirestoreError(err, OperationType.LIST, path);
+  void resolveWorkingHelpdeskDb().then((targetDb) => {
+    if (disposed) return;
+    const q = query(
+      collection(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages'),
+      orderBy('createdAt', 'asc'),
+      limit(200)
+    );
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        if (disposed) return;
+        const items = snap.docs.map((d) =>
+          mapTicketMessageDoc(d.id, d.data() as Record<string, unknown>)
+        );
+        onUpdate(items);
+      },
+      (err) => {
+        if (disposed) return;
+        if (onError) onError(err);
+        else handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+  });
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
     }
-  );
+  };
 }
 
 async function ensureSupportDriveFolder(token: string, userEmail: string): Promise<string | undefined> {
@@ -605,7 +727,11 @@ async function prepareDriveAndEmailAttachments(
     }
   }
 
-  const folderId = await ensureSupportDriveFolder(token, userEmail);
+  const folderId = await withTimeout(
+    ensureSupportDriveFolder(token, userEmail),
+    8000,
+    'Timeout cartella Drive'
+  ).catch(() => undefined);
   const driveAttachments: TicketAttachment[] = [];
   const emailAttachments: OutgoingAttachment[] = [];
   let emailBytesTotal = 0;
@@ -615,7 +741,11 @@ async function prepareDriveAndEmailAttachments(
     const mimeType = clampText(file.type, 128, 'application/octet-stream');
     const isImage = mimeType.startsWith('image/');
 
-    const uploaded = await uploadFileToDrive(token, safeName, mimeType, file, folderId);
+    const uploaded = await withTimeout(
+      uploadFileToDrive(token, safeName, mimeType, file, folderId),
+      20000,
+      `Caricamento su Google Drive scaduto per "${safeName}".`
+    );
     const webViewLink =
       uploaded.webViewLink && isSafeDriveUrl(uploaded.webViewLink)
         ? uploaded.webViewLink.slice(0, 512)
@@ -623,32 +753,44 @@ async function prepareDriveAndEmailAttachments(
 
     // Share strictly with helpdesk@gruppoks.it (and fallback to default operator emails if group share fails)
     try {
-      await createDrivePermission(token, uploaded.id, {
-        type: 'group',
-        role: 'reader',
-        emailAddress: HELPDESK_GROUP_EMAIL,
-        sendNotificationEmail: false,
-      });
+      await withTimeout(
+        createDrivePermission(token, uploaded.id, {
+          type: 'group',
+          role: 'reader',
+          emailAddress: HELPDESK_GROUP_EMAIL,
+          sendNotificationEmail: false,
+        }),
+        6000,
+        'Timeout condivisione gruppo'
+      );
     } catch {
       for (const op of DEFAULT_HELPDESK_OPERATORS) {
-        await createDrivePermission(token, uploaded.id, {
-          type: 'user',
-          role: 'reader',
-          emailAddress: op.email,
-          sendNotificationEmail: false,
-        }).catch(() => {});
+        await withTimeout(
+          createDrivePermission(token, uploaded.id, {
+            type: 'user',
+            role: 'reader',
+            emailAddress: op.email,
+            sendNotificationEmail: false,
+          }),
+          5000,
+          'Timeout condivisione operatore'
+        ).catch(() => {});
       }
     }
 
     for (const target of extraShareEmails) {
       const cleanTarget = normalizeEmailKey(target);
       if (!cleanTarget || cleanTarget === normalizeEmailKey(userEmail)) continue;
-      await createDrivePermission(token, uploaded.id, {
-        type: 'user',
-        role: 'reader',
-        emailAddress: cleanTarget,
-        sendNotificationEmail: false,
-      }).catch(() => {});
+      await withTimeout(
+        createDrivePermission(token, uploaded.id, {
+          type: 'user',
+          role: 'reader',
+          emailAddress: cleanTarget,
+          sendNotificationEmail: false,
+        }),
+        5000,
+        'Timeout condivisione destinatario'
+      ).catch(() => {});
     }
 
     driveAttachments.push({
@@ -770,49 +912,46 @@ export async function createSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : subject);
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  const activeDb = getHelpdeskDb();
-  const batch = writeBatch(activeDb);
-  const ticketRef = doc(activeDb, TICKETS_COLLECTION, ticketId);
-  const msgRef = doc(activeDb, TICKETS_COLLECTION, ticketId, 'messages', messageId);
+  await commitBatchWithFallback((targetDb) => {
+    const batch = writeBatch(targetDb);
+    const ticketRef = doc(targetDb, TICKETS_COLLECTION, ticketId);
+    const msgRef = doc(targetDb, TICKETS_COLLECTION, ticketId, 'messages', messageId);
 
-  batch.set(ticketRef, {
-    id: ticketId,
-    ticketNumber,
-    subject,
-    category: params.category,
-    priority: params.priority,
-    status: 'nuovo',
-    requesterUid: actor.uid,
-    requesterEmail: actor.email,
-    requesterEmailHash,
-    requesterName: actor.displayName,
-    assignedToEmail: '',
-    assignedToName: '',
-    lastMessagePreview,
-    messageCount: 1,
-    closedAtMs: 0,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+    batch.set(ticketRef, {
+      id: ticketId,
+      ticketNumber,
+      subject,
+      category: params.category,
+      priority: params.priority,
+      status: 'nuovo',
+      requesterUid: actor.uid,
+      requesterEmail: actor.email,
+      requesterEmailHash,
+      requesterName: actor.displayName,
+      assignedToEmail: '',
+      assignedToName: '',
+      lastMessagePreview,
+      messageCount: 1,
+      closedAtMs: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
-  batch.set(msgRef, {
-    id: messageId,
-    ticketId,
-    senderUid: actor.uid,
-    senderEmail: actor.email,
-    senderName: actor.displayName,
-    senderRole: 'requester',
-    kind: 'message',
-    body,
-    attachments: driveAttachments,
-    createdAt: serverTimestamp(),
-  });
+    batch.set(msgRef, {
+      id: messageId,
+      ticketId,
+      senderUid: actor.uid,
+      senderEmail: actor.email,
+      senderName: actor.displayName,
+      senderRole: 'requester',
+      kind: 'message',
+      body,
+      attachments: driveAttachments,
+      createdAt: serverTimestamp(),
+    });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `${TICKETS_COLLECTION}/${ticketId}`);
-  }
+    return batch;
+  }, `${TICKETS_COLLECTION}/${ticketId}`);
 
   // Send ticket notification exclusively to helpdesk@gruppoks.it
   const categoryLabel =
@@ -822,23 +961,27 @@ export async function createSupportTicket(params: {
 
   let emailWarning: string | undefined;
   try {
-    await sendEmail(params.token, {
-      to: HELPDESK_GROUP_EMAIL,
-      subject: `[${ticketNumber}] Nuovo ticket: ${subject}`,
-      htmlBody: buildTicketNotificationHtml({
-        ticketNumber,
-        subject,
-        statusLabel: 'Nuovo',
-        categoryLabel,
-        priorityLabel,
-        authorName: actor.displayName,
-        authorEmail: actor.email,
-        headline: 'Nuova richiesta di assistenza ricevuta in Zeno',
-        bodyText: body,
-        attachments: driveAttachments,
+    await withTimeout(
+      sendEmail(params.token, {
+        to: HELPDESK_GROUP_EMAIL,
+        subject: `[${ticketNumber}] Nuovo ticket: ${subject}`,
+        htmlBody: buildTicketNotificationHtml({
+          ticketNumber,
+          subject,
+          statusLabel: 'Nuovo',
+          categoryLabel,
+          priorityLabel,
+          authorName: actor.displayName,
+          authorEmail: actor.email,
+          headline: 'Nuova richiesta di assistenza ricevuta in Zeno',
+          bodyText: body,
+          attachments: driveAttachments,
+        }),
+        attachments: emailAttachments,
       }),
-      attachments: emailAttachments,
-    });
+      15000,
+      'Invio email di notifica scaduto.'
+    );
   } catch (err) {
     emailWarning =
       err instanceof Error
@@ -880,47 +1023,41 @@ export async function replyToSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : 'Risposta allegata');
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  const activeDb = getHelpdeskDb();
-  const batch = writeBatch(activeDb);
-  const ticketRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId);
-  const msgRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
-
   let nextStatus: TicketStatus = params.ticket.status;
   if (params.ticket.status === 'nuovo' || params.ticket.status === 'chiuso') {
     nextStatus = 'in_lavorazione';
   }
-  batch.update(ticketRef, {
-    status: nextStatus,
-    assignedToEmail: params.ticket.assignedToEmail || actor.email,
-    assignedToName: params.ticket.assignedToName || actor.displayName,
-    lastMessagePreview,
-    messageCount: params.ticket.messageCount + 1,
-    closedAtMs: 0,
-    updatedAt: serverTimestamp(),
-  });
 
-  batch.set(msgRef, {
-    id: messageId,
-    ticketId: safeTicketId,
-    senderUid: actor.uid,
-    senderEmail: actor.email,
-    senderName: actor.displayName,
-    senderRole: 'helpdesk',
-    kind: 'message',
-    body,
-    attachments: driveAttachments,
-    createdAt: serverTimestamp(),
-  });
+  await commitBatchWithFallback((targetDb) => {
+    const batch = writeBatch(targetDb);
+    const ticketRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId);
+    const msgRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(
-      err,
-      OperationType.WRITE,
-      `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`
-    );
-  }
+    batch.update(ticketRef, {
+      status: nextStatus,
+      assignedToEmail: params.ticket.assignedToEmail || actor.email,
+      assignedToName: params.ticket.assignedToName || actor.displayName,
+      lastMessagePreview,
+      messageCount: params.ticket.messageCount + 1,
+      closedAtMs: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(msgRef, {
+      id: messageId,
+      ticketId: safeTicketId,
+      senderUid: actor.uid,
+      senderEmail: actor.email,
+      senderName: actor.displayName,
+      senderRole: 'helpdesk',
+      kind: 'message',
+      body,
+      attachments: driveAttachments,
+      createdAt: serverTimestamp(),
+    });
+
+    return batch;
+  }, `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`);
 
   const categoryLabel =
     TICKET_CATEGORIES.find((c) => c.id === params.ticket.category)?.label || params.ticket.category;
@@ -1002,39 +1139,36 @@ export async function updateTicketWorkflowStatus(params: {
   const messageBody = cleanNote ? `${statusText}\n${cleanNote}` : statusText;
   const lastMessagePreview = messageBody.replace(/\s+/g, ' ').slice(0, 300);
 
-  const activeDb = getHelpdeskDb();
-  const batch = writeBatch(activeDb);
-  const ticketRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId);
-  const msgRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  await commitBatchWithFallback((targetDb) => {
+    const batch = writeBatch(targetDb);
+    const ticketRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId);
+    const msgRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
-  batch.update(ticketRef, {
-    status: nextStatus,
-    assignedToEmail,
-    assignedToName,
-    lastMessagePreview,
-    messageCount: params.ticket.messageCount + 1,
-    closedAtMs,
-    updatedAt: serverTimestamp(),
-  });
+    batch.update(ticketRef, {
+      status: nextStatus,
+      assignedToEmail,
+      assignedToName,
+      lastMessagePreview,
+      messageCount: params.ticket.messageCount + 1,
+      closedAtMs,
+      updatedAt: serverTimestamp(),
+    });
 
-  batch.set(msgRef, {
-    id: messageId,
-    ticketId: safeTicketId,
-    senderUid: actor.uid,
-    senderEmail: actor.email,
-    senderName: actor.displayName,
-    senderRole: 'helpdesk',
-    kind: 'status_change',
-    body: messageBody,
-    attachments: [],
-    createdAt: serverTimestamp(),
-  });
+    batch.set(msgRef, {
+      id: messageId,
+      ticketId: safeTicketId,
+      senderUid: actor.uid,
+      senderEmail: actor.email,
+      senderName: actor.displayName,
+      senderRole: 'helpdesk',
+      kind: 'status_change',
+      body: messageBody,
+      attachments: [],
+      createdAt: serverTimestamp(),
+    });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `${TICKETS_COLLECTION}/${safeTicketId}`);
-  }
+    return batch;
+  }, `${TICKETS_COLLECTION}/${safeTicketId}`);
 
   const categoryLabel =
     TICKET_CATEGORIES.find((c) => c.id === params.ticket.category)?.label || params.ticket.category;
