@@ -547,18 +547,17 @@ service cloud.firestore {
         && isValidDocId(ticketId)
         && (
           resource == null
-          || existing().requesterUid == request.auth.uid
-          || existing().requesterEmailHash == currentUserEmailHash()
           || isHelpdeskOperator()
+          || existing().requesterUid == request.auth.uid
         );
 
       allow list: if isVerifiedUser()
         && (
-          existing().requesterUid == request.auth.uid
-          || existing().requesterEmailHash == currentUserEmailHash()
-          || isHelpdeskOperator()
+          isHelpdeskOperator()
+          || existing().requesterUid == request.auth.uid
         );
 
+      // Any verified user across any Workspace domain can open a new ticket.
       allow create: if isVerifiedUser()
         && isValidDocId(ticketId)
         && isValidTicket(incoming())
@@ -574,9 +573,11 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
+      // Only members of helpdesk@gruppoks.it can take over, reply, close, or reopen tickets.
       allow update: if isVerifiedUser()
         && isValidDocId(ticketId)
         && isValidTicket(incoming())
+        && isHelpdeskOperator()
         && incoming().id == existing().id
         && incoming().ticketNumber == existing().ticketNumber
         && incoming().subject == existing().subject
@@ -588,44 +589,19 @@ service cloud.firestore {
         && incoming().requesterName == existing().requesterName
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().messageCount >= existing().messageCount
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'updatedAt'
+        ])
         && (
-          // Action 1 (Helpdesk Operator): take over, reply, close, or reopen
-          (
-            isHelpdeskOperator()
-            && incoming().messageCount >= existing().messageCount
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status',
-              'assignedToEmail',
-              'assignedToName',
-              'lastMessagePreview',
-              'messageCount',
-              'closedAtMs',
-              'updatedAt'
-            ])
-            && (
-              (incoming().status == 'chiuso' && incoming().closedAtMs > 0)
-              || (incoming().status != 'chiuso' && incoming().closedAtMs == 0)
-            )
-          )
-          ||
-          // Action 2 (Requester): append reply only while ticket is not closed (terminal lock)
-          (
-            existing().status != 'chiuso'
-            && (
-              existing().requesterUid == request.auth.uid
-              || existing().requesterEmailHash == currentUserEmailHash()
-            )
-            && incoming().status == existing().status
-            && incoming().assignedToEmail == existing().assignedToEmail
-            && incoming().assignedToName == existing().assignedToName
-            && incoming().closedAtMs == existing().closedAtMs
-            && incoming().messageCount == existing().messageCount + 1
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'lastMessagePreview',
-              'messageCount',
-              'updatedAt'
-            ])
-          )
+          (incoming().status == 'chiuso' && incoming().closedAtMs > 0)
+          || (incoming().status != 'chiuso' && incoming().closedAtMs == 0)
         );
 
       allow delete: if false;
@@ -637,7 +613,6 @@ service cloud.firestore {
           && (
             isHelpdeskOperator()
             || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
-            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
           );
 
         allow list: if isVerifiedUser()
@@ -645,7 +620,6 @@ service cloud.firestore {
           && (
             isHelpdeskOperator()
             || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
-            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
           );
 
         allow create: if isVerifiedUser()
@@ -658,16 +632,20 @@ service cloud.firestore {
           && existsAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId))
           && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.updatedAt == request.time
           && (
+            // Helpdesk operators can reply and log workflow transitions
             (
               incoming().senderRole == 'helpdesk'
               && isHelpdeskOperator()
             )
             ||
+            // Any verified user can create ONLY the initial message atomically when creating a new ticket
             (
               incoming().senderRole == 'requester'
               && incoming().kind == 'message'
+              && !exists(/databases/$(database)/documents/zeno_tickets/$(ticketId))
               && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
-              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.status != 'chiuso'
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.messageCount == 1
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.status == 'nuovo'
             )
           );
 

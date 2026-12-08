@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { WorkspaceContact } from '../lib/workspaceApis';
-import { emailToPresenceId } from '../lib/presenceService';
+import { auth } from '../lib/workspaceAuth';
 import {
   addHelpdeskOperator,
   createSupportTicket,
@@ -53,6 +53,7 @@ import { UserAvatar } from './UserAvatar';
 interface SupportViewProps {
   token: string;
   isMobile: boolean;
+  userUid: string;
   userEmail: string;
   userName: string;
   contacts: WorkspaceContact[];
@@ -170,13 +171,14 @@ const TicketAttachmentImage: React.FC<{
 export const SupportView: React.FC<SupportViewProps> = ({
   token,
   isMobile,
+  userUid,
   userEmail,
   userName,
   contacts,
   helpdeskRole,
   onNotify,
 }) => {
-  const [userEmailHash, setUserEmailHash] = useState<string>('');
+  const effectiveUid = userUid || auth.currentUser?.uid || '';
   const [tickets, setTickets] = useState<ZenoTicket[]>([]);
   const [loadingTickets, setLoadingTickets] = useState(true);
   const [ticketsError, setTicketsError] = useState<string | null>(null);
@@ -229,24 +231,14 @@ export const SupportView: React.FC<SupportViewProps> = ({
 
   const canManageOperators = helpdeskRole.isOperator || helpdeskRole.isHelpdeskAdmin;
 
-  useEffect(() => {
-    let active = true;
-    emailToPresenceId(userEmail).then((hash) => {
-      if (active && hash) setUserEmailHash(hash);
-    });
-    return () => {
-      active = false;
-    };
-  }, [userEmail]);
-
   // Subscribe to tickets in real time
   useEffect(() => {
-    if (!userEmailHash) return;
+    if (!effectiveUid) return;
     setLoadingTickets(true);
     setTicketsError(null);
     const unsub = subscribeTickets({
       isOperator: helpdeskRole.isOperator,
-      userEmailHash,
+      userUid: effectiveUid,
       onUpdate: (list) => {
         setTickets(list);
         setLoadingTickets(false);
@@ -263,7 +255,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       },
     });
     return () => unsub();
-  }, [helpdeskRole.isOperator, userEmailHash, isMobile]);
+  }, [helpdeskRole.isOperator, effectiveUid, isMobile]);
 
   // Subscribe to operators when team modal is open (or operator/admin)
   useEffect(() => {
@@ -498,16 +490,13 @@ export const SupportView: React.FC<SupportViewProps> = ({
 
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedTicket || sendingReply) return;
+    if (!selectedTicket || !helpdeskRole.isOperator || sendingReply) return;
     setSendingReply(true);
     try {
-      const senderRole: 'requester' | 'helpdesk' = helpdeskRole.isOperator
-        ? 'helpdesk'
-        : 'requester';
       const res = await replyToSupportTicket({
         token,
         ticket: selectedTicket,
-        senderRole,
+        senderRole: 'helpdesk',
         body: replyText,
         files: replyFiles.map((f) => f.file),
       });
@@ -517,12 +506,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       if (res.emailWarning) {
         onNotify(res.emailWarning, 'error');
       } else {
-        onNotify(
-          senderRole === 'helpdesk'
-            ? 'Risposta inviata al richiedente.'
-            : `Messaggio inviato a ${HELPDESK_GROUP_EMAIL}.`,
-          'success'
-        );
+        onNotify('Risposta inviata al richiedente.', 'success');
       }
     } catch (err) {
       onNotify(
@@ -1078,6 +1062,20 @@ export const SupportView: React.FC<SupportViewProps> = ({
                       </button>
                     )}
                   </div>
+                ) : !helpdeskRole.isOperator ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                    <span className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      <span>
+                        Richiesta inviata a <strong>{HELPDESK_GROUP_EMAIL}</strong>. Solo i membri
+                        del gruppo helpdesk possono rispondere o chiudere il ticket
+                        {selectedTicket.assignedToName
+                          ? ` · In carico a ${selectedTicket.assignedToName}`
+                          : ''}
+                        .
+                      </span>
+                    </span>
+                  </div>
                 ) : (
                   <form onSubmit={handleSendReply} className="space-y-2.5">
                     {replyFiles.length > 0 && (
@@ -1117,11 +1115,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
                         value={replyText}
                         onChange={(e) => setReplyText(e.target.value)}
                         onPaste={(e) => handlePasteMedia(e, setReplyFiles)}
-                        placeholder={
-                          helpdeskRole.isOperator
-                            ? 'Rispondi al richiedente (puoi incollare screenshot con Ctrl+V)...'
-                            : `Scrivi un aggiornamento per ${HELPDESK_GROUP_EMAIL} (puoi incollare screenshot con Ctrl+V)...`
-                        }
+                        placeholder="Rispondi al richiedente (puoi incollare screenshot con Ctrl+V)..."
                         className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       />
 

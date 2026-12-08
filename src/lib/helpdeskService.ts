@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getFirestore,
   limit,
   onSnapshot,
   orderBy,
@@ -13,6 +14,7 @@ import {
   Timestamp,
   where,
   writeBatch,
+  type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db } from './workspaceAuth';
@@ -146,12 +148,35 @@ export interface UserHelpdeskRole {
 
 let cachedDriveFolderByEmail = new Map<string, string>();
 let connectionTested = false;
+let activeHelpdeskDb: Firestore = db;
+let defaultFallbackDb: Firestore | null = null;
+
+function getDefaultFirestoreDb(): Firestore {
+  if (!defaultFallbackDb) {
+    defaultFallbackDb = getFirestore(db.app);
+  }
+  return defaultFallbackDb;
+}
+
+function getHelpdeskDb(): Firestore {
+  return activeHelpdeskDb;
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
+  return (
+    code === 'permission-denied' ||
+    /missing or insufficient permissions/i.test(msg)
+  );
+}
 
 export async function testHelpdeskFirestoreConnection(): Promise<void> {
   if (connectionTested) return;
   connectionTested = true;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(getHelpdeskDb(), 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Verifica la configurazione Firebase: il client Firestore risulta offline.');
@@ -291,6 +316,15 @@ function requireVerifiedFirebaseUser(): {
   };
 }
 
+export function getSyncDefaultHelpdeskRole(email: string): UserHelpdeskRole {
+  const cleanEmail = normalizeEmailKey(email);
+  return {
+    isOperator: DEFAULT_HELPDESK_OPERATORS.some((op) => op.email === cleanEmail),
+    isHelpdeskAdmin: cleanEmail === HELPDESK_ADMIN_EMAIL,
+    isGroupMemberInGoogle: false,
+  };
+}
+
 export async function resolveUserHelpdeskRole(
   token: string | null,
   email: string
@@ -304,12 +338,22 @@ export async function resolveUserHelpdeskRole(
   if (currentUser?.emailVerified && cleanEmail) {
     const myHash = await emailToPresenceId(cleanEmail);
     if (myHash) {
-      const path = `${OPERATORS_COLLECTION}/${myHash}`;
       try {
-        const snap = await getDoc(doc(db, OPERATORS_COLLECTION, myHash));
+        const snap = await getDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, myHash));
         isDynamicOp = snap.exists();
       } catch (err) {
-        handleFirestoreError(err, OperationType.GET, path);
+        if (isPermissionDeniedError(err) && getHelpdeskDb() === db) {
+          try {
+            const fallbackDb = getDefaultFirestoreDb();
+            if (fallbackDb !== db) {
+              const snap = await getDoc(doc(fallbackDb, OPERATORS_COLLECTION, myHash));
+              activeHelpdeskDb = fallbackDb;
+              isDynamicOp = snap.exists();
+            }
+          } catch {
+            // Keep isDefaultOp / isHelpdeskAdmin intact
+          }
+        }
       }
     }
   }
@@ -338,7 +382,7 @@ export function subscribeHelpdeskOperators(
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const path = OPERATORS_COLLECTION;
-  const q = query(collection(db, OPERATORS_COLLECTION), limit(50));
+  const q = query(collection(getHelpdeskDb(), OPERATORS_COLLECTION), limit(50));
 
   return onSnapshot(
     q,
@@ -388,7 +432,7 @@ export async function addHelpdeskOperator(
   }
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
   try {
-    await setDoc(doc(db, OPERATORS_COLLECTION, emailHash), {
+    await setDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, emailHash), {
       emailHash,
       email: cleanEmail.slice(0, 254),
       displayName: clampText(displayNameRaw || '', 120, cleanEmail.split('@')[0]),
@@ -410,7 +454,7 @@ export async function removeHelpdeskOperator(emailRaw: string): Promise<void> {
   if (!emailHash) return;
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
   try {
-    await deleteDoc(doc(db, OPERATORS_COLLECTION, emailHash));
+    await deleteDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, emailHash));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -418,32 +462,63 @@ export async function removeHelpdeskOperator(emailRaw: string): Promise<void> {
 
 export function subscribeTickets(params: {
   isOperator: boolean;
-  userEmailHash: string;
+  userUid: string;
   onUpdate: (tickets: ZenoTicket[]) => void;
   onError?: (err: unknown) => void;
 }): Unsubscribe {
   const path = TICKETS_COLLECTION;
-  const q = params.isOperator
-    ? query(collection(db, TICKETS_COLLECTION), orderBy('updatedAt', 'desc'), limit(100))
-    : query(
-        collection(db, TICKETS_COLLECTION),
-        where('requesterEmailHash', '==', params.userEmailHash),
-        limit(60)
-      );
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-      params.onUpdate(list);
-    },
-    (err) => {
-      if (params.onError) params.onError(err);
-      else handleFirestoreError(err, OperationType.LIST, path);
+  const attach = (targetDb: Firestore, allowFallback: boolean) => {
+    if (disposed) return;
+    const q = params.isOperator
+      ? query(collection(targetDb, TICKETS_COLLECTION), orderBy('updatedAt', 'desc'), limit(100))
+      : query(
+          collection(targetDb, TICKETS_COLLECTION),
+          where('requesterUid', '==', params.userUid),
+          limit(60)
+        );
+
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        if (disposed) return;
+        activeHelpdeskDb = targetDb;
+        const list = snap.docs
+          .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        params.onUpdate(list);
+      },
+      (err) => {
+        if (disposed) return;
+        if (allowFallback && isPermissionDeniedError(err)) {
+          const fallbackDb = getDefaultFirestoreDb();
+          if (fallbackDb !== targetDb) {
+            if (activeUnsub) {
+              activeUnsub();
+              activeUnsub = null;
+            }
+            attach(fallbackDb, false);
+            return;
+          }
+        }
+        if (params.onError) params.onError(err);
+        else handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+  };
+
+  const primary = getHelpdeskDb();
+  attach(primary, primary === db);
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
     }
-  );
+  };
 }
 
 export function subscribeTicketMessages(
@@ -454,7 +529,7 @@ export function subscribeTicketMessages(
   const safeTicketId = sanitizeDocId(ticketId);
   const path = `${TICKETS_COLLECTION}/${safeTicketId}/messages`;
   const q = query(
-    collection(db, TICKETS_COLLECTION, safeTicketId, 'messages'),
+    collection(getHelpdeskDb(), TICKETS_COLLECTION, safeTicketId, 'messages'),
     orderBy('createdAt', 'asc'),
     limit(200)
   );
@@ -695,9 +770,10 @@ export async function createSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : subject);
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  const batch = writeBatch(db);
-  const ticketRef = doc(db, TICKETS_COLLECTION, ticketId);
-  const msgRef = doc(db, TICKETS_COLLECTION, ticketId, 'messages', messageId);
+  const activeDb = getHelpdeskDb();
+  const batch = writeBatch(activeDb);
+  const ticketRef = doc(activeDb, TICKETS_COLLECTION, ticketId);
+  const msgRef = doc(activeDb, TICKETS_COLLECTION, ticketId, 'messages', messageId);
 
   batch.set(ticketRef, {
     id: ticketId,
@@ -780,17 +856,16 @@ export async function replyToSupportTicket(params: {
   body: string;
   files: File[];
 }): Promise<{ emailWarning?: string }> {
+  if (params.senderRole !== 'helpdesk') {
+    throw new Error('Solo i membri di helpdesk@gruppoks.it possono rispondere ai ticket.');
+  }
   const actor = requireVerifiedFirebaseUser();
   const body = clampText(params.body, 10000);
   if (!body && params.files.length === 0) {
     throw new Error('Scrivi un messaggio o allega uno screenshot/file.');
   }
-  if (params.senderRole === 'requester' && params.ticket.status === 'chiuso') {
-    throw new Error('Questo ticket è chiuso. Contatta l’helpdesk per riaprirlo.');
-  }
 
-  const shareExtra =
-    params.senderRole === 'helpdesk' ? [params.ticket.requesterEmail] : [];
+  const shareExtra = [params.ticket.requesterEmail];
   const { driveAttachments, emailAttachments } = await prepareDriveAndEmailAttachments(
     params.token,
     actor.email,
@@ -805,31 +880,24 @@ export async function replyToSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : 'Risposta allegata');
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  const batch = writeBatch(db);
-  const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
-  const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  const activeDb = getHelpdeskDb();
+  const batch = writeBatch(activeDb);
+  const ticketRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId);
+  const msgRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
   let nextStatus: TicketStatus = params.ticket.status;
-  if (params.senderRole === 'helpdesk') {
-    if (params.ticket.status === 'nuovo' || params.ticket.status === 'chiuso') {
-      nextStatus = 'in_lavorazione';
-    }
-    batch.update(ticketRef, {
-      status: nextStatus,
-      assignedToEmail: params.ticket.assignedToEmail || actor.email,
-      assignedToName: params.ticket.assignedToName || actor.displayName,
-      lastMessagePreview,
-      messageCount: params.ticket.messageCount + 1,
-      closedAtMs: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.update(ticketRef, {
-      lastMessagePreview,
-      messageCount: params.ticket.messageCount + 1,
-      updatedAt: serverTimestamp(),
-    });
+  if (params.ticket.status === 'nuovo' || params.ticket.status === 'chiuso') {
+    nextStatus = 'in_lavorazione';
   }
+  batch.update(ticketRef, {
+    status: nextStatus,
+    assignedToEmail: params.ticket.assignedToEmail || actor.email,
+    assignedToName: params.ticket.assignedToName || actor.displayName,
+    lastMessagePreview,
+    messageCount: params.ticket.messageCount + 1,
+    closedAtMs: 0,
+    updatedAt: serverTimestamp(),
+  });
 
   batch.set(msgRef, {
     id: messageId,
@@ -837,7 +905,7 @@ export async function replyToSupportTicket(params: {
     senderUid: actor.uid,
     senderEmail: actor.email,
     senderName: actor.displayName,
-    senderRole: params.senderRole,
+    senderRole: 'helpdesk',
     kind: 'message',
     body,
     attachments: driveAttachments,
@@ -862,25 +930,7 @@ export async function replyToSupportTicket(params: {
 
   let emailWarning: string | undefined;
   try {
-    if (params.senderRole === 'requester') {
-      await sendEmail(params.token, {
-        to: HELPDESK_GROUP_EMAIL,
-        subject: `Re: [${params.ticket.ticketNumber}] ${params.ticket.subject}`,
-        htmlBody: buildTicketNotificationHtml({
-          ticketNumber: params.ticket.ticketNumber,
-          subject: params.ticket.subject,
-          statusLabel,
-          categoryLabel,
-          priorityLabel,
-          authorName: actor.displayName,
-          authorEmail: actor.email,
-          headline: 'Nuova risposta dell’utente sul ticket',
-          bodyText: body,
-          attachments: driveAttachments,
-        }),
-        attachments: emailAttachments,
-      });
-    } else if (params.ticket.requesterEmail) {
+    if (params.ticket.requesterEmail) {
       const requesterIsGroupOnly =
         normalizeEmailKey(params.ticket.requesterEmail) === HELPDESK_GROUP_EMAIL;
       await sendEmail(params.token, {
@@ -952,9 +1002,10 @@ export async function updateTicketWorkflowStatus(params: {
   const messageBody = cleanNote ? `${statusText}\n${cleanNote}` : statusText;
   const lastMessagePreview = messageBody.replace(/\s+/g, ' ').slice(0, 300);
 
-  const batch = writeBatch(db);
-  const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
-  const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  const activeDb = getHelpdeskDb();
+  const batch = writeBatch(activeDb);
+  const ticketRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId);
+  const msgRef = doc(activeDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
   batch.update(ticketRef, {
     status: nextStatus,

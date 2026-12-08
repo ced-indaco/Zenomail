@@ -159,6 +159,7 @@ import {
   updateFollowUp,
 } from './lib/followUpService';
 import {
+  getSyncDefaultHelpdeskRole,
   resolveUserHelpdeskRole,
   subscribeTickets,
   testHelpdeskFirestoreConnection,
@@ -418,6 +419,7 @@ export default function App() {
       return;
     }
 
+    setHelpdeskRole(getSyncDefaultHelpdeskRole(email));
     let cancelled = false;
     void resolveUserHelpdeskRole(token, email)
       .then((role) => {
@@ -434,32 +436,27 @@ export default function App() {
 
   useEffect(() => {
     const email = (user?.email || '').trim().toLowerCase();
-    if (!token || needsAuth || !email || !helpdeskRole.isOperator) {
+    const uid = user?.uid || '';
+    if (!token || needsAuth || !email || !uid || !helpdeskRole.isOperator) {
       setSupportNewCount(0);
       return;
     }
 
-    let unsub: (() => void) | undefined;
-    let cancelled = false;
-    void emailToPresenceId(email).then((hash) => {
-      if (cancelled || !hash) return;
-      unsub = subscribeTickets({
-        isOperator: true,
-        userEmailHash: hash,
-        onUpdate: (tickets) => {
-          setSupportNewCount(tickets.filter((t) => t.status === 'nuovo').length);
-        },
-        onError: () => {
-          setSupportNewCount(0);
-        },
-      });
+    const unsub = subscribeTickets({
+      isOperator: true,
+      userUid: uid,
+      onUpdate: (tickets) => {
+        setSupportNewCount(tickets.filter((t) => t.status === 'nuovo').length);
+      },
+      onError: () => {
+        setSupportNewCount(0);
+      },
     });
 
     return () => {
-      cancelled = true;
-      if (unsub) unsub();
+      unsub();
     };
-  }, [token, needsAuth, user?.email, helpdeskRole.isOperator]);
+  }, [token, needsAuth, user?.email, user?.uid, helpdeskRole.isOperator]);
 
   useEffect(() => {
     sessionTimeoutMinutesRef.current = preferences.sessionTimeoutMinutes;
@@ -2922,6 +2919,7 @@ export default function App() {
               key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
+              userUid={user?.uid || ''}
               userEmail={userEmail}
               userName={userName}
               contacts={contacts}
