@@ -17,6 +17,7 @@ import {
   Filter,
   FolderOpen,
   HardDrive,
+  Headset,
   LayoutGrid,
   LogOut,
   Mail,
@@ -143,6 +144,7 @@ import { UserAvatar } from './components/UserAvatar';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
 import { GeminiView } from './components/GeminiView';
+import { SupportView } from './components/SupportView';
 import { MyDayPanel } from './components/MyDayPanel';
 import {
   CommandPaletteModal,
@@ -156,6 +158,12 @@ import {
   syncFollowUpsWithGmail,
   updateFollowUp,
 } from './lib/followUpService';
+import {
+  resolveUserHelpdeskRole,
+  subscribeTickets,
+  testHelpdeskFirestoreConnection,
+  UserHelpdeskRole,
+} from './lib/helpdeskService';
 
 type ActiveModule =
   | 'mail'
@@ -170,6 +178,7 @@ type ActiveModule =
   | 'chat'
   | 'meet'
   | 'rules'
+  | 'support'
   | 'gemini'
   | 'pst'
   | 'whatsapp';
@@ -296,6 +305,12 @@ export default function App() {
     file: DriveFile;
     nonce: number;
   } | null>(null);
+  const [helpdeskRole, setHelpdeskRole] = useState<UserHelpdeskRole>({
+    isOperator: false,
+    isHelpdeskAdmin: false,
+    isGroupMemberInGoogle: false,
+  });
+  const [supportNewCount, setSupportNewCount] = useState(0);
 
   interface PendingSendItem {
     id: string;
@@ -386,6 +401,65 @@ export default function App() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    void testHelpdeskFirestoreConnection();
+  }, []);
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !email) {
+      setHelpdeskRole({
+        isOperator: false,
+        isHelpdeskAdmin: false,
+        isGroupMemberInGoogle: false,
+      });
+      setSupportNewCount(0);
+      return;
+    }
+
+    let cancelled = false;
+    void resolveUserHelpdeskRole(token, email)
+      .then((role) => {
+        if (!cancelled) setHelpdeskRole(role);
+      })
+      .catch(() => {
+        // Fallback already covers default operators
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, needsAuth, user?.email]);
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!token || needsAuth || !email || !helpdeskRole.isOperator) {
+      setSupportNewCount(0);
+      return;
+    }
+
+    let unsub: (() => void) | undefined;
+    let cancelled = false;
+    void emailToPresenceId(email).then((hash) => {
+      if (cancelled || !hash) return;
+      unsub = subscribeTickets({
+        isOperator: true,
+        userEmailHash: hash,
+        onUpdate: (tickets) => {
+          setSupportNewCount(tickets.filter((t) => t.status === 'nuovo').length);
+        },
+        onError: () => {
+          setSupportNewCount(0);
+        },
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [token, needsAuth, user?.email, helpdeskRole.isOperator]);
 
   useEffect(() => {
     sessionTimeoutMinutesRef.current = preferences.sessionTimeoutMinutes;
@@ -1512,6 +1586,12 @@ export default function App() {
     await logout();
     loadedEmailRef.current = '';
     drivePrefsFileIdRef.current = null;
+    setHelpdeskRole({
+      isOperator: false,
+      isHelpdeskAdmin: false,
+      isGroupMemberInGoogle: false,
+    });
+    setSupportNewCount(0);
     setToken(null);
     setUser(null);
     setNeedsAuth(true);
@@ -1610,6 +1690,7 @@ export default function App() {
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
+    { id: 'support', label: 'Assistenza', title: 'Ticket Assistenza IT (helpdesk@gruppoks.it)' },
     { id: 'gemini', label: 'Gemini', title: 'Gemini Studio per Google Workspace Business Starter' },
   ];
 
@@ -1660,6 +1741,8 @@ export default function App() {
         return <Video className={cls} />;
       case 'rules':
         return <Filter className={cls} />;
+      case 'support':
+        return <Headset className={cls} />;
       case 'gemini':
         return <Sparkles className={cls} />;
       case 'pst':
@@ -2223,7 +2306,13 @@ export default function App() {
             {primaryNavItems.map((item) => {
               const active = activeModule === item.id;
               const badgeCount =
-                item.id === 'mail' ? unreadCount : item.id === 'chat' ? chatUnreadCount : 0;
+                item.id === 'mail'
+                  ? unreadCount
+                  : item.id === 'chat'
+                  ? chatUnreadCount
+                  : item.id === 'support'
+                  ? supportNewCount
+                  : 0;
               const isDropModule = item.id === 'tasks' || item.id === 'calendar';
               const isDropHover = navDropHoverId === item.id;
               return (
@@ -2828,6 +2917,19 @@ export default function App() {
             />
           )}
 
+          {activeModule === 'support' && (
+            <SupportView
+              key={userEmail || 'anon'}
+              token={token}
+              isMobile={isMobile}
+              userEmail={userEmail}
+              userName={userName}
+              contacts={contacts}
+              helpdeskRole={helpdeskRole}
+              onNotify={notify}
+            />
+          )}
+
           {activeModule === 'gemini' && (
             <GeminiView
               key={userEmail || 'anon'}
@@ -3190,6 +3292,7 @@ export default function App() {
                 )
                 .map((item) => {
                   const active = activeModule === item.id;
+                  const modBadge = item.id === 'support' ? supportNewCount : 0;
                   return (
                     <button
                       key={item.id}
@@ -3199,13 +3302,20 @@ export default function App() {
                         setMobileMoreOpen(false);
                         if (item.id === 'gemini') setGeminiOpen(false);
                       }}
-                      className={`flex min-h-[72px] flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-center text-xs transition-colors ${
+                      className={`relative flex min-h-[72px] flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-center text-xs transition-colors ${
                         active
                           ? 'border-[#0F6CBD] bg-sky-50 font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                           : 'border-slate-200 bg-slate-50/80 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-200'
                       }`}
                     >
-                      {getMobileModuleIcon(item.id, 'h-5 w-5')}
+                      <div className="relative">
+                        {getMobileModuleIcon(item.id, 'h-5 w-5')}
+                        {modBadge > 0 && (
+                          <span className="absolute -right-2.5 -top-1 rounded-full bg-[#0F6CBD] px-1 font-mono text-[9px] font-bold leading-tight text-white tabular-nums">
+                            {modBadge > 99 ? '99+' : modBadge}
+                          </span>
+                        )}
+                      </div>
                       <span className="truncate">{item.label}</span>
                     </button>
                   );

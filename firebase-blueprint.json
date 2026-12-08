@@ -182,6 +182,242 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ZenoHelpdeskOperator": {
+      "title": "ZenoHelpdeskOperator",
+      "description": "Authorized helpdesk operator belonging to helpdesk@gruppoks.it, keyed by SHA-256 hash of normalized lowercase email.",
+      "type": "object",
+      "properties": {
+        "emailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of the operator's normalized lowercase email."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Normalized email address of the helpdesk operator."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the operator."
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the admin/operator who authorized this account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the operator record was created."
+        }
+      },
+      "required": ["emailHash", "email", "displayName", "addedByUid", "createdAt"]
+    },
+    "ZenoTicket": {
+      "title": "ZenoTicket",
+      "description": "IT Helpdesk support ticket directed exclusively to helpdesk@gruppoks.it with lifecycle Nuovo -> In lavorazione -> Chiuso.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique Firestore document identifier for the ticket."
+        },
+        "ticketNumber": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 24,
+          "description": "Human-readable ticket code (e.g. TK-261208-1234)."
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Ticket subject."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["it_support", "hardware", "software", "accessi", "altro"],
+          "maxLength": 24,
+          "description": "Support category."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["bassa", "normale", "alta", "urgente"],
+          "maxLength": 16,
+          "description": "Requested urgency."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["nuovo", "in_lavorazione", "chiuso"],
+          "maxLength": 20,
+          "description": "Current workflow state."
+        },
+        "requesterUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the ticket creator."
+        },
+        "requesterEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Lowercase email of the ticket creator."
+        },
+        "requesterEmailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of requesterEmail."
+        },
+        "requesterName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the ticket creator."
+        },
+        "assignedToEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Email of the assigned helpdesk operator (empty string when unassigned)."
+        },
+        "assignedToName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the assigned helpdesk operator (empty string when unassigned)."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short text preview of the latest message."
+        },
+        "messageCount": {
+          "type": "number",
+          "description": "Total number of messages in the ticket thread."
+        },
+        "closedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when ticket was closed (0 when open)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-activity timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ticketNumber",
+        "subject",
+        "category",
+        "priority",
+        "status",
+        "requesterUid",
+        "requesterEmail",
+        "requesterEmailHash",
+        "requesterName",
+        "assignedToEmail",
+        "assignedToName",
+        "lastMessagePreview",
+        "messageCount",
+        "closedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoTicketMessage": {
+      "title": "ZenoTicketMessage",
+      "description": "Individual message, status update, screenshot, or attachment reference within a helpdesk ticket.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique Firestore document identifier for the message."
+        },
+        "ticketId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent ticket ID."
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the sender."
+        },
+        "senderEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Lowercase email of the sender."
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the sender."
+        },
+        "senderRole": {
+          "type": "string",
+          "enum": ["requester", "helpdesk"],
+          "maxLength": 16,
+          "description": "Role of the message author inside the ticket."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["message", "status_change"],
+          "maxLength": 16,
+          "description": "Whether this entry is a user/operator reply or a workflow state transition log."
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Plain text / emoji message content."
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Bounded list (0 to 10) of Google Drive attachment metadata objects shared exclusively with helpdesk@gruppoks.it and the requester."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ticketId",
+        "senderUid",
+        "senderEmail",
+        "senderName",
+        "senderRole",
+        "kind",
+        "body",
+        "attachments",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -196,6 +432,24 @@
         "$ref": "#/entities/ZenoSharedNote"
       },
       "description": "Shared quick notes accessible strictly to the owner and authorized recipients matching sharedWithHashes."
+    },
+    "/zeno_helpdesk_operators/{emailHash}": {
+      "schema": {
+        "$ref": "#/entities/ZenoHelpdeskOperator"
+      },
+      "description": "Authorized helpdesk@gruppoks.it operator entries keyed by SHA-256 hex hash of normalized email."
+    },
+    "/zeno_tickets/{ticketId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoTicket"
+      },
+      "description": "IT Helpdesk tickets visible strictly to their requester and helpdesk@gruppoks.it operators."
+    },
+    "/zeno_tickets/{ticketId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoTicketMessage"
+      },
+      "description": "Immutable ticket messages and Drive attachment metadata bound to parent ticket ownership and operator role."
     }
   }
 }

@@ -38,8 +38,19 @@ service cloud.firestore {
         && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidDocId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function currentUserEmailLower() {
+      return request.auth.token.email.trim().lower();
+    }
+
     function currentUserEmailHash() {
-      return hashing.sha256(request.auth.token.email.trim().lower()).toHexString().lower();
+      return hashing.sha256(currentUserEmailLower()).toHexString().lower();
     }
 
     function userEmailParts() {
@@ -60,6 +71,25 @@ service cloud.firestore {
         'yahoo.com',
         'icloud.com'
       ];
+    }
+
+    function isDefaultHelpdeskOperator() {
+      return isVerifiedUser()
+        && currentUserEmailLower() in [
+          'fbalboni@indaco-servizi.eu',
+          'gmarino@indaco-servizi.eu'
+        ];
+    }
+
+    function isHelpdeskAdmin() {
+      return isVerifiedUser()
+        && currentUserEmailLower() == 'ced@indaco-servizi.eu';
+    }
+
+    function isHelpdeskOperator() {
+      return isDefaultHelpdeskOperator()
+        || (isVerifiedUser()
+          && exists(/databases/$(database)/documents/zeno_helpdesk_operators/$(currentUserEmailHash())));
     }
 
     function isValidPresence(data) {
@@ -191,6 +221,192 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidHelpdeskOperator(data) {
+      return data.keys().hasAll([
+          'emailHash',
+          'email',
+          'displayName',
+          'addedByUid',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'emailHash',
+          'email',
+          'displayName',
+          'addedByUid',
+          'createdAt'
+        ])
+        && isValidSha256(data.emailHash)
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.addedByUid is string
+        && data.addedByUid.size() >= 1
+        && data.addedByUid.size() <= 128
+        && data.addedByUid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTicket(data) {
+      return data.keys().hasAll([
+          'id',
+          'ticketNumber',
+          'subject',
+          'category',
+          'priority',
+          'status',
+          'requesterUid',
+          'requesterEmail',
+          'requesterEmailHash',
+          'requesterName',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ticketNumber',
+          'subject',
+          'category',
+          'priority',
+          'status',
+          'requesterUid',
+          'requesterEmail',
+          'requesterEmailHash',
+          'requesterName',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ticketNumber is string
+        && data.ticketNumber.size() >= 4
+        && data.ticketNumber.size() <= 24
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 200
+        && data.category is string
+        && data.category.size() >= 3
+        && data.category.size() <= 24
+        && data.category in ['it_support', 'hardware', 'software', 'accessi', 'altro']
+        && data.priority is string
+        && data.priority.size() >= 4
+        && data.priority.size() <= 16
+        && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.status is string
+        && data.status.size() >= 5
+        && data.status.size() <= 20
+        && data.status in ['nuovo', 'in_lavorazione', 'chiuso']
+        && data.requesterUid is string
+        && data.requesterUid.size() >= 1
+        && data.requesterUid.size() <= 128
+        && data.requesterEmail is string
+        && data.requesterEmail.size() >= 3
+        && data.requesterEmail.size() <= 254
+        && isValidSha256(data.requesterEmailHash)
+        && data.requesterName is string
+        && data.requesterName.size() >= 1
+        && data.requesterName.size() <= 120
+        && data.assignedToEmail is string
+        && data.assignedToEmail.size() <= 254
+        && data.assignedToName is string
+        && data.assignedToName.size() <= 120
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 300
+        && data.messageCount is int
+        && data.messageCount >= 1
+        && data.messageCount <= 1000
+        && data.closedAtMs is int
+        && data.closedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTicketAttachmentItem(att) {
+      return att is map
+        && att.keys().hasAll(['name', 'mimeType', 'size', 'driveFileId', 'webViewLink', 'isImage'])
+        && att.keys().hasOnly(['name', 'mimeType', 'size', 'driveFileId', 'webViewLink', 'isImage'])
+        && att.name is string
+        && att.name.size() >= 1
+        && att.name.size() <= 255
+        && att.mimeType is string
+        && att.mimeType.size() >= 1
+        && att.mimeType.size() <= 128
+        && att.size is int
+        && att.size >= 0
+        && att.driveFileId is string
+        && att.driveFileId.size() >= 1
+        && att.driveFileId.size() <= 128
+        && att.webViewLink is string
+        && att.webViewLink.size() <= 512
+        && att.isImage is bool;
+    }
+
+    function isValidTicketMessage(data) {
+      return data.keys().hasAll([
+          'id',
+          'ticketId',
+          'senderUid',
+          'senderEmail',
+          'senderName',
+          'senderRole',
+          'kind',
+          'body',
+          'attachments',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ticketId',
+          'senderUid',
+          'senderEmail',
+          'senderName',
+          'senderRole',
+          'kind',
+          'body',
+          'attachments',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.ticketId)
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid == request.auth.uid
+        && data.senderEmail is string
+        && data.senderEmail.size() >= 3
+        && data.senderEmail.size() <= 254
+        && data.senderEmail == currentUserEmailLower()
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 120
+        && data.senderRole is string
+        && data.senderRole.size() >= 6
+        && data.senderRole.size() <= 16
+        && data.senderRole in ['requester', 'helpdesk']
+        && data.kind is string
+        && data.kind.size() >= 5
+        && data.kind.size() <= 16
+        && data.kind in ['message', 'status_change']
+        && data.body is string
+        && data.body.size() <= 10000
+        && data.attachments is list
+        && data.attachments.size() <= 10
+        && (data.attachments.size() == 0 || isValidTicketAttachmentItem(data.attachments[0]))
+        && data.createdAt is timestamp;
+    }
+
     match /zeno_presence/{presenceId} {
       // Only authenticated, email-verified Zeno Mail users can read presence records.
       allow get: if isVerifiedUser() && isValidSha256(presenceId);
@@ -296,6 +512,168 @@ service cloud.firestore {
       allow delete: if isVerifiedUser()
         && isValidNoteId(noteId)
         && existing().ownerUid == request.auth.uid;
+    }
+
+    match /zeno_helpdesk_operators/{emailHash} {
+      // Any verified user can check ONLY their own emailHash document to verify operator status;
+      // operators and helpdesk admin can inspect any operator record.
+      allow get: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && (
+          emailHash == currentUserEmailHash()
+          || isHelpdeskOperator()
+          || isHelpdeskAdmin()
+        );
+
+      // Only active helpdesk operators or helpdesk admin can list all operators.
+      allow list: if isHelpdeskOperator() || isHelpdeskAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && isValidHelpdeskOperator(incoming())
+        && incoming().emailHash == emailHash
+        && incoming().createdAt == request.time
+        && (isHelpdeskOperator() || isHelpdeskAdmin());
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && (isHelpdeskOperator() || isHelpdeskAdmin());
+    }
+
+    match /zeno_tickets/{ticketId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && (
+          resource == null
+          || existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
+          || isHelpdeskOperator()
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
+          || isHelpdeskOperator()
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && isValidTicket(incoming())
+        && incoming().id == ticketId
+        && incoming().requesterUid == request.auth.uid
+        && incoming().requesterEmail == currentUserEmailLower()
+        && incoming().requesterEmailHash == currentUserEmailHash()
+        && incoming().status == 'nuovo'
+        && incoming().assignedToEmail == ''
+        && incoming().assignedToName == ''
+        && incoming().messageCount == 1
+        && incoming().closedAtMs == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && isValidTicket(incoming())
+        && incoming().id == existing().id
+        && incoming().ticketNumber == existing().ticketNumber
+        && incoming().subject == existing().subject
+        && incoming().category == existing().category
+        && incoming().priority == existing().priority
+        && incoming().requesterUid == existing().requesterUid
+        && incoming().requesterEmail == existing().requesterEmail
+        && incoming().requesterEmailHash == existing().requesterEmailHash
+        && incoming().requesterName == existing().requesterName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1 (Helpdesk Operator): take over, reply, close, or reopen
+          (
+            isHelpdeskOperator()
+            && incoming().messageCount >= existing().messageCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'assignedToEmail',
+              'assignedToName',
+              'lastMessagePreview',
+              'messageCount',
+              'closedAtMs',
+              'updatedAt'
+            ])
+            && (
+              (incoming().status == 'chiuso' && incoming().closedAtMs > 0)
+              || (incoming().status != 'chiuso' && incoming().closedAtMs == 0)
+            )
+          )
+          ||
+          // Action 2 (Requester): append reply only while ticket is not closed (terminal lock)
+          (
+            existing().status != 'chiuso'
+            && (
+              existing().requesterUid == request.auth.uid
+              || existing().requesterEmailHash == currentUserEmailHash()
+            )
+            && incoming().status == existing().status
+            && incoming().assignedToEmail == existing().assignedToEmail
+            && incoming().assignedToName == existing().assignedToName
+            && incoming().closedAtMs == existing().closedAtMs
+            && incoming().messageCount == existing().messageCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessagePreview',
+              'messageCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && isValidDocId(messageId)
+          && (
+            isHelpdeskOperator()
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
+          );
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && (
+            isHelpdeskOperator()
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
+          );
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && isValidDocId(messageId)
+          && isValidTicketMessage(incoming())
+          && incoming().id == messageId
+          && incoming().ticketId == ticketId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId))
+          && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.updatedAt == request.time
+          && (
+            (
+              incoming().senderRole == 'helpdesk'
+              && isHelpdeskOperator()
+            )
+            ||
+            (
+              incoming().senderRole == 'requester'
+              && incoming().kind == 'message'
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.status != 'chiuso'
+            )
+          );
+
+        allow update: if false;
+        allow delete: if false;
+      }
     }
   }
 }

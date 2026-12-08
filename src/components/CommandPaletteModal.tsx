@@ -10,6 +10,7 @@ import {
   FolderArchive,
   FolderOpen,
   HardDrive,
+  Headset,
   Hourglass,
   Mail,
   MessageCircle,
@@ -50,6 +51,7 @@ export type PaletteModuleId =
   | 'chat'
   | 'meet'
   | 'rules'
+  | 'support'
   | 'gemini'
   | 'pst'
   | 'whatsapp';
@@ -293,6 +295,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         onSelect: run(() => onOpenSettings('ooo')),
       },
       {
+        id: 'act-support-ticket',
+        section: 'Azioni',
+        title: 'Assistenza / Apri ticket IT',
+        subtitle: 'Invia richiesta o allegati a helpdesk@gruppoks.it',
+        keywords: 'assistenza ticket helpdesk supporto guasto problema it',
+        icon: <Headset className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
+        onSelect: run(() => onNavigateModule('support')),
+      },
+      {
         id: 'act-settings',
         section: 'Azioni',
         title: 'Impostazioni & Firma email',
@@ -393,6 +404,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         subtitle: 'Filtri Gmail automatici in ingresso',
         keywords: 'regole filtri automazione',
         icon: <Filter className="h-4 w-4 text-slate-500 dark:text-slate-300" />,
+      },
+      {
+        id: 'support',
+        title: 'Vai ad Assistenza (Ticket)',
+        subtitle: 'Apri e gestisci ticket per helpdesk@gruppoks.it',
+        keywords: 'assistenza ticket helpdesk supporto it guasto',
+        icon: <Headset className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {
         id: 'gemini',
