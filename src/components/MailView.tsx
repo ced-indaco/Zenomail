@@ -332,6 +332,32 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isCachedThreadFresh(
+  cached: ThreadSummary | null | undefined,
+  summary?: ThreadSummary | null
+): cached is ThreadSummary {
+  if (!cached || cached.messages.length === 0) return false;
+  if (!summary) return true;
+  if (cached.messageCount !== summary.messageCount) return false;
+  if (
+    summary.lastMessage?.id &&
+    cached.lastMessage?.id &&
+    cached.lastMessage.id !== summary.lastMessage.id
+  ) {
+    return false;
+  }
+  if (
+    summary.lastMessage?.internalDate &&
+    (cached.lastMessage?.internalDate || 0) < summary.lastMessage.internalDate
+  ) {
+    return false;
+  }
+  if (summary.isUnread && !cached.isUnread) {
+    return false;
+  }
+  return true;
+}
+
 export const MailView: React.FC<MailViewProps> = ({
   isActive = true,
   isMobile = false,
@@ -563,6 +589,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const inflightThreadPrefetchRef = useRef<Set<string>>(new Set());
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const selectedThreadIdRef = useRef<string | null>(null);
+  const activeThreadRef = useRef<ThreadSummary | null>(null);
   const selectionAnchorIdRef = useRef<string | null>(null);
   const shiftCheckboxHandledRef = useRef<string | null>(null);
   const swipeTouchRef = useRef<{
@@ -669,6 +696,10 @@ export const MailView: React.FC<MailViewProps> = ({
   useEffect(() => {
     selectedThreadIdRef.current = selectedThreadId;
   }, [selectedThreadId]);
+
+  useEffect(() => {
+    activeThreadRef.current = activeThread;
+  }, [activeThread]);
 
   useEffect(() => {
     if (activeFolder !== 'INBOX' && inboxTagFilterId !== 'ALL') {
@@ -924,19 +955,35 @@ export const MailView: React.FC<MailViewProps> = ({
     [patchThreadFlagsLocally]
   );
 
+  const pruneStaleThreadCache = useCallback(
+    (summaries: ThreadSummary[]) => {
+      for (const summary of summaries) {
+        const cKey = itemCacheKey(summary.id);
+        const cached = threadCacheRef.current.get(cKey);
+        if (cached && !isCachedThreadFresh(cached, summary)) {
+          threadCacheRef.current.delete(cKey);
+        }
+      }
+    },
+    [itemCacheKey]
+  );
+
   const prefetchThread = useCallback(
-    async (itemId: string) => {
+    async (itemId: string, summaryHint?: ThreadSummary) => {
       if (!token || !itemId) return;
       const cKey = itemCacheKey(itemId);
       const inMem = threadCacheRef.current.get(cKey);
-      if (inMem && inMem.messages.length > 0) return;
+      if (isCachedThreadFresh(inMem, summaryHint)) return;
+      if (inMem) {
+        threadCacheRef.current.delete(cKey);
+      }
       if (inflightThreadPrefetchRef.current.has(cKey)) return;
 
       inflightThreadPrefetchRef.current.add(cKey);
       try {
         if (mailConversationView) {
           const inDb = await getCachedThread(userEmail || 'default', itemId);
-          if (inDb && inDb.messages.length > 0) {
+          if (isCachedThreadFresh(inDb, summaryHint)) {
             threadCacheRef.current.set(cKey, inDb);
             return;
           }
@@ -1080,6 +1127,8 @@ export const MailView: React.FC<MailViewProps> = ({
           latestMailboxHistoryIdRef.current = mailboxHid;
         }
 
+        pruneStaleThreadCache(loadedThreads);
+
         if (pageToken) {
           setThreads((prev) => {
             const existingIds = new Set(prev.map((p) => p.id));
@@ -1104,6 +1153,43 @@ export const MailView: React.FC<MailViewProps> = ({
           };
           folderCacheRef.current.set(folderCacheKey, nextEntry);
           void setCachedFolder(userEmail || 'default', folderCacheKey, nextEntry);
+
+          const openId = selectedThreadIdRef.current;
+          if (openId) {
+            const updatedSummary = loadedThreads.find((t) => t.id === openId);
+            const currentOpen = activeThreadRef.current;
+            const needsOpenRefresh =
+              (updatedSummary &&
+                (!currentOpen ||
+                  currentOpen.id !== openId ||
+                  !isCachedThreadFresh(currentOpen, updatedSummary))) ||
+              (forceNetwork && currentOpen?.id === openId);
+            if (needsOpenRefresh) {
+              try {
+                const full = mailConversationView
+                  ? await getThread(token, openId)
+                  : await getSingleMessageAsThread(token, openId);
+                if (!controller.signal.aborted && selectedThreadIdRef.current === openId) {
+                  threadCacheRef.current.set(itemCacheKey(openId), full);
+                  if (mailConversationView) {
+                    void setCachedThread(userEmail || 'default', full);
+                  }
+                  setActiveThread(full);
+                  setExpandedMessages((prev) => {
+                    const next = { ...prev };
+                    for (const m of full.messages) {
+                      if (m.isUnread || m.id === full.lastMessage?.id) {
+                        next[m.id] = true;
+                      }
+                    }
+                    return next;
+                  });
+                }
+              } catch {
+                // ignore background active thread refresh failure
+              }
+            }
+          }
         }
         setNextPageToken(res.nextPageToken);
       } catch (err) {
@@ -1133,6 +1219,8 @@ export const MailView: React.FC<MailViewProps> = ({
       onAuthExpired,
       onNotify,
       pinnedGroupEmails,
+      pruneStaleThreadCache,
+      itemCacheKey,
     ]
   );
 
@@ -1216,6 +1304,8 @@ export const MailView: React.FC<MailViewProps> = ({
           latestMailboxHistoryIdRef.current = finalHid;
         }
 
+        pruneStaleThreadCache(freshThreads);
+
         // Only mutate visible state if user is still on the exact same folder/filter key
         if (targetCacheKey === folderCacheKey) {
           const freshIds = new Set(freshThreads.map((t) => t.id));
@@ -1244,15 +1334,16 @@ export const MailView: React.FC<MailViewProps> = ({
             setNextPageToken(res.nextPageToken);
           }
 
-          // If currently opened thread received a new message, refresh it silently
+          // If currently opened thread received a new message or changed, refresh it silently
           const openId = selectedThreadIdRef.current;
           if (openId) {
             const updatedSummary = freshThreads.find((t) => t.id === openId);
+            const currentOpen = activeThreadRef.current;
             if (
               updatedSummary &&
-              activeThread &&
-              activeThread.id === openId &&
-              updatedSummary.messageCount > activeThread.messageCount
+              (!currentOpen ||
+                currentOpen.id !== openId ||
+                !isCachedThreadFresh(currentOpen, updatedSummary))
             ) {
               try {
                 const full = mailConversationView
@@ -1260,11 +1351,23 @@ export const MailView: React.FC<MailViewProps> = ({
                   : await getSingleMessageAsThread(token, openId);
                 if (selectedThreadIdRef.current === openId) {
                   threadCacheRef.current.set(itemCacheKey(openId), full);
+                  if (mailConversationView) {
+                    void setCachedThread(userEmail || 'default', full);
+                  }
                   setActiveThread(full);
-                  setExpandedMessages((prev) => ({
-                    ...prev,
-                    ...(full.lastMessage ? { [full.lastMessage.id]: true } : {}),
-                  }));
+                  setExpandedMessages((prev) => {
+                    const next = { ...prev };
+                    for (const m of full.messages) {
+                      if (m.isUnread || m.id === full.lastMessage?.id) {
+                        next[m.id] = true;
+                      }
+                    }
+                    return next;
+                  });
+                  const unreadIds = full.messages.filter((m) => m.isUnread).map((m) => m.id);
+                  if (unreadIds.length > 0) {
+                    setHighlightedUnreadMsgIds(unreadIds);
+                  }
                 }
               } catch {
                 // ignore background active thread refresh failure
@@ -1309,8 +1412,8 @@ export const MailView: React.FC<MailViewProps> = ({
       loadingList,
       loadingMore,
       nextPageToken,
-      activeThread,
       pinnedGroupEmails,
+      pruneStaleThreadCache,
       buildFolderQueryParams,
       itemCacheKey,
       loadLabelsAndFolders,
@@ -1383,16 +1486,20 @@ export const MailView: React.FC<MailViewProps> = ({
     if (!token || !isActive || loadingList || threads.length === 0) return;
 
     let cancelled = false;
-    const unreadIds = threads.filter((t) => t.isUnread).slice(0, 2).map((t) => t.id);
-    const topIds = threads.slice(0, 2).map((t) => t.id);
-    const topTargets = Array.from(new Set([...unreadIds, ...topIds])).slice(0, 3);
+    const unreadThreads = threads.filter((t) => t.isUnread).slice(0, 2);
+    const topThreads = threads.slice(0, 2);
+    const topTargetsMap = new Map<string, ThreadSummary>();
+    for (const th of [...unreadThreads, ...topThreads]) {
+      if (!topTargetsMap.has(th.id)) topTargetsMap.set(th.id, th);
+    }
+    const topTargets = Array.from(topTargetsMap.values()).slice(0, 3);
 
     const threadTimer = window.setTimeout(() => {
       if (cancelled) return;
       void (async () => {
-        for (const id of topTargets) {
+        for (const th of topTargets) {
           if (cancelled) break;
-          await prefetchThread(id);
+          await prefetchThread(th.id, th);
         }
       })();
     }, 450);
@@ -1629,8 +1736,11 @@ export const MailView: React.FC<MailViewProps> = ({
     async (summary: ThreadSummary): Promise<ThreadSummary> => {
       const cKey = itemCacheKey(summary.id);
       const cachedFull = threadCacheRef.current.get(cKey);
-      if (cachedFull && cachedFull.messages.length > 0) {
+      if (isCachedThreadFresh(cachedFull, summary)) {
         return cachedFull;
+      }
+      if (cachedFull) {
+        threadCacheRef.current.delete(cKey);
       }
       if (summary.messages.length > 0) {
         threadCacheRef.current.set(cKey, summary);
@@ -1641,7 +1751,7 @@ export const MailView: React.FC<MailViewProps> = ({
       }
       if (mailConversationView) {
         const fromDb = await getCachedThread(userEmail || 'default', summary.id);
-        if (fromDb && fromDb.messages.length > 0) {
+        if (isCachedThreadFresh(fromDb, summary)) {
           threadCacheRef.current.set(cKey, fromDb);
           return fromDb;
         }
@@ -1667,10 +1777,13 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const cKey = itemCacheKey(summary.id);
     const cachedFull = threadCacheRef.current.get(cKey);
-    if (cachedFull && cachedFull.messages.length > 0) {
+    if (isCachedThreadFresh(cachedFull, summary)) {
       applyLoadedThread(cachedFull);
       setLoadingThread(false);
       return;
+    }
+    if (cachedFull) {
+      threadCacheRef.current.delete(cKey);
     }
 
     applyLoadedThread(summary);
@@ -1743,22 +1856,27 @@ export const MailView: React.FC<MailViewProps> = ({
     autoReadCancelledRef.current = null;
     setOpenedMsgEmail(null);
     setSelectedThreadId(tid);
+    selectedThreadIdRef.current = tid;
     setThreadSummary(null);
 
-    const cachedFull = threadCacheRef.current.get(tid);
+    const cKey = itemCacheKey(tid);
+    const cachedFull = threadCacheRef.current.get(cKey);
     if (cachedFull && cachedFull.messages.length > 0) {
       applyLoadedThread(cachedFull);
-      setLoadingThread(false);
-      return;
     }
 
-    setLoadingThread(true);
+    setLoadingThread(!(cachedFull && cachedFull.messages.length > 0));
     void (async () => {
       try {
         const full = await getThread(token, tid);
         if (!active) return;
-        threadCacheRef.current.set(full.id, full);
-        applyLoadedThread(full);
+        threadCacheRef.current.set(cKey, full);
+        if (mailConversationView) {
+          void setCachedThread(userEmail || 'default', full);
+        }
+        if (!cachedFull || !isCachedThreadFresh(cachedFull, full)) {
+          applyLoadedThread(full);
+        }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) onAuthExpired();
       } finally {
@@ -1769,7 +1887,16 @@ export const MailView: React.FC<MailViewProps> = ({
     return () => {
       active = false;
     };
-  }, [openThreadRequest?.nonce, openThreadRequest?.threadId, token, onAuthExpired, applyLoadedThread]);
+  }, [
+    openThreadRequest?.nonce,
+    openThreadRequest?.threadId,
+    token,
+    userEmail,
+    mailConversationView,
+    itemCacheKey,
+    onAuthExpired,
+    applyLoadedThread,
+  ]);
 
   const handleOpenMsgFile = async (file: File) => {
     const lower = file.name.toLowerCase();
@@ -3738,9 +3865,9 @@ export const MailView: React.FC<MailViewProps> = ({
     if (orderedMessages.length === 0) return;
 
     const firstUnreadMsg =
-      orderedMessages.find(
-        (m) => m.isUnread || highlightedUnreadMsgIds.includes(m.id)
-      ) || null;
+      [...orderedMessages]
+        .sort((a, b) => b.internalDate - a.internalDate)
+        .find((m) => m.isUnread || highlightedUnreadMsgIds.includes(m.id)) || null;
 
     pendingScrollThreadRef.current = null;
     window.requestAnimationFrame(() => {
@@ -6812,7 +6939,7 @@ export const MailView: React.FC<MailViewProps> = ({
                               window.clearTimeout(hoverPrefetchTimerRef.current);
                             }
                             hoverPrefetchTimerRef.current = window.setTimeout(() => {
-                              void prefetchThread(t.id);
+                              void prefetchThread(t.id, t);
                             }, 80);
                           }}
                           onMouseLeave={() => {

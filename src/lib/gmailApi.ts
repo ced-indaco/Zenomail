@@ -1060,7 +1060,9 @@ export async function listThreads(
     const meta = metaById.get(t.id);
     if (!meta) continue;
     const rawMsgs = meta.messages || [];
-    const parsedMsgs = rawMsgs.map((m) => parseGmailMessage(m, { metadataOnly: true }));
+    const parsedMsgs = rawMsgs
+      .map((m) => parseGmailMessage(m, { metadataOnly: true }))
+      .sort((a, b) => a.internalDate - b.internalDate);
     if (parsedMsgs.length === 0) continue;
     const lastMessage = parsedMsgs[parsedMsgs.length - 1];
     const hid = meta.historyId || t.historyId;
@@ -1143,9 +1145,9 @@ export async function getThread(token: string, threadId: string): Promise<Thread
     messages?: RawGmailMessage[];
   }>(token, `/threads/${encodeURIComponent(threadId)}?format=full`);
 
-  const parsedMsgs = (full.messages || []).map((m) =>
-    parseGmailMessage(m, { metadataOnly: false })
-  );
+  const parsedMsgs = (full.messages || [])
+    .map((m) => parseGmailMessage(m, { metadataOnly: false }))
+    .sort((a, b) => a.internalDate - b.internalDate);
   const lastMessage = parsedMsgs[parsedMsgs.length - 1];
   return {
     id: full.id,
