@@ -407,6 +407,186 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidEmailSnapshotItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'fromName', 'fromEmail', 'to', 'cc', 'dateMs', 'bodyText'])
+        && item.keys().hasOnly(['id', 'fromName', 'fromEmail', 'to', 'cc', 'dateMs', 'bodyText'])
+        && item.id is string
+        && item.id.size() >= 1
+        && item.id.size() <= 128
+        && item.fromName is string
+        && item.fromName.size() <= 120
+        && item.fromEmail is string
+        && item.fromEmail.size() <= 254
+        && item.to is string
+        && item.to.size() <= 500
+        && item.cc is string
+        && item.cc.size() <= 500
+        && item.dateMs is int
+        && item.dateMs >= 0
+        && item.bodyText is string
+        && item.bodyText.size() <= 8000;
+    }
+
+    function isValidThreadParticipantItem(item) {
+      return item is map
+        && item.keys().hasAll(['emailHash', 'email', 'displayName'])
+        && item.keys().hasOnly(['emailHash', 'email', 'displayName'])
+        && isValidSha256(item.emailHash)
+        && item.email is string
+        && item.email.size() >= 3
+        && item.email.size() <= 254
+        && item.displayName is string
+        && item.displayName.size() >= 1
+        && item.displayName.size() <= 120;
+    }
+
+    function isValidSharedThread(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'customerName',
+          'customerEmail',
+          'snippet',
+          'emailSnapshots',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'participantHashes',
+          'participants',
+          'status',
+          'lastCommentPreview',
+          'lastCommentAuthor',
+          'commentCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'customerName',
+          'customerEmail',
+          'snippet',
+          'emailSnapshots',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'participantHashes',
+          'participants',
+          'status',
+          'lastCommentPreview',
+          'lastCommentAuthor',
+          'commentCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.gmailThreadId is string
+        && data.gmailThreadId.size() >= 1
+        && data.gmailThreadId.size() <= 128
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 240
+        && data.customerName is string
+        && data.customerName.size() <= 120
+        && data.customerEmail is string
+        && data.customerEmail.size() <= 254
+        && data.snippet is string
+        && data.snippet.size() <= 300
+        && data.emailSnapshots is list
+        && data.emailSnapshots.size() >= 1
+        && data.emailSnapshots.size() <= 15
+        && isValidEmailSnapshotItem(data.emailSnapshots[0])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 3
+        && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 120
+        && data.participantHashes is list
+        && data.participantHashes.size() >= 1
+        && data.participantHashes.size() <= 25
+        && isValidSha256(data.participantHashes[0])
+        && data.participants is list
+        && data.participants.size() >= 1
+        && data.participants.size() <= 25
+        && isValidThreadParticipantItem(data.participants[0])
+        && data.status is string
+        && data.status.size() >= 6
+        && data.status.size() <= 16
+        && data.status in ['aperto', 'risolto']
+        && data.lastCommentPreview is string
+        && data.lastCommentPreview.size() <= 300
+        && data.lastCommentAuthor is string
+        && data.lastCommentAuthor.size() <= 120
+        && data.commentCount is int
+        && data.commentCount >= 0
+        && data.commentCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedThreadComment(data) {
+      return data.keys().hasAll([
+          'id',
+          'threadDocId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'kind',
+          'body',
+          'mentionHashes',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'threadDocId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'kind',
+          'body',
+          'mentionHashes',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.threadDocId)
+        && data.authorUid is string
+        && data.authorUid.size() >= 1
+        && data.authorUid.size() <= 128
+        && data.authorUid == request.auth.uid
+        && data.authorEmail is string
+        && data.authorEmail.size() >= 3
+        && data.authorEmail.size() <= 254
+        && data.authorEmail == currentUserEmailLower()
+        && isValidSha256(data.authorEmailHash)
+        && data.authorEmailHash == currentUserEmailHash()
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 120
+        && data.kind is string
+        && data.kind.size() >= 7
+        && data.kind.size() <= 24
+        && data.kind in ['comment', 'status_change', 'participants_update']
+        && data.body is string
+        && data.body.size() >= 1
+        && data.body.size() <= 10000
+        && data.mentionHashes is list
+        && data.mentionHashes.size() <= 20
+        && (data.mentionHashes.size() == 0 || isValidSha256(data.mentionHashes[0]))
+        && data.createdAt is timestamp;
+    }
+
     match /zeno_presence/{presenceId} {
       // Only authenticated, email-verified Zeno Mail users can read presence records.
       allow get: if isVerifiedUser() && isValidSha256(presenceId);
@@ -651,6 +831,120 @@ service cloud.firestore {
 
         allow update: if false;
         allow delete: if false;
+      }
+    }
+
+    match /zeno_shared_threads/{threadId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().participantHashes
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().participantHashes
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && isValidSharedThread(incoming())
+        && incoming().id == threadId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().ownerEmailHash in incoming().participantHashes
+        && incoming().status == 'aperto'
+        && incoming().commentCount <= 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && isValidSharedThread(incoming())
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().ownerName == existing().ownerName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Thread owner can manage participants, refresh email snapshots, comment, or toggle status
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().ownerEmailHash in incoming().participantHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'snippet',
+              'emailSnapshots',
+              'participantHashes',
+              'participants',
+              'status',
+              'lastCommentPreview',
+              'lastCommentAuthor',
+              'commentCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Tier 2: Invited teammates can add comments or update open/resolved status
+          (
+            currentUserEmailHash() in existing().participantHashes
+            && incoming().commentCount >= existing().commentCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'lastCommentPreview',
+              'lastCommentAuthor',
+              'commentCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && isValidSharedThreadComment(incoming())
+          && incoming().id == commentId
+          && incoming().threadDocId == threadId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId))
+          && getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.updatedAt == request.time
+          && (
+            getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || currentUserEmailHash() in getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid;
       }
     }
   }

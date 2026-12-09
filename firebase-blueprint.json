@@ -418,6 +418,214 @@
         "attachments",
         "createdAt"
       ]
+    },
+    "ZenoSharedThread": {
+      "title": "ZenoSharedThread",
+      "description": "Customer email thread snapshot shared privately with internal team members for collaborative internal discussion without forwarding.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique Firestore document identifier for the shared thread."
+        },
+        "gmailThreadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Source Gmail thread identifier."
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Email subject line."
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Primary external/customer contact name."
+        },
+        "customerEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Primary external/customer contact email address."
+        },
+        "snippet": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short excerpt of the latest email in the shared conversation."
+        },
+        "emailSnapshots": {
+          "type": "array",
+          "description": "Bounded list (1 to 15) of sanitized email message snapshots so invited teammates can read the full context without forwarding."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the user who shared the thread."
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Lowercase email of the thread owner."
+        },
+        "ownerEmailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of ownerEmail."
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the thread owner."
+        },
+        "participantHashes": {
+          "type": "array",
+          "description": "Bounded list (1 to 25) of SHA-256 hex digests of normalized emails for the owner and invited colleagues."
+        },
+        "participants": {
+          "type": "array",
+          "description": "Bounded list (1 to 25) of participant profile objects ({ emailHash, email, displayName })."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["aperto", "risolto"],
+          "maxLength": 16,
+          "description": "Team discussion status."
+        },
+        "lastCommentPreview": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short preview of the latest internal team comment."
+        },
+        "lastCommentAuthor": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the latest commenter."
+        },
+        "commentCount": {
+          "type": "number",
+          "description": "Total number of internal team comments on this thread."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the thread was shared."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest comment or update."
+        }
+      },
+      "required": [
+        "id",
+        "gmailThreadId",
+        "subject",
+        "customerName",
+        "customerEmail",
+        "snippet",
+        "emailSnapshots",
+        "ownerUid",
+        "ownerEmail",
+        "ownerEmailHash",
+        "ownerName",
+        "participantHashes",
+        "participants",
+        "status",
+        "lastCommentPreview",
+        "lastCommentAuthor",
+        "commentCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoSharedThreadComment": {
+      "title": "ZenoSharedThreadComment",
+      "description": "Private internal team comment or status update inside a shared email thread.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique Firestore document identifier for the comment."
+        },
+        "threadDocId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent shared thread document ID."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the comment author."
+        },
+        "authorEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Lowercase email of the comment author."
+        },
+        "authorEmailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of authorEmail."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the comment author."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["comment", "status_change", "participants_update"],
+          "maxLength": 24,
+          "description": "Whether this entry is a team comment or a system audit note."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10000,
+          "description": "Internal comment text with emoji and @mentions."
+        },
+        "mentionHashes": {
+          "type": "array",
+          "description": "Bounded list (0 to 20) of SHA-256 hex digests for @mentioned teammates."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "threadDocId",
+        "authorUid",
+        "authorEmail",
+        "authorEmailHash",
+        "authorName",
+        "kind",
+        "body",
+        "mentionHashes",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -450,6 +658,18 @@
         "$ref": "#/entities/ZenoTicketMessage"
       },
       "description": "Immutable ticket messages and Drive attachment metadata bound to parent ticket ownership and operator role."
+    },
+    "/zeno_shared_threads/{threadId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoSharedThread"
+      },
+      "description": "Shared customer email threads accessible strictly to their owner and invited teammates in participantHashes."
+    },
+    "/zeno_shared_threads/{threadId}/comments/{commentId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoSharedThreadComment"
+      },
+      "description": "Private internal team comments bound to parent shared thread membership."
     }
   }
 }

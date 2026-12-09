@@ -15,6 +15,7 @@ import {
   Mail,
   MessageCircle,
   MessageSquare,
+  MessagesSquare,
   Palette,
   PenSquare,
   Search,
@@ -51,6 +52,7 @@ export type PaletteModuleId =
   | 'chat'
   | 'meet'
   | 'rules'
+  | 'threads'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -295,6 +297,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         onSelect: run(() => onOpenSettings('ooo')),
       },
       {
+        id: 'act-threads',
+        section: 'Azioni',
+        title: 'Apri Threads (Commenti interni)',
+        subtitle: 'Discuti privatamente email dei clienti con il team',
+        keywords: 'threads condivisione commenti interni team privati clienti',
+        icon: <MessagesSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
+        onSelect: run(() => onNavigateModule('threads')),
+      },
+      {
         id: 'act-support-ticket',
         section: 'Azioni',
         title: 'Assistenza / Apri ticket IT',
@@ -383,6 +394,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         subtitle: 'Appunti veloci del team',
         keywords: 'note appunti bloc notes',
         icon: <StickyNote className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+      },
+      {
+        id: 'threads',
+        title: 'Vai a Threads',
+        subtitle: 'Condivisione email e commenti interni del team',
+        keywords: 'threads condivisione commenti interni team clienti discussione',
+        icon: <MessagesSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {
         id: 'chat',

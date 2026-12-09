@@ -23,6 +23,7 @@ import {
   Mail,
   MessageCircle,
   MessageSquare,
+  MessagesSquare,
   Monitor,
   Palette,
   RefreshCw,
@@ -145,6 +146,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
 import { GeminiView } from './components/GeminiView';
 import { SupportView } from './components/SupportView';
+import { ThreadsView } from './components/ThreadsView';
 import { MyDayPanel } from './components/MyDayPanel';
 import {
   CommandPaletteModal,
@@ -165,6 +167,7 @@ import {
   testHelpdeskFirestoreConnection,
   UserHelpdeskRole,
 } from './lib/helpdeskService';
+import { subscribeSharedThreads } from './lib/sharedThreadsService';
 
 type ActiveModule =
   | 'mail'
@@ -179,6 +182,7 @@ type ActiveModule =
   | 'chat'
   | 'meet'
   | 'rules'
+  | 'threads'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -312,6 +316,11 @@ export default function App() {
     isGroupMemberInGoogle: false,
   });
   const [supportNewCount, setSupportNewCount] = useState(0);
+  const [openThreadsCount, setOpenThreadsCount] = useState(0);
+  const [openSharedThreadRequest, setOpenSharedThreadRequest] = useState<{
+    threadDocId: string;
+    nonce: number;
+  } | null>(null);
 
   interface PendingSendItem {
     id: string;
@@ -503,6 +512,29 @@ export default function App() {
       unsub();
     };
   }, [token, needsAuth, user?.email, user?.uid, helpdeskRole.isOperator]);
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    const uid = user?.uid || '';
+    if (!token || needsAuth || !email || !uid) {
+      setOpenThreadsCount(0);
+      return;
+    }
+
+    const unsub = subscribeSharedThreads({
+      userEmail: email,
+      onUpdate: (threads) => {
+        setOpenThreadsCount(threads.filter((t) => t.status === 'aperto').length);
+      },
+      onError: () => {
+        setOpenThreadsCount(0);
+      },
+    });
+
+    return () => {
+      unsub();
+    };
+  }, [token, needsAuth, user?.email, user?.uid]);
 
   useEffect(() => {
     sessionTimeoutMinutesRef.current = preferences.sessionTimeoutMinutes;
@@ -1736,6 +1768,7 @@ export default function App() {
     { id: 'sheets', label: 'Fogli', title: 'Google Sheets (Editor)' },
     { id: 'docs', label: 'Docs', title: 'Google Docs (Editor)' },
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
+    { id: 'threads', label: 'Threads', title: 'Condivisione thread e commenti interni del team' },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
@@ -1784,6 +1817,8 @@ export default function App() {
         return <FileText className={cls} />;
       case 'notes':
         return <StickyNote className={cls} />;
+      case 'threads':
+        return <MessagesSquare className={cls} />;
       case 'chat':
         return <MessageSquare className={cls} />;
       case 'meet':
@@ -2363,6 +2398,8 @@ export default function App() {
                   ? unreadCount
                   : item.id === 'chat'
                   ? chatUnreadCount
+                  : item.id === 'threads'
+                  ? openThreadsCount
                   : item.id === 'support'
                   ? supportNewCount
                   : 0;
@@ -2751,6 +2788,10 @@ export default function App() {
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
               onOpenRulesModule={() => setActiveModule('rules')}
+              onOpenSharedThread={(sharedThreadId) => {
+                setOpenSharedThreadRequest({ threadDocId: sharedThreadId, nonce: Date.now() });
+                setActiveModule('threads');
+              }}
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             />
           </div>
@@ -2894,6 +2935,27 @@ export default function App() {
                   initialBodyText: bodyText,
                 })
               }
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'threads' && (
+            <ThreadsView
+              key={userEmail || 'anon'}
+              token={token}
+              isMobile={isMobile}
+              userUid={user?.uid || ''}
+              userEmail={userEmail}
+              userName={userName}
+              contacts={contacts}
+              presenceByEmail={presenceByEmail}
+              openSharedThreadRequest={openSharedThreadRequest}
+              onOpenThreadInMail={(gmailThreadId) => {
+                setActiveModule('mail');
+                setOpenThreadRequest({ threadId: gmailThreadId, nonce: Date.now() });
+              }}
+              onReplyToCustomer={(initial) => handleOpenCompose(initial)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -3349,7 +3411,12 @@ export default function App() {
                 )
                 .map((item) => {
                   const active = activeModule === item.id;
-                  const modBadge = item.id === 'support' ? supportNewCount : 0;
+                  const modBadge =
+                    item.id === 'support'
+                      ? supportNewCount
+                      : item.id === 'threads'
+                      ? openThreadsCount
+                      : 0;
                   return (
                     <button
                       key={item.id}

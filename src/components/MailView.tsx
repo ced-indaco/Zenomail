@@ -194,6 +194,7 @@ import { UserAvatar } from './UserAvatar';
 import { OsmMapModal } from './OsmMapModal';
 import { IcsInviteCard } from './IcsInviteCard';
 import { MailMergeModal } from './MailMergeModal';
+import { ShareThreadModal } from './ShareThreadModal';
 import {
   ExtractedAddress,
   extractAddressesFromEmailContent,
@@ -252,6 +253,7 @@ interface MailViewProps {
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onOpenRulesModule?: () => void;
+  onOpenSharedThread?: (sharedThreadId: string) => void;
   onWorkspaceMutated?: () => void;
 }
 
@@ -377,6 +379,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onContactsChanged,
   presenceByEmail,
   onOpenRulesModule,
+  onOpenSharedThread,
   onWorkspaceMutated,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
@@ -517,6 +520,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const [draggingThreadIds, setDraggingThreadIds] = useState<string[]>([]);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [swipeState, setSwipeState] = useState<{ id: string; dx: number } | null>(null);
+  const [shareThreadTarget, setShareThreadTarget] = useState<ThreadSummary | null>(null);
 
   // Live draggable pane widths state synced with user preferences
   const [foldersW, setFoldersW] = useState(paneWidths.mailFoldersWidthPx);
@@ -4393,6 +4397,15 @@ export const MailView: React.FC<MailViewProps> = ({
               )}
               <button
                 type="button"
+                onClick={() => setShareThreadTarget(liveThread)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5] dark:hover:bg-sky-900/50"
+                title="Condividi questo thread email con i colleghi in Threads per commenti interni privati"
+              >
+                <MessagesSquare className="h-3.5 w-3.5" />
+                Condividi in Threads
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   onSendToWhatsApp(
                     `Rif. email "${thread.lastMessage.subject}" da ${thread.lastMessage.fromName}:\n${thread.lastMessage.snippet}`
@@ -7541,6 +7554,22 @@ export const MailView: React.FC<MailViewProps> = ({
             <span>Inoltra</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                setShareThreadTarget(full);
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-800"
+          >
+            <MessagesSquare className="h-3.5 w-3.5" />
+            <span>Condividi in Threads</span>
+          </button>
+
           <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
 
           <button
@@ -8435,6 +8464,27 @@ export const MailView: React.FC<MailViewProps> = ({
           void loadFolderThreads(undefined, true);
           onWorkspaceMutated?.();
         }}
+      />
+
+      <ShareThreadModal
+        open={Boolean(shareThreadTarget)}
+        thread={shareThreadTarget}
+        userEmail={userEmail}
+        userName={userName || userEmail}
+        contacts={contacts}
+        presenceByEmail={presenceByEmail}
+        onClose={() => setShareThreadTarget(null)}
+        onShared={(sharedThreadId, updatedExisting) => {
+          setShareThreadTarget(null);
+          onNotify(
+            updatedExisting
+              ? 'Thread condiviso aggiornato in Threads.'
+              : 'Thread condiviso privatamente in Threads.',
+            'success'
+          );
+          onOpenSharedThread?.(sharedThreadId);
+        }}
+        onNotify={onNotify}
       />
       {/* Smartphone Floating Compose Button & Reader Bottom Quick Reply Bar */}
       {isMobile && !selectedThreadId && !openedMsgEmail && (
