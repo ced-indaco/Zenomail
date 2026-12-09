@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlarmClock,
   AlertTriangle,
@@ -1810,11 +1811,32 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const resetHorizontalScrollLeak = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (document.documentElement.scrollLeft !== 0) document.documentElement.scrollLeft = 0;
+    if (document.body.scrollLeft !== 0) document.body.scrollLeft = 0;
+    if (containerRef.current) {
+      if (containerRef.current.scrollLeft !== 0) containerRef.current.scrollLeft = 0;
+      const mainEl = containerRef.current.closest('main');
+      if (mainEl && mainEl.scrollLeft !== 0) mainEl.scrollLeft = 0;
+      const mailWrapper = containerRef.current.parentElement;
+      if (mailWrapper && mailWrapper.scrollLeft !== 0) mailWrapper.scrollLeft = 0;
+      const bodyShell = mainEl?.parentElement;
+      if (bodyShell && bodyShell.scrollLeft !== 0) bodyShell.scrollLeft = 0;
+    }
+    if (panesContainerRef.current && panesContainerRef.current.scrollLeft !== 0) {
+      panesContainerRef.current.scrollLeft = 0;
+    }
+  }, []);
+
   const handleOpenThreadInModal = async (summary: ThreadSummary) => {
     setOpenedMsgEmail(null);
+    resetHorizontalScrollLeak();
     setReaderModalThread(summary);
     setReaderModalLoading(summary.messages.length === 0);
-    void handleSelectThread(summary);
+    if (selectedThreadIdRef.current !== summary.id) {
+      void handleSelectThread(summary);
+    }
     try {
       const full = await resolveFullThreadItem(summary);
       setReaderModalThread(full);
@@ -1829,14 +1851,31 @@ export const MailView: React.FC<MailViewProps> = ({
   const handleOpenThreadInPopup = async (summary: ThreadSummary) => {
     setOpenedMsgEmail(null);
     setDetachedMaximized(false);
-    if (!detachedPos && typeof window !== 'undefined') {
-      const x = Math.max(24, Math.round((window.innerWidth - Math.min(780, window.innerWidth - 48)) / 2));
-      const y = Math.max(24, Math.round((window.innerHeight - Math.min(620, window.innerHeight - 48)) / 2));
-      setDetachedPos({ x, y });
+    resetHorizontalScrollLeak();
+    if (typeof window !== 'undefined') {
+      const popupW = Math.min(820, Math.max(300, window.innerWidth - 24));
+      const popupH = Math.min(660, Math.max(260, window.innerHeight - 36));
+      const maxX = Math.max(12, window.innerWidth - popupW - 12);
+      const maxY = Math.max(12, window.innerHeight - popupH - 12);
+      setDetachedPos((prev) => {
+        if (!prev) {
+          return {
+            x: Math.max(12, Math.min(maxX, Math.round((window.innerWidth - popupW) / 2))),
+            y: Math.max(12, Math.min(maxY, Math.round((window.innerHeight - popupH) / 2))),
+          };
+        }
+        return {
+          x: Math.max(12, Math.min(maxX, prev.x)),
+          y: Math.max(12, Math.min(maxY, prev.y)),
+        };
+      });
     }
     setDetachedPopupThread(summary);
     setDetachedPopupLoading(summary.messages.length === 0);
-    void handleSelectThread(summary);
+    if (selectedThreadIdRef.current !== summary.id) {
+      void handleSelectThread(summary);
+    }
+    window.requestAnimationFrame(() => resetHorizontalScrollLeak());
     try {
       const full = await resolveFullThreadItem(summary);
       setDetachedPopupThread(full);
@@ -3871,16 +3910,23 @@ export const MailView: React.FC<MailViewProps> = ({
 
     pendingScrollThreadRef.current = null;
     window.requestAnimationFrame(() => {
+      resetHorizontalScrollLeak();
+      const pane = readingPaneRef.current;
+      if (!pane) return;
+      if (pane.scrollLeft !== 0) pane.scrollLeft = 0;
       if (firstUnreadMsg) {
         const el = messageCardRefs.current.get(firstUnreadMsg.id);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (el && pane.contains(el)) {
+          const paneRect = pane.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const targetTop = Math.max(0, pane.scrollTop + (elRect.top - paneRect.top) - 16);
+          pane.scrollTo({ top: targetTop, behavior: 'smooth' });
           return;
         }
       }
-      readingPaneRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+      pane.scrollTo({ top: 0, behavior: 'auto' });
     });
-  }, [activeThread, orderedMessages, highlightedUnreadMsgIds]);
+  }, [activeThread, orderedMessages, highlightedUnreadMsgIds, resetHorizontalScrollLeak]);
 
   const resolvePresence = (email?: string): ZenoPresenceStatus | undefined => {
     if (!email || !presenceByEmail) return undefined;
@@ -4177,7 +4223,7 @@ export const MailView: React.FC<MailViewProps> = ({
     })();
 
     return (
-      <div className={mode === 'pane' ? 'mx-auto max-w-4xl p-3 sm:p-6' : 'p-4 sm:p-5'}>
+      <div className={mode === 'pane' ? 'mx-auto min-w-0 max-w-4xl p-3 sm:p-6' : 'min-w-0 p-4 sm:p-5'}>
         {mode === 'pane' && (
           <button
             type="button"
@@ -4761,7 +4807,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     else messageCardRefs.current.delete(msg.id);
                   }
                 }}
-                className={`overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-900 ${
+                className={`min-w-0 overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-900 ${
                   isHighlightedUnread
                     ? 'border-l-4 border-sky-300 border-l-[#0F6CBD] ring-1 ring-sky-200/80 dark:border-sky-800 dark:border-l-[#479EF5] dark:ring-sky-900/60'
                     : 'border-slate-200 dark:border-slate-800'
@@ -4872,7 +4918,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
                 {/* Message Body + Top Action Bar + Attachments */}
                 {isExpanded && (
-                  <div className="border-t border-slate-100 px-5 py-4 dark:border-slate-800">
+                  <div className="min-w-0 border-t border-slate-100 px-5 py-4 dark:border-slate-800">
                     {/* Top Reply / Reply All / Forward & Message Actions */}
                     <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
                       <div className="flex flex-wrap items-center gap-2">
@@ -5096,7 +5142,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     {/* White paper container preserves HTML email contrast in both light & dark modes */}
                     <div
                       data-email-paper="1"
-                      className="rounded-lg bg-white p-3 text-slate-900"
+                      className="zeno-scroll min-w-0 max-w-full overflow-x-auto rounded-lg bg-white p-3 text-slate-900"
                     >
                       {sanitizedHtml ? (
                         <div
@@ -5141,7 +5187,7 @@ export const MailView: React.FC<MailViewProps> = ({
     <div
       ref={containerRef}
       style={layoutVars}
-      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
+      className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
     >
       {/* Mobile Compact Mail Toolbar OR Desktop Contextual Ribbon */}
       {isMobile ? (
@@ -6193,13 +6239,13 @@ export const MailView: React.FC<MailViewProps> = ({
         {/* Pane 2 + Pane 3 Container */}
         <div
           ref={panesContainerRef}
-          className={`flex min-h-0 flex-1 overflow-hidden ${
+          className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${
             effectiveReadingLayout === 'bottom' ? 'flex-col' : 'flex-row'
           }`}
         >
           {/* Pane 2: Message List */}
           <section
-            className={`flex flex-col overflow-hidden bg-white dark:bg-slate-900 ${
+            className={`flex min-w-0 flex-col overflow-hidden bg-white dark:bg-slate-900 ${
               isMobile
                 ? selectedThreadId || openedMsgEmail
                   ? 'hidden'
@@ -7176,7 +7222,7 @@ export const MailView: React.FC<MailViewProps> = ({
           {effectiveReadingLayout !== 'hidden' && (
             <section
               ref={readingPaneRef}
-              className={`zeno-scroll flex-1 overflow-y-auto bg-[#F5F7FA] dark:bg-[#0B1120] ${
+              className={`zeno-scroll min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#F5F7FA] dark:bg-[#0B1120] ${
                 isMobile
                   ? selectedThreadId || openedMsgEmail
                     ? 'block w-full pb-20'
@@ -7489,117 +7535,150 @@ export const MailView: React.FC<MailViewProps> = ({
           </div>
         </div>
       )}
-      {/* Double-Click Full Reader Modal */}
-      {readerModalThread && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setReaderModalThread(null);
-          }}
-        >
-          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-[#F5F7FA] shadow-2xl dark:border-slate-800 dark:bg-[#0B1120]">
-            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+      {/* Double-Click Full Reader Modal (Portaled outside MailView overflow/filter tree) */}
+      {readerModalThread &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={readerModalThread.lastMessage.subject || 'Lettura messaggio'}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setReaderModalThread(null);
+            }}
+          >
+            <div className="flex max-h-[92vh] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-[#F5F7FA] shadow-2xl dark:border-slate-800 dark:bg-[#0B1120]">
+              <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex min-w-0 items-center gap-2">
+                  <MailOpen className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {readerModalThread.lastMessage.subject}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = readerModalThread;
+                      setReaderModalThread(null);
+                      void handleOpenThreadInPopup(target);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    title="Trasforma in finestra popup separata e spostabile"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    Popup separato
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReaderModalThread(null)}
+                    className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    title="Chiudi (Esc)"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+                {renderThreadReaderContent(readerModalThread, 'modal', readerModalLoading)}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Draggable Detached Floating Reader Popup (Portaled cleanly to document.body) */}
+      {detachedPopupThread &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="false"
+            aria-label={detachedPopupThread.lastMessage.subject || 'Popup email'}
+            style={
+              detachedMaximized
+                ? {
+                    left: '12px',
+                    top: '12px',
+                    right: '12px',
+                    bottom: '12px',
+                  }
+                : {
+                    left: `${Math.max(
+                      12,
+                      Math.min(
+                        window.innerWidth - Math.min(820, Math.max(300, window.innerWidth - 24)) - 12,
+                        detachedPos?.x ?? 48
+                      )
+                    )}px`,
+                    top: `${Math.max(
+                      12,
+                      Math.min(
+                        window.innerHeight - Math.min(660, Math.max(260, window.innerHeight - 36)) - 12,
+                        detachedPos?.y ?? 48
+                      )
+                    )}px`,
+                    width: 'min(820px, calc(100vw - 24px))',
+                    height: 'min(660px, calc(100vh - 36px))',
+                  }
+            }
+            className="fixed z-50 flex min-w-0 flex-col overflow-hidden rounded-xl border border-slate-300 bg-[#F5F7FA] shadow-2xl dark:border-slate-700 dark:bg-[#0B1120]"
+          >
+            <div
+              onMouseDown={(e) => {
+                if (detachedMaximized) return;
+                if ((e.target as HTMLElement).closest('button')) return;
+                const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+                detachedDragOffsetRef.current = {
+                  dx: e.clientX - (rect?.left ?? detachedPos?.x ?? 48),
+                  dy: e.clientY - (rect?.top ?? detachedPos?.y ?? 48),
+                };
+                setIsDraggingDetached(true);
+              }}
+              className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-2 text-white select-none dark:border-slate-800 ${
+                detachedMaximized ? '' : 'cursor-move'
+              }`}
+            >
               <div className="flex min-w-0 items-center gap-2">
-                <MailOpen className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
-                <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  {readerModalThread.lastMessage.subject}
+                <GripHorizontal className="h-4 w-4 shrink-0 text-slate-400" />
+                <span className="truncate text-xs font-semibold">
+                  {detachedPopupThread.lastMessage.subject}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setDetachedMaximized((v) => !v)}
+                  className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                  title={detachedMaximized ? 'Ripristina dimensione' : 'Espandi'}
+                >
+                  {detachedMaximized ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => {
-                    const target = readerModalThread;
-                    setReaderModalThread(null);
-                    void handleOpenThreadInPopup(target);
+                    setIsDraggingDetached(false);
+                    setDetachedPopupThread(null);
+                    window.requestAnimationFrame(() => resetHorizontalScrollLeak());
                   }}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  title="Trasforma in finestra popup separata e spostabile"
+                  className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
+                  title="Chiudi popup"
                 >
-                  <ExternalLink className="h-3 w-3" />
-                  Popup separato
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReaderModalThread(null)}
-                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                  title="Chiudi (Esc)"
-                >
-                  <X className="h-4 w-4" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
-            <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto">
-              {renderThreadReaderContent(readerModalThread, 'modal', readerModalLoading)}
+            <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+              {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Draggable Detached Floating Reader Popup (Right-Click -> Apri in popup separato) */}
-      {detachedPopupThread && (
-        <div
-          style={
-            detachedMaximized
-              ? { inset: '12px' }
-              : {
-                  left: `${detachedPos?.x ?? 48}px`,
-                  top: `${detachedPos?.y ?? 48}px`,
-                  width: 'min(820px, calc(100vw - 24px))',
-                  height: 'min(660px, calc(100vh - 36px))',
-                }
-          }
-          className="fixed z-50 flex flex-col overflow-hidden rounded-xl border border-slate-300 bg-[#F5F7FA] shadow-2xl dark:border-slate-700 dark:bg-[#0B1120]"
-        >
-          <div
-            onMouseDown={(e) => {
-              if (detachedMaximized) return;
-              if ((e.target as HTMLElement).closest('button')) return;
-              const rect = e.currentTarget.parentElement?.getBoundingClientRect();
-              detachedDragOffsetRef.current = {
-                dx: e.clientX - (rect?.left ?? detachedPos?.x ?? 48),
-                dy: e.clientY - (rect?.top ?? detachedPos?.y ?? 48),
-              };
-              setIsDraggingDetached(true);
-            }}
-            className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-2 text-white select-none dark:border-slate-800 ${
-              detachedMaximized ? '' : 'cursor-move'
-            }`}
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <GripHorizontal className="h-4 w-4 shrink-0 text-slate-400" />
-              <span className="truncate text-xs font-semibold">
-                {detachedPopupThread.lastMessage.subject}
-              </span>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setDetachedMaximized((v) => !v)}
-                className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-                title={detachedMaximized ? 'Ripristina dimensione' : 'Espandi'}
-              >
-                {detachedMaximized ? (
-                  <Minimize2 className="h-3.5 w-3.5" />
-                ) : (
-                  <Maximize2 className="h-3.5 w-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setDetachedPopupThread(null)}
-                className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
-                title="Chiudi popup"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-          <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto">
-            {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Right-Click Context Menu */}
       {contextMenu && (

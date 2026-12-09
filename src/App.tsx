@@ -2381,7 +2381,7 @@ export default function App() {
 
       {/* Body: Left Outlook App Rail (Desktop) + Active Module */}
       <div
-        className="relative z-10 flex min-h-0 flex-1 overflow-hidden"
+        className="relative z-10 flex min-h-0 min-w-0 flex-1 overflow-hidden"
         style={{ '--zeno-nav-w': `${preferences.paneWidths.navWidthPx}px` } as React.CSSProperties}
       >
         {/* Left Text Navigation Column (Desktop only) */}
@@ -2707,7 +2707,13 @@ export default function App() {
             isMobile ? 'pb-[calc(58px+env(safe-area-inset-bottom,0px))]' : ''
           }`}
         >
-          <div className={activeModule === 'mail' ? 'flex-1 min-h-0 w-full' : 'hidden'}>
+          <div
+            className={
+              activeModule === 'mail'
+                ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden'
+                : 'hidden'
+            }
+          >
             <MailView
               key={userEmail || 'anon'}
               isActive={activeModule === 'mail'}
