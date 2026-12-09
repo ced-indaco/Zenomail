@@ -200,7 +200,7 @@ async function probeFirestoreDb(candidate: Firestore): Promise<boolean> {
   try {
     await withTimeout(
       getDocFromServer(doc(candidate, TICKETS_COLLECTION, '__probe__')),
-      4500,
+      2500,
       'Probe timeout'
     );
     return true;
@@ -219,14 +219,33 @@ async function resolveWorkingHelpdeskDb(): Promise<Firestore> {
   const candidates = candidateDefault === db ? [db] : [candidateDefault, db];
 
   const run = (async (): Promise<Firestore> => {
-    const results = await Promise.all(
-      candidates.map(async (c) => ({ db: c, ok: await probeFirestoreDb(c) }))
-    );
-    const working = results.find((r) => r.ok)?.db;
-    if (working) {
-      activeHelpdeskDb = working;
-      verifiedDbUid = uid;
-      return working;
+    try {
+      const working = await new Promise<Firestore | null>((resolve) => {
+        let pending = candidates.length;
+        let settled = false;
+        for (const c of candidates) {
+          void probeFirestoreDb(c).then((ok) => {
+            if (settled) return;
+            if (ok) {
+              settled = true;
+              resolve(c);
+              return;
+            }
+            pending -= 1;
+            if (pending <= 0) {
+              settled = true;
+              resolve(null);
+            }
+          });
+        }
+      });
+      if (working) {
+        activeHelpdeskDb = working;
+        verifiedDbUid = uid;
+        return working;
+      }
+    } catch {
+      // fall back to activeHelpdeskDb
     }
     return activeHelpdeskDb;
   })();
@@ -252,7 +271,7 @@ async function commitBatchWithFallback(
   try {
     await withTimeout(
       buildBatch(primary).commit(),
-      12000,
+      8000,
       'Salvataggio ticket scaduto: verifica la connessione e riprova.'
     );
     activeHelpdeskDb = primary;
@@ -262,7 +281,7 @@ async function commitBatchWithFallback(
       try {
         await withTimeout(
           buildBatch(alternate).commit(),
-          12000,
+          8000,
           'Salvataggio ticket scaduto sul database Firestore.'
         );
         activeHelpdeskDb = alternate;
@@ -485,39 +504,54 @@ export function subscribeHelpdeskOperators(
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const path = OPERATORS_COLLECTION;
-  const q = query(collection(getHelpdeskDb(), OPERATORS_COLLECTION), limit(50));
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
 
-  return onSnapshot(
-    q,
-    async (snap) => {
-      const byEmail = new Map<string, ZenoHelpdeskOperatorRecord>();
-      for (const def of DEFAULT_HELPDESK_OPERATORS) {
-        const hash = (await emailToPresenceId(def.email)) || def.email;
-        byEmail.set(def.email, {
-          emailHash: hash,
-          email: def.email,
-          displayName: def.displayName,
-          isDefault: true,
-        });
+  void resolveWorkingHelpdeskDb().then((targetDb) => {
+    if (disposed) return;
+    const q = query(collection(targetDb, OPERATORS_COLLECTION), limit(50));
+    activeUnsub = onSnapshot(
+      q,
+      async (snap) => {
+        if (disposed) return;
+        const byEmail = new Map<string, ZenoHelpdeskOperatorRecord>();
+        for (const def of DEFAULT_HELPDESK_OPERATORS) {
+          const hash = (await emailToPresenceId(def.email)) || def.email;
+          byEmail.set(def.email, {
+            emailHash: hash,
+            email: def.email,
+            displayName: def.displayName,
+            isDefault: true,
+          });
+        }
+        for (const d of snap.docs) {
+          const data = d.data() as Record<string, unknown>;
+          const em = normalizeEmailKey(String(data.email || ''));
+          if (!em) continue;
+          byEmail.set(em, {
+            emailHash: d.id,
+            email: em,
+            displayName: String(data.displayName || em.split('@')[0]),
+            isDefault: DEFAULT_HELPDESK_OPERATORS.some((op) => op.email === em),
+          });
+        }
+        onUpdate(Array.from(byEmail.values()));
+      },
+      (err) => {
+        if (disposed) return;
+        if (onError) onError(err);
+        else handleFirestoreError(err, OperationType.LIST, path);
       }
-      for (const d of snap.docs) {
-        const data = d.data() as Record<string, unknown>;
-        const em = normalizeEmailKey(String(data.email || ''));
-        if (!em) continue;
-        byEmail.set(em, {
-          emailHash: d.id,
-          email: em,
-          displayName: String(data.displayName || em.split('@')[0]),
-          isDefault: DEFAULT_HELPDESK_OPERATORS.some((op) => op.email === em),
-        });
-      }
-      onUpdate(Array.from(byEmail.values()));
-    },
-    (err) => {
-      if (onError) onError(err);
-      else handleFirestoreError(err, OperationType.LIST, path);
+    );
+  });
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
     }
-  );
+  };
 }
 
 export async function addHelpdeskOperator(
@@ -534,14 +568,19 @@ export async function addHelpdeskOperator(
     throw new Error('Impossibile calcolare l’identificativo dell’operatore.');
   }
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
+  const targetDb = await resolveWorkingHelpdeskDb();
   try {
-    await setDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, emailHash), {
-      emailHash,
-      email: cleanEmail.slice(0, 254),
-      displayName: clampText(displayNameRaw || '', 120, cleanEmail.split('@')[0]),
-      addedByUid: actor.uid,
-      createdAt: serverTimestamp(),
-    });
+    await withTimeout(
+      setDoc(doc(targetDb, OPERATORS_COLLECTION, emailHash), {
+        emailHash,
+        email: cleanEmail.slice(0, 254),
+        displayName: clampText(displayNameRaw || '', 120, cleanEmail.split('@')[0]),
+        addedByUid: actor.uid,
+        createdAt: serverTimestamp(),
+      }),
+      8000,
+      'Salvataggio operatore scaduto.'
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -556,8 +595,13 @@ export async function removeHelpdeskOperator(emailRaw: string): Promise<void> {
   const emailHash = await emailToPresenceId(cleanEmail);
   if (!emailHash) return;
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
+  const targetDb = await resolveWorkingHelpdeskDb();
   try {
-    await deleteDoc(doc(getHelpdeskDb(), OPERATORS_COLLECTION, emailHash));
+    await withTimeout(
+      deleteDoc(doc(targetDb, OPERATORS_COLLECTION, emailHash)),
+      8000,
+      'Rimozione operatore scaduta.'
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -804,7 +848,11 @@ async function prepareDriveAndEmailAttachments(
 
     if (emailBytesTotal + file.size <= MAX_EMAIL_INLINE_ATTACHMENTS_BYTES) {
       try {
-        const base64 = await fileToBase64(file);
+        const base64 = await withTimeout(
+          fileToBase64(file),
+          8000,
+          `Lettura allegato scaduta per "${safeName}".`
+        );
         emailAttachments.push({
           filename: safeName,
           mimeType,
@@ -1070,24 +1118,28 @@ export async function replyToSupportTicket(params: {
     if (params.ticket.requesterEmail) {
       const requesterIsGroupOnly =
         normalizeEmailKey(params.ticket.requesterEmail) === HELPDESK_GROUP_EMAIL;
-      await sendEmail(params.token, {
-        to: params.ticket.requesterEmail,
-        cc: requesterIsGroupOnly ? undefined : HELPDESK_GROUP_EMAIL,
-        subject: `Re: [${params.ticket.ticketNumber}] ${params.ticket.subject}`,
-        htmlBody: buildTicketNotificationHtml({
-          ticketNumber: params.ticket.ticketNumber,
-          subject: params.ticket.subject,
-          statusLabel,
-          categoryLabel,
-          priorityLabel,
-          authorName: actor.displayName,
-          authorEmail: actor.email,
-          headline: `Risposta Helpdesk (${actor.displayName})`,
-          bodyText: body,
-          attachments: driveAttachments,
+      await withTimeout(
+        sendEmail(params.token, {
+          to: params.ticket.requesterEmail,
+          cc: requesterIsGroupOnly ? undefined : HELPDESK_GROUP_EMAIL,
+          subject: `Re: [${params.ticket.ticketNumber}] ${params.ticket.subject}`,
+          htmlBody: buildTicketNotificationHtml({
+            ticketNumber: params.ticket.ticketNumber,
+            subject: params.ticket.subject,
+            statusLabel,
+            categoryLabel,
+            priorityLabel,
+            authorName: actor.displayName,
+            authorEmail: actor.email,
+            headline: `Risposta Helpdesk (${actor.displayName})`,
+            bodyText: body,
+            attachments: driveAttachments,
+          }),
+          attachments: emailAttachments,
         }),
-        attachments: emailAttachments,
-      });
+        15000,
+        'Invio email di notifica scaduto.'
+      );
     }
   } catch (err) {
     emailWarning =
@@ -1181,23 +1233,27 @@ export async function updateTicketWorkflowStatus(params: {
     try {
       const requesterIsGroupOnly =
         normalizeEmailKey(params.ticket.requesterEmail) === HELPDESK_GROUP_EMAIL;
-      await sendEmail(params.token, {
-        to: params.ticket.requesterEmail,
-        cc: requesterIsGroupOnly ? undefined : HELPDESK_GROUP_EMAIL,
-        subject: `[${params.ticket.ticketNumber}] Stato aggiornato: ${statusLabel} — ${params.ticket.subject}`,
-        htmlBody: buildTicketNotificationHtml({
-          ticketNumber: params.ticket.ticketNumber,
-          subject: params.ticket.subject,
-          statusLabel,
-          categoryLabel,
-          priorityLabel,
-          authorName: actor.displayName,
-          authorEmail: actor.email,
-          headline: statusText,
-          bodyText: cleanNote || `Lo stato della tua richiesta è ora: ${statusLabel}.`,
-          attachments: [],
+      await withTimeout(
+        sendEmail(params.token, {
+          to: params.ticket.requesterEmail,
+          cc: requesterIsGroupOnly ? undefined : HELPDESK_GROUP_EMAIL,
+          subject: `[${params.ticket.ticketNumber}] Stato aggiornato: ${statusLabel} — ${params.ticket.subject}`,
+          htmlBody: buildTicketNotificationHtml({
+            ticketNumber: params.ticket.ticketNumber,
+            subject: params.ticket.subject,
+            statusLabel,
+            categoryLabel,
+            priorityLabel,
+            authorName: actor.displayName,
+            authorEmail: actor.email,
+            headline: statusText,
+            bodyText: cleanNote || `Lo stato della tua richiesta è ora: ${statusLabel}.`,
+            attachments: [],
+          }),
         }),
-      });
+        15000,
+        'Invio email di notifica scaduto.'
+      );
     } catch (err) {
       emailWarning =
         err instanceof Error

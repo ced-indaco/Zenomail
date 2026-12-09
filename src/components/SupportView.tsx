@@ -234,6 +234,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
   const [newBody, setNewBody] = useState('');
   const [newFiles, setNewFiles] = useState<PendingFileItem[]>([]);
   const [creatingTicket, setCreatingTicket] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [newEmojiOpen, setNewEmojiOpen] = useState(false);
   const newTextareaRef = useRef<HTMLTextAreaElement>(null);
   const newFileInputRef = useRef<HTMLInputElement>(null);
@@ -478,6 +479,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creatingTicket) return;
+    setCreateError(null);
     setCreatingTicket(true);
     try {
       const res = await createSupportTicket({
@@ -503,10 +505,9 @@ export const SupportView: React.FC<SupportViewProps> = ({
         onNotify(`Ticket ${res.ticketNumber} aperto e inviato a ${HELPDESK_GROUP_EMAIL}.`, 'success');
       }
     } catch (err) {
-      onNotify(
-        formatSupportError(err, 'Impossibile aprire il ticket di assistenza.'),
-        'error'
-      );
+      const msg = formatSupportError(err, 'Impossibile aprire il ticket di assistenza.');
+      setCreateError(msg);
+      onNotify(msg, 'error');
     } finally {
       setCreatingTicket(false);
     }
@@ -675,7 +676,10 @@ export const SupportView: React.FC<SupportViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setNewModalOpen(true)}
+            onClick={() => {
+              setCreateError(null);
+              setNewModalOpen(true);
+            }}
             className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#0c5aa0]"
           >
             <Plus className="h-4 w-4" />
@@ -1378,6 +1382,13 @@ export const SupportView: React.FC<SupportViewProps> = ({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {createError && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{createError}</span>
                 </div>
               )}
 
