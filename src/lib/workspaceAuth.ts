@@ -37,10 +37,17 @@ export const SCOPES = [
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-const firestoreDatabaseId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813';
-export const db = getFirestore(app, firestoreDatabaseId);
+const configuredDatabaseId = (
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || ''
+).trim();
+export const db =
+  configuredDatabaseId && configuredDatabaseId !== '(default)'
+    ? getFirestore(app, configuredDatabaseId)
+    : getFirestore(app);
+export const legacyNamedDb =
+  configuredDatabaseId === 'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813'
+    ? db
+    : getFirestore(app, 'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813');
 
 let isSigningIn = false;
 // In-memory access token cache (never stored in localStorage/sessionStorage)

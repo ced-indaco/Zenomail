@@ -266,6 +266,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       userUid: effectiveUid,
       onUpdate: (list) => {
         setTickets(list);
+        setTicketsError(null);
         setLoadingTickets(false);
         setSelectedTicketId((prev) => {
           if (prev && list.some((t) => t.id === prev)) return prev;
@@ -275,7 +276,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       onError: (err) => {
         setLoadingTickets(false);
         setTicketsError(
-          err instanceof Error ? err.message : 'Impossibile caricare i ticket di assistenza.'
+          formatSupportError(err, 'Impossibile caricare i ticket di assistenza.')
         );
       },
     });
@@ -289,7 +290,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       (list) => setOperators(list),
       (err) => {
         onNotify(
-          err instanceof Error ? err.message : 'Impossibile caricare gli operatori helpdesk.',
+          formatSupportError(err, 'Impossibile caricare gli operatori helpdesk.'),
           'error'
         );
       }
@@ -318,7 +319,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       (err) => {
         setLoadingMessages(false);
         onNotify(
-          err instanceof Error ? err.message : 'Impossibile leggere i messaggi del ticket.',
+          formatSupportError(err, 'Impossibile leggere i messaggi del ticket.'),
           'error'
         );
       }

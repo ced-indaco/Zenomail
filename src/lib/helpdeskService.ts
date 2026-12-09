@@ -4,7 +4,6 @@ import {
   doc,
   getDoc,
   getDocFromServer,
-  getFirestore,
   limit,
   onSnapshot,
   orderBy,
@@ -18,7 +17,7 @@ import {
   type Unsubscribe,
   type WriteBatch,
 } from 'firebase/firestore';
-import { auth, db } from './workspaceAuth';
+import { auth, db, legacyNamedDb } from './workspaceAuth';
 import {
   emailToPresenceId,
   handleFirestoreError,
@@ -150,15 +149,12 @@ export interface UserHelpdeskRole {
 let cachedDriveFolderByEmail = new Map<string, string>();
 let connectionTested = false;
 let activeHelpdeskDb: Firestore = db;
-let defaultFallbackDb: Firestore | null = null;
 let verifiedDbUid = '';
 let resolveDbPromise: Promise<Firestore> | null = null;
 
-function getDefaultFirestoreDb(): Firestore {
-  if (!defaultFallbackDb) {
-    defaultFallbackDb = getFirestore(db.app);
-  }
-  return defaultFallbackDb;
+function getAlternateHelpdeskDb(current: Firestore): Firestore {
+  if (legacyNamedDb === db) return current;
+  return current === db ? legacyNamedDb : db;
 }
 
 function getHelpdeskDb(): Firestore {
@@ -192,7 +188,11 @@ function isFallbackTriggerError(err: unknown): boolean {
     code === 'not-found' ||
     code === 'unavailable' ||
     code === 'failed-precondition' ||
-    /missing or insufficient permissions|client is offline|not[- ]found|timeout/i.test(msg)
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    /missing or insufficient permissions|client is offline|not[- ]found|timeout|scadut|deadline-exceeded|unavailable|offline/i.test(
+      msg
+    )
   );
 }
 
@@ -200,7 +200,7 @@ async function probeFirestoreDb(candidate: Firestore): Promise<boolean> {
   try {
     await withTimeout(
       getDocFromServer(doc(candidate, TICKETS_COLLECTION, '__probe__')),
-      2500,
+      4000,
       'Probe timeout'
     );
     return true;
@@ -215,8 +215,15 @@ async function resolveWorkingHelpdeskDb(): Promise<Firestore> {
     return resolveDbPromise;
   }
 
-  const candidateDefault = getDefaultFirestoreDb();
-  const candidates = candidateDefault === db ? [db] : [candidateDefault, db];
+  const candidates = legacyNamedDb === db ? [db] : [db, legacyNamedDb];
+  if (candidates.length === 1) {
+    activeHelpdeskDb = db;
+    if (uid) {
+      verifiedDbUid = uid;
+      resolveDbPromise = Promise.resolve(db);
+    }
+    return db;
+  }
 
   const run = (async (): Promise<Firestore> => {
     try {
@@ -241,23 +248,26 @@ async function resolveWorkingHelpdeskDb(): Promise<Firestore> {
       });
       if (working) {
         activeHelpdeskDb = working;
-        verifiedDbUid = uid;
+        if (uid) {
+          verifiedDbUid = uid;
+        }
         return working;
       }
     } catch {
-      // fall back to activeHelpdeskDb
+      // fall back to primary db
     }
-    return activeHelpdeskDb;
+    if (uid) {
+      verifiedDbUid = '';
+      resolveDbPromise = null;
+    }
+    activeHelpdeskDb = db;
+    return db;
   })();
 
   if (uid) {
     resolveDbPromise = run;
   }
-  const chosen = await run;
-  if (chosen !== activeHelpdeskDb && uid) {
-    resolveDbPromise = null;
-  }
-  return chosen;
+  return run;
 }
 
 async function commitBatchWithFallback(
@@ -265,13 +275,12 @@ async function commitBatchWithFallback(
   path: string
 ): Promise<void> {
   const primary = await resolveWorkingHelpdeskDb();
-  const candidateDefault = getDefaultFirestoreDb();
-  const alternate = primary === candidateDefault ? db : candidateDefault;
+  const alternate = getAlternateHelpdeskDb(primary);
 
   try {
     await withTimeout(
       buildBatch(primary).commit(),
-      8000,
+      6000,
       'Salvataggio ticket scaduto: verifica la connessione e riprova.'
     );
     activeHelpdeskDb = primary;
@@ -281,12 +290,14 @@ async function commitBatchWithFallback(
       try {
         await withTimeout(
           buildBatch(alternate).commit(),
-          8000,
+          7000,
           'Salvataggio ticket scaduto sul database Firestore.'
         );
         activeHelpdeskDb = alternate;
-        verifiedDbUid = auth.currentUser?.uid || verifiedDbUid;
-        resolveDbPromise = Promise.resolve(alternate);
+        if (auth.currentUser?.uid) {
+          verifiedDbUid = auth.currentUser.uid;
+          resolveDbPromise = Promise.resolve(alternate);
+        }
         return;
       } catch (altErr) {
         handleFirestoreError(altErr, OperationType.WRITE, path);
@@ -507,7 +518,7 @@ export function subscribeHelpdeskOperators(
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
 
-  void resolveWorkingHelpdeskDb().then((targetDb) => {
+  const attach = (targetDb: Firestore, allowFallback: boolean) => {
     if (disposed) return;
     const q = query(collection(targetDb, OPERATORS_COLLECTION), limit(50));
     activeUnsub = onSnapshot(
@@ -539,10 +550,27 @@ export function subscribeHelpdeskOperators(
       },
       (err) => {
         if (disposed) return;
+        if (allowFallback && isFallbackTriggerError(err)) {
+          const fallbackDb = getAlternateHelpdeskDb(targetDb);
+          if (fallbackDb !== targetDb) {
+            if (activeUnsub) {
+              activeUnsub();
+              activeUnsub = null;
+            }
+            attach(fallbackDb, false);
+            return;
+          }
+        }
         if (onError) onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
+  };
+
+  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
+    if (!disposed) {
+      attach(resolvedDb, true);
+    }
   });
 
   return () => {
@@ -640,8 +668,7 @@ export function subscribeTickets(params: {
       (err) => {
         if (disposed) return;
         if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb =
-            targetDb === getDefaultFirestoreDb() ? db : getDefaultFirestoreDb();
+          const fallbackDb = getAlternateHelpdeskDb(targetDb);
           if (fallbackDb !== targetDb) {
             if (activeUnsub) {
               activeUnsub();
@@ -682,7 +709,7 @@ export function subscribeTicketMessages(
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
 
-  void resolveWorkingHelpdeskDb().then((targetDb) => {
+  const attach = (targetDb: Firestore, allowFallback: boolean) => {
     if (disposed) return;
     const q = query(
       collection(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages'),
@@ -700,10 +727,27 @@ export function subscribeTicketMessages(
       },
       (err) => {
         if (disposed) return;
+        if (allowFallback && isFallbackTriggerError(err)) {
+          const fallbackDb = getAlternateHelpdeskDb(targetDb);
+          if (fallbackDb !== targetDb) {
+            if (activeUnsub) {
+              activeUnsub();
+              activeUnsub = null;
+            }
+            attach(fallbackDb, false);
+            return;
+          }
+        }
         if (onError) onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
+  };
+
+  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
+    if (!disposed) {
+      attach(resolvedDb, true);
+    }
   });
 
   return () => {
