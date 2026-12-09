@@ -346,6 +346,50 @@ export default function App() {
   const [refreshingSession, setRefreshingSession] = useState(false);
   const lastActivityAtRef = useRef<number>(Date.now());
   const sessionTimeoutMinutesRef = useRef<number>(preferences.sessionTimeoutMinutes);
+  const presenceMenuContainerRef = useRef<HTMLDivElement>(null);
+  const profileMenuContainerRef = useRef<HTMLDivElement>(null);
+  const themeMenuContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!presenceMenuOpen && !profileMenuOpen && !themeMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        presenceMenuOpen &&
+        presenceMenuContainerRef.current &&
+        !presenceMenuContainerRef.current.contains(target)
+      ) {
+        setPresenceMenuOpen(false);
+      }
+      if (
+        profileMenuOpen &&
+        profileMenuContainerRef.current &&
+        !profileMenuContainerRef.current.contains(target)
+      ) {
+        setProfileMenuOpen(false);
+      }
+      if (
+        themeMenuOpen &&
+        themeMenuContainerRef.current &&
+        !themeMenuContainerRef.current.contains(target)
+      ) {
+        setThemeMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPresenceMenuOpen(false);
+        setProfileMenuOpen(false);
+        setThemeMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [presenceMenuOpen, profileMenuOpen, themeMenuOpen]);
 
   useEffect(() => {
     tokenRef.current = token;
@@ -975,11 +1019,14 @@ export default function App() {
         setManualMeetCallUntilMs(0);
         const currentEmail = userEmailRef.current;
         if (currentEmail) {
-          await setOwnOfflineOnLogout({
-            email: currentEmail,
-            autoAbsenceType: autoAbsenceTypeRef.current,
-            autoAbsenceUntil: autoAbsenceUntilRef.current,
-          }).catch(() => {});
+          await Promise.race([
+            setOwnOfflineOnLogout({
+              email: currentEmail,
+              autoAbsenceType: autoAbsenceTypeRef.current,
+              autoAbsenceUntil: autoAbsenceUntilRef.current,
+            }).catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1000)),
+          ]);
         }
         await logout();
         loadedEmailRef.current = '';
@@ -1576,11 +1623,14 @@ export default function App() {
     setManualMeetCallUntilMs(0);
     const currentEmail = user?.email || userEmailRef.current;
     if (currentEmail) {
-      await setOwnOfflineOnLogout({
-        email: currentEmail,
-        autoAbsenceType,
-        autoAbsenceUntil,
-      }).catch(() => {});
+      await Promise.race([
+        setOwnOfflineOnLogout({
+          email: currentEmail,
+          autoAbsenceType,
+          autoAbsenceUntil,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 1000)),
+      ]);
     }
     await logout();
     loadedEmailRef.current = '';
@@ -1763,7 +1813,7 @@ export default function App() {
 
       {/* Top Header Bar (Adapts automatically between Smartphone & Desktop) */}
       <header
-        className={`relative z-10 flex shrink-0 items-center justify-between border-b border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white ${
+        className={`relative z-30 flex shrink-0 items-center justify-between border-b border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-white ${
           isMobile ? 'pt-safe min-h-13 gap-2 px-3' : 'h-12 gap-6 px-4'
         }`}
       >
@@ -2003,7 +2053,7 @@ export default function App() {
           {!isMobile && <PWAInstallButton compact />}
 
           {/* Live Zeno Presence Selector */}
-          <div className="relative">
+          <div ref={presenceMenuContainerRef} className="relative">
             <button
               type="button"
               onClick={() => {
@@ -2122,7 +2172,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="relative">
+          <div ref={profileMenuContainerRef} className="relative">
             <button
               type="button"
               onClick={() => {
@@ -2303,7 +2353,7 @@ export default function App() {
         {!isMobile && (
         <nav
           aria-label="Moduli Workspace"
-          className="flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
+          className="relative z-20 flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
         >
           <div className="flex flex-col gap-1">
             {primaryNavItems.map((item) => {
@@ -2423,7 +2473,10 @@ export default function App() {
             })}
           </div>
 
-          <div className="relative flex flex-col gap-1 border-t border-slate-300/80 pt-2 dark:border-slate-800">
+          <div
+            ref={themeMenuContainerRef}
+            className="relative flex flex-col gap-1 border-t border-slate-300/80 pt-2 dark:border-slate-800"
+          >
             <button
               type="button"
               onClick={() => setThemeMenuOpen((v) => !v)}

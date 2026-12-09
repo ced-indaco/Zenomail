@@ -219,6 +219,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [scheduleTime, setScheduleTime] = useState('08:30');
   const [scheduling, setScheduling] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [emojiPopoverPos, setEmojiPopoverPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpDays, setFollowUpDays] = useState<number>(3);
   const [missingAttachmentWarning, setMissingAttachmentWarning] = useState<{
@@ -226,8 +232,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     pendingAction: 'send' | 'schedule';
   } | null>(null);
 
+  const mainContentRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const subjectInputRef = useRef<HTMLInputElement>(null);
+  const emojiBtnRef = useRef<HTMLButtonElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const savedEditorRangeRef = useRef<Range | null>(null);
   const lastFocusedFieldRef = useRef<'subject' | 'editor'>('editor');
@@ -270,10 +278,35 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   }, [attachments.length, missingAttachmentWarning]);
 
+  const updateEmojiPopoverPosition = useCallback(() => {
+    const container = mainContentRef.current;
+    const btn = emojiBtnRef.current;
+    if (!container || !btn) return;
+    const cRect = container.getBoundingClientRect();
+    const bRect = btn.getBoundingClientRect();
+    if (cRect.width <= 0 || cRect.height <= 0) return;
+    const width = Math.min(288, Math.max(220, cRect.width - 16));
+    const idealLeft = bRect.right - cRect.left - width;
+    const left = Math.max(8, Math.min(idealLeft, Math.max(8, cRect.width - width - 8)));
+    const top = Math.max(8, bRect.bottom - cRect.top + 6);
+    const maxHeight = Math.max(160, cRect.height - top - 10);
+    setEmojiPopoverPos({ top, left, width, maxHeight });
+  }, []);
+
+  useEffect(() => {
+    if (isMinimized && emojiPickerOpen) {
+      setEmojiPickerOpen(false);
+    }
+  }, [isMinimized, emojiPickerOpen]);
+
   useEffect(() => {
     if (!emojiPickerOpen) return;
+    updateEmojiPopoverPosition();
     const handleOutsideClick = (e: MouseEvent) => {
-      if (emojiPopoverRef.current && !emojiPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const inPopover = emojiPopoverRef.current?.contains(target);
+      const inButton = emojiBtnRef.current?.contains(target);
+      if (!inPopover && !inButton) {
         setEmojiPickerOpen(false);
       }
     };
@@ -282,13 +315,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         setEmojiPickerOpen(false);
       }
     };
+    window.addEventListener('resize', updateEmojiPopoverPosition);
     document.addEventListener('mousedown', handleOutsideClick);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      window.removeEventListener('resize', updateEmojiPopoverPosition);
       document.removeEventListener('mousedown', handleOutsideClick);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [emojiPickerOpen]);
+  }, [emojiPickerOpen, windowSize.w, windowSize.h, isExpanded, updateEmojiPopoverPosition]);
 
   const saveEditorSelection = useCallback(() => {
     const editor = editorRef.current;
@@ -447,6 +482,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setDrivePickerOpen(false);
     setGeminiOpen(false);
     setScheduleOpen(false);
+    setEmojiPickerOpen(false);
     setMissingAttachmentWarning(null);
     setFollowUpEnabled(Boolean(initial.initialFollowUpDays));
     setFollowUpDays(initial.initialFollowUpDays || 3);
@@ -1667,7 +1703,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       </div>
 
       {/* Main Content (hidden visually while keeping DOM/editor state intact when minimized!) */}
-      <div className={isMinimized ? 'hidden' : 'flex min-h-0 flex-1 flex-col overflow-hidden'}>
+      <div
+        ref={mainContentRef}
+        className={isMinimized ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col overflow-hidden'}
+      >
         {/* Action Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 dark:border-slate-800 dark:bg-slate-950">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1842,45 +1881,30 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             >
               <Link2 className="h-3.5 w-3.5" />
             </button>
-            <div ref={emojiPopoverRef} className="relative">
-              <button
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  saveEditorSelection();
-                }}
-                onClick={() => setEmojiPickerOpen((v) => !v)}
-                className={`rounded p-1.5 transition-colors ${
-                  emojiPickerOpen
-                    ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                    : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
-                }`}
-                title="Inserisci emoji"
-              >
-                <Smile className="h-3.5 w-3.5" />
-              </button>
-              {emojiPickerOpen && (
-                <div className="absolute right-0 top-full z-40 mt-1.5 w-72 max-w-[85vw] rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
-                  <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
-                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      Inserisci emoji
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setEmojiPickerOpen(false)}
-                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                      title="Chiudi"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <EmojiPickerPanel
-                    onSelectEmoji={handleInsertEmojiIntoEmail}
-                    maxHeightClass="max-h-56"
-                  />
-                </div>
-              )}
-            </div>
+            <button
+              ref={emojiBtnRef}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
+              onClick={() => {
+                if (!emojiPickerOpen) {
+                  updateEmojiPopoverPosition();
+                  setEmojiPickerOpen(true);
+                } else {
+                  setEmojiPickerOpen(false);
+                }
+              }}
+              className={`rounded p-1.5 transition-colors ${
+                emojiPickerOpen
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+              title="Inserisci emoji"
+            >
+              <Smile className="h-3.5 w-3.5" />
+            </button>
             <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
             <button
               type="button"
@@ -1892,6 +1916,38 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Clamped Emoji Picker Popover (always stays inside Compose popup bounds) */}
+        {emojiPickerOpen && emojiPopoverPos && (
+          <div
+            ref={emojiPopoverRef}
+            style={{
+              top: emojiPopoverPos.top,
+              left: emojiPopoverPos.left,
+              width: emojiPopoverPos.width,
+              maxHeight: emojiPopoverPos.maxHeight,
+            }}
+            className="zeno-scroll absolute z-40 overflow-y-auto rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Inserisci emoji
+              </span>
+              <button
+                type="button"
+                onClick={() => setEmojiPickerOpen(false)}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                title="Chiudi"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <EmojiPickerPanel
+              onSelectEmoji={handleInsertEmojiIntoEmail}
+              maxHeightClass="max-h-52"
+            />
+          </div>
+        )}
 
         {scheduleOpen && (
           <div className="border-b border-slate-200 bg-sky-50/70 px-4 py-3 dark:border-slate-800 dark:bg-sky-950/30">
