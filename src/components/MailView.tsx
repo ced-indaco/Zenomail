@@ -38,6 +38,7 @@ import {
   List,
   Loader2,
   Mail,
+  MailCheck,
   MailOpen,
   MapPin,
   Maximize2,
@@ -45,6 +46,7 @@ import {
   MessageCircle,
   MessagesSquare,
   Minimize2,
+  MonitorUp,
   PanelBottom,
   PanelLeftClose,
   PanelLeftOpen,
@@ -105,6 +107,7 @@ import {
   parseListUnsubscribe,
   sendDraft,
   sendEmail,
+  sendReadReceiptConfirmation,
   ThreadSummary,
   trashMessage,
   trashThread,
@@ -112,6 +115,10 @@ import {
   ZENO_TAG_LABEL_PREFIX,
   ZENO_TAG_PALETTE,
 } from '../lib/gmailApi';
+import {
+  ExternalMonitorPortal,
+  openExternalMonitorWindow,
+} from '../lib/externalMonitorWindow';
 import {
   clearMailCacheForUser,
   deleteCachedFolderPrefix,
@@ -452,6 +459,30 @@ export const MailView: React.FC<MailViewProps> = ({
   const [detachedPos, setDetachedPos] = useState<{ x: number; y: number } | null>(null);
   const [detachedMaximized, setDetachedMaximized] = useState(false);
   const [isDraggingDetached, setIsDraggingDetached] = useState(false);
+  const [detachedPipWindow, setDetachedPipWindow] = useState<Window | null>(null);
+  const detachedPipRef = useRef<Window | null>(null);
+  detachedPipRef.current = detachedPipWindow;
+
+  const [forwardingMsgId, setForwardingMsgId] = useState<string | null>(null);
+  const [quickReplyTarget, setQuickReplyTarget] = useState<{
+    msgId: string;
+    mode: 'reply' | 'replyAll';
+    text: string;
+    requestReadReceipt: boolean;
+  } | null>(null);
+  const [sendingQuickReply, setSendingQuickReply] = useState(false);
+  const [readReceiptStatusByMsg, setReadReceiptStatusByMsg] = useState<
+    Record<string, 'sent' | 'ignored'>
+  >(() => {
+    try {
+      const key = `zeno_mdn_status_${(userEmail || 'default').trim().toLowerCase()}`;
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as Record<string, 'sent' | 'ignored'>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [sendingReadReceiptMsgId, setSendingReadReceiptMsgId] = useState<string | null>(null);
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
@@ -1886,6 +1917,18 @@ export const MailView: React.FC<MailViewProps> = ({
       setDetachedPopupLoading(false);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (detachedPipRef.current && !detachedPipRef.current.closed) {
+        try {
+          detachedPipRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!openThreadRequest?.threadId || !token) return;
@@ -3524,23 +3567,140 @@ export const MailView: React.FC<MailViewProps> = ({
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
-  const buildReplyCompose = (
+  const extractFirstEmailAddress = (rawHeader: string): string => {
+    if (!rawHeader) return '';
+    const angleMatch = rawHeader.match(/<([^>\s]+@[^>\s]+)>/);
+    if (angleMatch) return angleMatch[1].trim();
+    const bareMatch = rawHeader.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    return bareMatch ? bareMatch[0].trim() : '';
+  };
+
+  const persistReadReceiptStatus = (msgId: string, status: 'sent' | 'ignored') => {
+    setReadReceiptStatusByMsg((prev) => {
+      const next = { ...prev, [msgId]: status };
+      try {
+        const key = `zeno_mdn_status_${(userEmail || 'default').trim().toLowerCase()}`;
+        localStorage.setItem(key, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleSendReadReceipt = async (msg: ParsedMessage, receiptTo: string) => {
+    if (!receiptTo || sendingReadReceiptMsgId) return;
+    setSendingReadReceiptMsgId(msg.id);
+    try {
+      await sendReadReceiptConfirmation(token, {
+        to: receiptTo,
+        originalSubject: msg.subject,
+        originalInternalDate: msg.internalDate,
+        originalMessageId: msg.messageIdHeader,
+        threadId: msg.threadId,
+        readerEmail: userEmail,
+        readerName: userName,
+      });
+      persistReadReceiptStatus(msg.id, 'sent');
+      onNotify(`Conferma di lettura inviata a ${receiptTo}.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify('Impossibile inviare la conferma di lettura.', 'error');
+    } finally {
+      setSendingReadReceiptMsgId(null);
+    }
+  };
+
+  const buildReplyAllCcList = (msg: ParsedMessage): string => {
+    const combined = [msg.to, msg.cc]
+      .filter(Boolean)
+      .join(', ')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(
+        (s) =>
+          s &&
+          !s.toLowerCase().includes(userEmail.toLowerCase()) &&
+          !s.toLowerCase().includes(msg.fromEmail.toLowerCase())
+      );
+    return Array.from(new Set(combined)).join(', ');
+  };
+
+  const buildQuotedBlockHtml = (
+    msg: ParsedMessage,
+    cidMap: Record<string, string>,
+    isForward: boolean
+  ): string => {
+    const safeBodyHtml = msg.htmlBody
+      ? sanitizeEmailHtmlWithImages(msg.htmlBody, cidMap)
+      : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
+    const toLine = msg.to ? `<br><strong>A:</strong> ${escapeHtmlText(msg.to)}` : '';
+    const ccLine = msg.cc ? `<br><strong>Cc:</strong> ${escapeHtmlText(msg.cc)}` : '';
+    const banner = isForward
+      ? `<p style="margin:0 0 8px 0;color:#64748b;font-size:12px;">---------- Messaggio inoltrato ----------</p>`
+      : '';
+    return `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">
+      ${banner}
+      <p><strong>Da:</strong> ${escapeHtmlText(msg.fromName)} &lt;${escapeHtmlText(msg.fromEmail)}&gt;<br>
+      <strong>Inviato:</strong> ${escapeHtmlText(new Date(msg.internalDate).toLocaleString('it-IT'))}${toLine}${ccLine}<br>
+      <strong>Oggetto:</strong> ${escapeHtmlText(msg.subject)}</p>
+      ${safeBodyHtml}
+    </div>`;
+  };
+
+  const buildReplyCompose = async (
     mode: 'reply' | 'replyAll' | 'forward',
     msg: ParsedMessage,
     initialBodyText?: string
   ) => {
-    const safeBodyHtml = msg.htmlBody
-      ? sanitizeEmailHtmlWithImages(msg.htmlBody, cidMapsByMsgId[msg.id] || {})
-      : `<pre>${escapeHtmlText(msg.textBody || msg.snippet || '')}</pre>`;
+    let cidMap = cidMapsByMsgId[msg.id] || {};
+    if (msg.htmlBody && /\bcid:/i.test(msg.htmlBody) && Object.keys(cidMap).length === 0) {
+      cidMap = await resolveMissingCidImages(token, msg).catch(() => ({}));
+    }
 
-    const quotedHeader = `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">
-      <p><strong>Da:</strong> ${escapeHtmlText(msg.fromName)} &lt;${escapeHtmlText(msg.fromEmail)}&gt;<br>
-      <strong>Inviato:</strong> ${escapeHtmlText(new Date(msg.internalDate).toLocaleString('it-IT'))}<br>
-      <strong>Oggetto:</strong> ${escapeHtmlText(msg.subject)}</p>
-      ${safeBodyHtml}
-    </div>`;
+    const quotedHeader = buildQuotedBlockHtml(msg, cidMap, mode === 'forward');
 
     if (mode === 'forward') {
+      const nonInlineAttachments = msg.attachments.filter(
+        (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+      );
+      let initialAttachments: OutgoingAttachment[] | undefined;
+      if (nonInlineAttachments.length > 0) {
+        setForwardingMsgId(msg.id);
+        try {
+          let failedCount = 0;
+          const loaded = await Promise.all(
+            nonInlineAttachments.map(async (att) => {
+              try {
+                const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+                return {
+                  filename: att.filename,
+                  mimeType: att.mimeType,
+                  base64Content,
+                } as OutgoingAttachment;
+              } catch {
+                failedCount += 1;
+                return null;
+              }
+            })
+          );
+          const valid = loaded.filter((item): item is OutgoingAttachment => item !== null);
+          if (valid.length > 0) {
+            initialAttachments = valid;
+          }
+          if (failedCount > 0) {
+            onNotify(
+              failedCount === 1
+                ? 'Un allegato non è stato scaricato per l’inoltro.'
+                : `${failedCount} allegati non sono stati scaricati per l’inoltro.`,
+              'error'
+            );
+          }
+        } finally {
+          setForwardingMsgId(null);
+        }
+      }
+
       onOpenCompose({
         mode: 'forward',
         to: '',
@@ -3550,6 +3710,7 @@ export const MailView: React.FC<MailViewProps> = ({
             : `I: ${msg.subject}`,
         quotedHtml: quotedHeader,
         initialBodyText,
+        initialAttachments,
       });
       return;
     }
@@ -3559,21 +3720,7 @@ export const MailView: React.FC<MailViewProps> = ({
         ? msg.subject
         : `Re: ${msg.subject}`;
 
-    let ccList = '';
-    if (mode === 'replyAll') {
-      const combined = [msg.to, msg.cc]
-        .filter(Boolean)
-        .join(', ')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(
-          (s) =>
-            s &&
-            !s.toLowerCase().includes(userEmail.toLowerCase()) &&
-            !s.toLowerCase().includes(msg.fromEmail.toLowerCase())
-        );
-      ccList = Array.from(new Set(combined)).join(', ');
-    }
+    const ccList = mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
 
     onOpenCompose({
       mode,
@@ -3586,6 +3733,71 @@ export const MailView: React.FC<MailViewProps> = ({
       references: [msg.referencesHeader, msg.messageIdHeader].filter(Boolean).join(' '),
       initialBodyText,
     });
+  };
+
+  const handleSendQuickReply = async (msg: ParsedMessage) => {
+    if (!quickReplyTarget || quickReplyTarget.msgId !== msg.id || sendingQuickReply) return;
+    const text = quickReplyTarget.text.trim();
+    if (!text) {
+      onNotify('Scrivi un testo di risposta prima di inviare.', 'error');
+      return;
+    }
+
+    setSendingQuickReply(true);
+    try {
+      let cidMap = cidMapsByMsgId[msg.id] || {};
+      if (msg.htmlBody && /\bcid:/i.test(msg.htmlBody) && Object.keys(cidMap).length === 0) {
+        cidMap = await resolveMissingCidImages(token, msg).catch(() => ({}));
+      }
+      const replySubject =
+        msg.subject.startsWith('Re:') || msg.subject.startsWith('R:')
+          ? msg.subject
+          : `Re: ${msg.subject}`;
+      const ccList = quickReplyTarget.mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
+      const replyParagraphs = text
+        .split(/\n{2,}/)
+        .map((p) => `<p>${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
+        .join('');
+      const sigHtml = signature && signature.trim()
+        ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
+            /<[a-z][\s\S]*>/i.test(signature)
+              ? signature
+              : escapeHtmlText(signature).replace(/\n/g, '<br>')
+          }</div>`
+        : '';
+      const quoteBlock = `<br><br>${buildQuotedBlockHtml(msg, cidMap, false)}`;
+
+      await sendEmail(token, {
+        to: msg.fromEmail,
+        cc: ccList || undefined,
+        subject: replySubject,
+        htmlBody: `${replyParagraphs}${sigHtml}${quoteBlock}`,
+        threadId: msg.threadId,
+        inReplyTo: msg.messageIdHeader,
+        references: [msg.referencesHeader, msg.messageIdHeader].filter(Boolean).join(' '),
+        dispositionNotificationTo:
+          quickReplyTarget.requestReadReceipt && userEmail.trim()
+            ? userEmail.trim()
+            : undefined,
+      });
+
+      setQuickReplyTarget(null);
+      onNotify('Risposta inviata tramite Google Workspace.', 'success');
+      onWorkspaceMutated?.();
+
+      const updated = await getThread(token, msg.threadId).catch(() => null);
+      if (updated) {
+        threadCacheRef.current.set(itemCacheKey(updated.id), updated);
+        if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
+        if (readerModalThread?.id === updated.id) setReaderModalThread(updated);
+        if (detachedPopupThread?.id === updated.id) setDetachedPopupThread(updated);
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) onAuthExpired();
+      else onNotify(err instanceof Error ? err.message : 'Invio risposta non riuscito.', 'error');
+    } finally {
+      setSendingQuickReply(false);
+    }
   };
 
   const handleEditDraft = async (msg: ParsedMessage) => {
@@ -4959,7 +5171,7 @@ export const MailView: React.FC<MailViewProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => buildReplyCompose('reply', msg)}
+                          onClick={() => void buildReplyCompose('reply', msg)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
                         >
                           <Reply className="h-3.5 w-3.5" />
@@ -4967,7 +5179,31 @@ export const MailView: React.FC<MailViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => buildReplyCompose('replyAll', msg)}
+                          onClick={() =>
+                            setQuickReplyTarget((prev) =>
+                              prev?.msgId === msg.id
+                                ? null
+                                : {
+                                    msgId: msg.id,
+                                    mode: 'reply',
+                                    text: '',
+                                    requestReadReceipt: false,
+                                  }
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                            quickReplyTarget?.msgId === msg.id
+                              ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                          }`}
+                          title="Rispondi direttamente in questa finestra senza aprire un nuovo popup"
+                        >
+                          <PenSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Rispondi qui
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void buildReplyCompose('replyAll', msg)}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                         >
                           <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -4975,10 +5211,15 @@ export const MailView: React.FC<MailViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => buildReplyCompose('forward', msg)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          disabled={forwardingMsgId === msg.id}
+                          onClick={() => void buildReplyCompose('forward', msg)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                         >
-                          <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          {forwardingMsgId === msg.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
+                          ) : (
+                            <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          )}
                           Inoltra
                         </button>
                       </div>
@@ -5051,6 +5292,183 @@ export const MailView: React.FC<MailViewProps> = ({
                         </a>
                       </div>
                     </div>
+
+                    {/* Read Receipt Confirmation Banner (Incoming Disposition-Notification-To / Return-Receipt-To) */}
+                    {(() => {
+                      const receiptTo = extractFirstEmailAddress(
+                        msg.dispositionNotificationTo || msg.returnReceiptTo || ''
+                      );
+                      const isSelfSender =
+                        userEmail &&
+                        msg.fromEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
+                      if (!receiptTo || msg.isDraft || isSelfSender) return null;
+                      const status = readReceiptStatusByMsg[msg.id];
+                      if (status === 'ignored') return null;
+                      if (status === 'sent') {
+                        return (
+                          <div className="mb-3 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300">
+                            <MailCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>Conferma di lettura inviata a {receiptTo}.</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/85 px-3.5 py-2.5 text-xs dark:border-sky-900/60 dark:bg-sky-950/35">
+                          <div className="flex min-w-0 items-center gap-2 text-slate-800 dark:text-slate-100">
+                            <MailCheck className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                            <span>
+                              Il mittente ha richiesto una <strong>conferma di lettura</strong> ({receiptTo}).
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={sendingReadReceiptMsgId === msg.id}
+                              onClick={() => void handleSendReadReceipt(msg, receiptTo)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1 font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                            >
+                              {sendingReadReceiptMsgId === msg.id && (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              )}
+                              Invia conferma di lettura
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sendingReadReceiptMsgId === msg.id}
+                              onClick={() => persistReadReceiptStatus(msg.id, 'ignored')}
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            >
+                              Ignora
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Inline Quick Reply Box inside the same reading window / popup */}
+                    {quickReplyTarget?.msgId === msg.id && (
+                      <div className="mb-4 rounded-xl border border-[#0F6CBD]/35 bg-sky-50/45 p-3.5 dark:border-[#479EF5]/40 dark:bg-slate-950/80">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-semibold text-slate-800 dark:text-slate-100">
+                              Risposta rapida a {msg.fromName || msg.fromEmail}
+                            </span>
+                            <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQuickReplyTarget((prev) =>
+                                    prev ? { ...prev, mode: 'reply' } : prev
+                                  )
+                                }
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                                  quickReplyTarget.mode === 'reply'
+                                    ? 'bg-[#0F6CBD] text-white'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                Solo mittente
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQuickReplyTarget((prev) =>
+                                    prev ? { ...prev, mode: 'replyAll' } : prev
+                                  )
+                                }
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                                  quickReplyTarget.mode === 'replyAll'
+                                    ? 'bg-[#0F6CBD] text-white'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                Rispondi a tutti
+                              </button>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const draft = quickReplyTarget.text;
+                              const replyMode = quickReplyTarget.mode;
+                              setQuickReplyTarget(null);
+                              void buildReplyCompose(replyMode, msg, draft);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            title="Continua nell’editor completo con formattazione e allegati"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Editor completo
+                          </button>
+                        </div>
+
+                        {quickReplyTarget.mode === 'replyAll' && buildReplyAllCcList(msg) && (
+                          <p className="mb-2 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                            Cc: {buildReplyAllCcList(msg)}
+                          </p>
+                        )}
+
+                        <textarea
+                          rows={4}
+                          autoFocus
+                          value={quickReplyTarget.text}
+                          onChange={(e) =>
+                            setQuickReplyTarget((prev) =>
+                              prev ? { ...prev, text: e.target.value } : prev
+                            )
+                          }
+                          onKeyDown={(e) => {
+                            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSendQuickReply(msg);
+                            }
+                          }}
+                          placeholder="Scrivi la tua risposta qui (Ctrl/Cmd+Invio per inviare)..."
+                          className="w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:text-sm"
+                        />
+
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={quickReplyTarget.requestReadReceipt}
+                              onChange={(e) =>
+                                setQuickReplyTarget((prev) =>
+                                  prev
+                                    ? { ...prev, requestReadReceipt: e.target.checked }
+                                    : prev
+                                )
+                              }
+                              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F6CBD] focus:ring-[#0F6CBD]"
+                            />
+                            Richiedi conferma di lettura
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={sendingQuickReply}
+                              onClick={() => setQuickReplyTarget(null)}
+                              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            >
+                              Annulla
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!quickReplyTarget.text.trim() || sendingQuickReply}
+                              onClick={() => void handleSendQuickReply(msg)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                            >
+                              {sendingQuickReply ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Send className="h-3.5 w-3.5" />
+                              )}
+                              Invia risposta
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     <IcsInviteCard
                       token={token}
@@ -7351,16 +7769,61 @@ export const MailView: React.FC<MailViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={async () => {
+                            const initialAttachments: OutgoingAttachment[] = [];
+                            for (const att of openedMsgEmail.attachments) {
+                              try {
+                                const blob = att.readBlob();
+                                const dataUrl = await new Promise<string>((resolve) => {
+                                  const reader = new FileReader();
+                                  reader.onload = () => resolve(String(reader.result || ''));
+                                  reader.readAsDataURL(blob);
+                                });
+                                const commaIdx = dataUrl.indexOf(',');
+                                const base64Content =
+                                  commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+                                if (base64Content) {
+                                  initialAttachments.push({
+                                    filename: att.filename,
+                                    mimeType:
+                                      att.mimeType || blob.type || 'application/octet-stream',
+                                    base64Content,
+                                  });
+                                }
+                              } catch {
+                                // ignore unreadable attachment
+                              }
+                            }
+                            const headerLines = [
+                              `<p style="margin:0 0 8px 0;color:#64748b;font-size:12px;">---------- Messaggio inoltrato ----------</p>`,
+                              `<p><strong>Da:</strong> ${escapeHtmlText(openedMsgEmail.senderName)} &lt;${escapeHtmlText(openedMsgEmail.senderEmail)}&gt;`,
+                              openedMsgEmail.deliveryTime
+                                ? `<br><strong>Inviato:</strong> ${escapeHtmlText(new Date(openedMsgEmail.deliveryTime).toLocaleString('it-IT'))}`
+                                : '',
+                              openedMsgEmail.displayTo
+                                ? `<br><strong>A:</strong> ${escapeHtmlText(openedMsgEmail.displayTo)}`
+                                : '',
+                              openedMsgEmail.displayCc
+                                ? `<br><strong>Cc:</strong> ${escapeHtmlText(openedMsgEmail.displayCc)}`
+                                : '',
+                              `<br><strong>Oggetto:</strong> ${escapeHtmlText(openedMsgEmail.subject)}</p>`,
+                            ].join('');
                             onOpenCompose({
                               mode: 'forward',
                               to: '',
-                              subject: `I: ${openedMsgEmail.subject}`,
-                              quotedHtml:
+                              subject:
+                                openedMsgEmail.subject.startsWith('Fwd:') ||
+                                openedMsgEmail.subject.startsWith('I:')
+                                  ? openedMsgEmail.subject
+                                  : `I: ${openedMsgEmail.subject}`,
+                              quotedHtml: `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">${headerLines}${
                                 openedMsgEmail.bodyHtml ||
-                                `<pre>${escapeHtmlText(openedMsgEmail.bodyText)}</pre>`,
-                            })
-                          }
+                                `<pre>${escapeHtmlText(openedMsgEmail.bodyText)}</pre>`
+                              }</div>`,
+                              initialAttachments:
+                                initialAttachments.length > 0 ? initialAttachments : undefined,
+                            });
+                          }}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                         >
                           <Forward className="h-3.5 w-3.5" />
@@ -7543,7 +8006,7 @@ export const MailView: React.FC<MailViewProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label={readerModalThread.lastMessage.subject || 'Lettura messaggio'}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
             onClick={(e) => {
               if (e.target === e.currentTarget) setReaderModalThread(null);
             }}
@@ -7588,97 +8051,162 @@ export const MailView: React.FC<MailViewProps> = ({
           document.body
         )}
 
-      {/* Draggable Detached Floating Reader Popup (Portaled cleanly to document.body) */}
+      {/* Draggable Detached Floating Reader Popup (with optional External 2nd-Monitor OS Window) */}
       {detachedPopupThread &&
         typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            role="dialog"
-            aria-modal="false"
-            aria-label={detachedPopupThread.lastMessage.subject || 'Popup email'}
-            style={
-              detachedMaximized
-                ? {
-                    left: '12px',
-                    top: '12px',
-                    right: '12px',
-                    bottom: '12px',
-                  }
-                : {
-                    left: `${Math.max(
-                      12,
-                      Math.min(
-                        window.innerWidth - Math.min(820, Math.max(300, window.innerWidth - 24)) - 12,
-                        detachedPos?.x ?? 48
-                      )
-                    )}px`,
-                    top: `${Math.max(
-                      12,
-                      Math.min(
-                        window.innerHeight - Math.min(660, Math.max(260, window.innerHeight - 36)) - 12,
-                        detachedPos?.y ?? 48
-                      )
-                    )}px`,
-                    width: 'min(820px, calc(100vw - 24px))',
-                    height: 'min(660px, calc(100vh - 36px))',
-                  }
-            }
-            className="fixed z-50 flex min-w-0 flex-col overflow-hidden rounded-xl border border-slate-300 bg-[#F5F7FA] shadow-2xl dark:border-slate-700 dark:bg-[#0B1120]"
-          >
+        (() => {
+          const inDetachedExternal = Boolean(detachedPipWindow && !detachedPipWindow.closed);
+          const popupInner = (
             <div
-              onMouseDown={(e) => {
-                if (detachedMaximized) return;
-                if ((e.target as HTMLElement).closest('button')) return;
-                const rect = e.currentTarget.parentElement?.getBoundingClientRect();
-                detachedDragOffsetRef.current = {
-                  dx: e.clientX - (rect?.left ?? detachedPos?.x ?? 48),
-                  dy: e.clientY - (rect?.top ?? detachedPos?.y ?? 48),
-                };
-                setIsDraggingDetached(true);
-              }}
-              className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-2 text-white select-none dark:border-slate-800 ${
-                detachedMaximized ? '' : 'cursor-move'
-              }`}
+              role="dialog"
+              aria-modal="false"
+              aria-label={detachedPopupThread.lastMessage.subject || 'Popup email'}
+              style={
+                inDetachedExternal
+                  ? { width: '100%', height: '100%' }
+                  : detachedMaximized
+                  ? {
+                      left: '12px',
+                      top: '12px',
+                      right: '12px',
+                      bottom: '12px',
+                    }
+                  : {
+                      left: `${Math.max(
+                        12,
+                        Math.min(
+                          window.innerWidth - Math.min(820, Math.max(300, window.innerWidth - 24)) - 12,
+                          detachedPos?.x ?? 48
+                        )
+                      )}px`,
+                      top: `${Math.max(
+                        12,
+                        Math.min(
+                          window.innerHeight - Math.min(660, Math.max(260, window.innerHeight - 36)) - 12,
+                          detachedPos?.y ?? 48
+                        )
+                      )}px`,
+                      width: 'min(820px, calc(100vw - 24px))',
+                      height: 'min(660px, calc(100vh - 36px))',
+                    }
+              }
+              className={
+                inDetachedExternal
+                  ? 'relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]'
+                  : 'fixed z-[65] flex min-w-0 flex-col overflow-hidden rounded-xl border border-slate-300 bg-[#F5F7FA] shadow-2xl dark:border-slate-700 dark:bg-[#0B1120]'
+              }
             >
-              <div className="flex min-w-0 items-center gap-2">
-                <GripHorizontal className="h-4 w-4 shrink-0 text-slate-400" />
-                <span className="truncate text-xs font-semibold">
-                  {detachedPopupThread.lastMessage.subject}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setDetachedMaximized((v) => !v)}
-                  className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-                  title={detachedMaximized ? 'Ripristina dimensione' : 'Espandi'}
-                >
-                  {detachedMaximized ? (
-                    <Minimize2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <Maximize2 className="h-3.5 w-3.5" />
+              <div
+                onMouseDown={(e) => {
+                  if (inDetachedExternal || detachedMaximized) return;
+                  if ((e.target as HTMLElement).closest('button')) return;
+                  const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+                  detachedDragOffsetRef.current = {
+                    dx: e.clientX - (rect?.left ?? detachedPos?.x ?? 48),
+                    dy: e.clientY - (rect?.top ?? detachedPos?.y ?? 48),
+                  };
+                  setIsDraggingDetached(true);
+                }}
+                className={`flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-2 text-white select-none dark:border-slate-800 ${
+                  inDetachedExternal || detachedMaximized ? '' : 'cursor-move'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <GripHorizontal className="h-4 w-4 shrink-0 text-slate-400" />
+                  <span className="truncate text-xs font-semibold">
+                    {detachedPopupThread.lastMessage.subject}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (detachedPipWindow && !detachedPipWindow.closed) {
+                        detachedPipWindow.close();
+                        setDetachedPipWindow(null);
+                        return;
+                      }
+                      const win = await openExternalMonitorWindow({
+                        title: `${detachedPopupThread.lastMessage.subject || 'Email'} — Zeno Mail`,
+                        width: 860,
+                        height: 680,
+                        onError: (msg) => onNotify(msg, 'error'),
+                      });
+                      if (win) {
+                        setIsDraggingDetached(false);
+                        setDetachedMaximized(false);
+                        setDetachedPipWindow(win);
+                      }
+                    }}
+                    className={`rounded p-1 transition-colors ${
+                      inDetachedExternal
+                        ? 'bg-white/20 text-white'
+                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                    }`}
+                    title={
+                      inDetachedExternal
+                        ? 'Riporta finestra dentro Zeno Mail'
+                        : 'Sposta su altro monitor (finestra esterna)'
+                    }
+                  >
+                    <MonitorUp className="h-3.5 w-3.5" />
+                  </button>
+                  {!inDetachedExternal && (
+                    <button
+                      type="button"
+                      onClick={() => setDetachedMaximized((v) => !v)}
+                      className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                      title={detachedMaximized ? 'Ripristina dimensione' : 'Espandi'}
+                    >
+                      {detachedMaximized ? (
+                        <Minimize2 className="h-3.5 w-3.5" />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsDraggingDetached(false);
-                    setDetachedPopupThread(null);
-                    window.requestAnimationFrame(() => resetHorizontalScrollLeak());
-                  }}
-                  className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
-                  title="Chiudi popup"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsDraggingDetached(false);
+                      if (detachedPipWindow && !detachedPipWindow.closed) {
+                        try {
+                          detachedPipWindow.close();
+                        } catch {
+                          // ignore
+                        }
+                      }
+                      setDetachedPipWindow(null);
+                      setDetachedPopupThread(null);
+                      window.requestAnimationFrame(() => resetHorizontalScrollLeak());
+                    }}
+                    className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
+                    title="Chiudi popup"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+                {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
               </div>
             </div>
-            <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
-              {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
-            </div>
-          </div>,
-          document.body
-        )}
+          );
+
+          if (inDetachedExternal) {
+            return (
+              <ExternalMonitorPortal
+                pipWindow={detachedPipWindow}
+                title={`${detachedPopupThread.lastMessage.subject || 'Email'} — Zeno Mail`}
+                onClosed={() => setDetachedPipWindow(null)}
+              >
+                {popupInner}
+              </ExternalMonitorPortal>
+            );
+          }
+
+          return createPortal(popupInner, document.body);
+        })()}
 
       {/* Right-Click Context Menu */}
       {contextMenu && (

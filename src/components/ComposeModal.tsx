@@ -12,10 +12,13 @@ import {
   Italic,
   Link2,
   List,
+  ListOrdered,
   Loader2,
+  MailCheck,
   Maximize2,
   Minimize2,
   Minus,
+  MonitorUp,
   Paperclip,
   RotateCcw,
   Save,
@@ -57,6 +60,24 @@ import {
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
 import { isInternalWorkspaceDomain, isPublicMailDomain } from '../lib/presenceService';
+import {
+  ExternalMonitorPortal,
+  openExternalMonitorWindow,
+} from '../lib/externalMonitorWindow';
+
+const COMPOSE_FONT_OPTIONS = [
+  { label: 'Carattere predefinito', value: '' },
+  { label: 'Arial', value: 'Arial, Helvetica, sans-serif' },
+  { label: 'Calibri', value: 'Calibri, Carlito, Arial, sans-serif' },
+  { label: 'Verdana', value: 'Verdana, Geneva, sans-serif' },
+  { label: 'Tahoma', value: 'Tahoma, Geneva, sans-serif' },
+  { label: 'Georgia', value: 'Georgia, serif' },
+  { label: 'Times New Roman', value: '"Times New Roman", Times, serif' },
+  { label: 'Trebuchet MS', value: '"Trebuchet MS", Helvetica, sans-serif' },
+  { label: 'Courier New', value: '"Courier New", Courier, monospace' },
+];
+
+const COMPOSE_FONT_SIZES = ['12px', '14px', '16px', '18px', '22px', '26px'];
 
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
@@ -73,6 +94,7 @@ export interface ComposeInitialState {
   initialBodyText?: string;
   initialAttachments?: OutgoingAttachment[];
   initialFollowUpDays?: number;
+  requestReadReceipt?: boolean;
 }
 
 interface ComposeModalProps {
@@ -227,6 +249,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   } | null>(null);
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpDays, setFollowUpDays] = useState<number>(3);
+  const [requestReadReceipt, setRequestReadReceipt] = useState(false);
+  const [externalPipWindow, setExternalPipWindow] = useState<Window | null>(null);
+  const [activeFormats, setActiveFormats] = useState<{
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    ul: boolean;
+    ol: boolean;
+    fontFamily: string;
+    fontSize: string;
+  }>({
+    bold: false,
+    italic: false,
+    underline: false,
+    ul: false,
+    ol: false,
+    fontFamily: '',
+    fontSize: '14px',
+  });
   const [missingAttachmentWarning, setMissingAttachmentWarning] = useState<{
     phrase: string;
     pendingAction: 'send' | 'schedule';
@@ -253,6 +294,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const autoSaveTimerRef = useRef<number | null>(null);
   const closedOrSentRef = useRef(false);
   const mountedRef = useRef(true);
+  const externalPipRef = useRef<Window | null>(null);
+  externalPipRef.current = externalPipWindow;
 
   const latestRef = useRef({
     to: '',
@@ -262,13 +305,32 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     attachments: [] as OutgoingAttachment[],
     initial: null as ComposeInitialState | null,
     token: '',
+    requestReadReceipt: false,
+    userEmail: '',
   });
-  latestRef.current = { to, cc, bcc, subject, attachments, initial, token };
+  latestRef.current = {
+    to,
+    cc,
+    bcc,
+    subject,
+    attachments,
+    initial,
+    token,
+    requestReadReceipt,
+    userEmail: userEmail || '',
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (externalPipRef.current && !externalPipRef.current.closed) {
+        try {
+          externalPipRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
     };
   }, []);
 
@@ -302,6 +364,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   useEffect(() => {
     if (!emojiPickerOpen) return;
     updateEmojiPopoverPosition();
+    const ownerDoc = mainContentRef.current?.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
     const handleOutsideClick = (e: MouseEvent) => {
       const target = e.target as Node;
       const inPopover = emojiPopoverRef.current?.contains(target);
@@ -315,25 +379,78 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         setEmojiPickerOpen(false);
       }
     };
-    window.addEventListener('resize', updateEmojiPopoverPosition);
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('keydown', handleKeyDown);
+    ownerWin.addEventListener('resize', updateEmojiPopoverPosition);
+    ownerDoc.addEventListener('mousedown', handleOutsideClick);
+    ownerDoc.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('resize', updateEmojiPopoverPosition);
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('keydown', handleKeyDown);
+      ownerWin.removeEventListener('resize', updateEmojiPopoverPosition);
+      ownerDoc.removeEventListener('mousedown', handleOutsideClick);
+      ownerDoc.removeEventListener('keydown', handleKeyDown);
     };
-  }, [emojiPickerOpen, windowSize.w, windowSize.h, isExpanded, updateEmojiPopoverPosition]);
+  }, [emojiPickerOpen, windowSize.w, windowSize.h, isExpanded, externalPipWindow, updateEmojiPopoverPosition]);
+
+  const syncActiveFormats = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const doc = editor.ownerDocument;
+    const win = doc.defaultView || window;
+    const sel = win.getSelection();
+    let detectedFont = '';
+    let detectedSize = '14px';
+
+    if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      const node = sel.anchorNode;
+      const el = node
+        ? node.nodeType === Node.ELEMENT_NODE
+          ? (node as HTMLElement)
+          : node.parentElement
+        : null;
+      if (el && editor.contains(el)) {
+        const computed = win.getComputedStyle(el);
+        const cf = (el.style.fontFamily || computed.fontFamily || '').toLowerCase();
+        const matchFont = COMPOSE_FONT_OPTIONS.find((opt) => {
+          if (!opt.value) return false;
+          const primary = opt.label.toLowerCase();
+          return cf.includes(primary);
+        });
+        if (matchFont) detectedFont = matchFont.value;
+        const sizeNum = parseFloat(el.style.fontSize || computed.fontSize || '14');
+        if (Number.isFinite(sizeNum)) {
+          const closest = COMPOSE_FONT_SIZES.reduce((best, cur) =>
+            Math.abs(parseFloat(cur) - sizeNum) < Math.abs(parseFloat(best) - sizeNum) ? cur : best
+          );
+          detectedSize = closest;
+        }
+      }
+    }
+
+    try {
+      setActiveFormats({
+        bold: doc.queryCommandState('bold'),
+        italic: doc.queryCommandState('italic'),
+        underline: doc.queryCommandState('underline'),
+        ul: doc.queryCommandState('insertUnorderedList'),
+        ol: doc.queryCommandState('insertOrderedList'),
+        fontFamily: detectedFont,
+        fontSize: detectedSize,
+      });
+    } catch {
+      // ignore in case command state query is unsupported
+    }
+  }, []);
 
   const saveEditorSelection = useCallback(() => {
     const editor = editorRef.current;
-    const sel = window.getSelection();
-    if (!editor || !sel || sel.rangeCount === 0) return;
+    if (!editor) return;
+    const doc = editor.ownerDocument;
+    const sel = doc.defaultView?.getSelection() || window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
     if (editor.contains(range.commonAncestorContainer)) {
       savedEditorRangeRef.current = range.cloneRange();
+      syncActiveFormats();
     }
-  }, []);
+  }, [syncActiveFormats]);
 
   const handleInsertEmojiIntoEmail = useCallback((emoji: string) => {
     if (lastFocusedFieldRef.current === 'subject' && subjectInputRef.current) {
@@ -355,9 +472,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
     const editor = editorRef.current;
     if (!editor) return;
+    const doc = editor.ownerDocument;
+    const win = doc.defaultView || window;
     editor.focus();
 
-    const sel = window.getSelection();
+    const sel = win.getSelection();
     let targetRange: Range | null = null;
     if (
       savedEditorRangeRef.current &&
@@ -367,7 +486,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     } else if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
       targetRange = sel.getRangeAt(0).cloneRange();
     } else {
-      targetRange = document.createRange();
+      targetRange = doc.createRange();
       const anchor =
         editor.querySelector('[data-zeno-sig="1"]') ||
         editor.querySelector('[data-zeno-quote="1"]');
@@ -381,10 +500,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
 
     targetRange.deleteContents();
-    const textNode = document.createTextNode(emoji);
+    const textNode = doc.createTextNode(emoji);
     targetRange.insertNode(textNode);
 
-    const afterRange = document.createRange();
+    const afterRange = doc.createRange();
     afterRange.setStartAfter(textNode);
     afterRange.collapse(true);
     if (sel) {
@@ -486,6 +605,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setMissingAttachmentWarning(null);
     setFollowUpEnabled(Boolean(initial.initialFollowUpDays));
     setFollowUpDays(initial.initialFollowUpDays || 3);
+    setRequestReadReceipt(Boolean(initial.requestReadReceipt));
     setDraftStatus(initial.draftId ? 'saved' : 'idle');
 
     // Position bottom-right on first open if not placed yet (cascaded slightly for multi-draft sessions)
@@ -589,16 +709,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const buildCurrentPayload = useCallback((): ComposePayload => {
     const cur = latestRef.current;
+    const rawHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
     return {
       to: cur.to.trim().replace(/,\s*$/, ''),
       cc: cur.cc.trim().replace(/,\s*$/, ''),
       bcc: cur.bcc.trim().replace(/,\s*$/, ''),
       subject: cur.subject.trim() || '(Nessun oggetto)',
-      htmlBody: editorRef.current?.innerHTML || '',
+      htmlBody: rawHtml,
       threadId: cur.initial?.threadId,
       inReplyTo: cur.initial?.inReplyTo,
       references: cur.initial?.references,
       attachments: cur.attachments,
+      dispositionNotificationTo:
+        cur.requestReadReceipt && cur.userEmail.trim() ? cur.userEmail.trim() : undefined,
     };
   }, []);
 
@@ -737,14 +860,185 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setActiveField(null);
   };
 
+  const restoreOrCreateEditorRange = (): {
+    editor: HTMLDivElement;
+    doc: Document;
+    sel: Selection;
+    range: Range;
+  } | null => {
+    const editor = editorRef.current;
+    if (!editor) return null;
+    const doc = editor.ownerDocument;
+    const win = doc.defaultView || window;
+    editor.focus();
+    const sel = win.getSelection();
+    if (!sel) return null;
+
+    if (sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      const currentRange = sel.getRangeAt(0);
+      savedEditorRangeRef.current = currentRange.cloneRange();
+      return { editor, doc, sel, range: currentRange };
+    }
+
+    if (
+      savedEditorRangeRef.current &&
+      editor.contains(savedEditorRangeRef.current.commonAncestorContainer)
+    ) {
+      const restored = savedEditorRangeRef.current.cloneRange();
+      sel.removeAllRanges();
+      sel.addRange(restored);
+      return { editor, doc, sel, range: restored };
+    }
+
+    const fallback = doc.createRange();
+    const anchor =
+      editor.querySelector('[data-zeno-sig="1"]') ||
+      editor.querySelector('[data-zeno-quote="1"]');
+    if (anchor && anchor.parentNode === editor && editor.firstChild && editor.firstChild !== anchor) {
+      fallback.selectNodeContents(editor.firstChild);
+      fallback.collapse(false);
+    } else if (editor.firstChild) {
+      fallback.setStart(editor.firstChild, 0);
+      fallback.collapse(true);
+    } else {
+      fallback.selectNodeContents(editor);
+      fallback.collapse(true);
+    }
+    sel.removeAllRanges();
+    sel.addRange(fallback);
+    savedEditorRangeRef.current = fallback.cloneRange();
+    return { editor, doc, sel, range: fallback };
+  };
+
   const execFormat = (cmd: string, value?: string) => {
-    editorRef.current?.focus();
-    document.execCommand(cmd, false, value);
+    const ctx = restoreOrCreateEditorRange();
+    if (!ctx) return;
+
+    let executed = false;
+    try {
+      executed = ctx.doc.execCommand(cmd, false, value);
+    } catch {
+      executed = false;
+    }
+
+    if (cmd === 'insertUnorderedList' || cmd === 'insertOrderedList') {
+      const targetTag = cmd === 'insertUnorderedList' ? 'UL' : 'OL';
+      let isInList = false;
+      let node: Node | null = ctx.sel.anchorNode;
+      while (node && node !== ctx.editor) {
+        if (node.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).tagName === targetTag) {
+          isInList = true;
+          break;
+        }
+        node = node.parentNode;
+      }
+
+      if (!isInList) {
+        const listEl = ctx.doc.createElement(targetTag.toLowerCase());
+        const liEl = ctx.doc.createElement('li');
+        if (!ctx.range.collapsed) {
+          liEl.appendChild(ctx.range.extractContents());
+        } else {
+          liEl.appendChild(ctx.doc.createElement('br'));
+        }
+        listEl.appendChild(liEl);
+        ctx.range.insertNode(listEl);
+
+        const nextRange = ctx.doc.createRange();
+        nextRange.selectNodeContents(liEl);
+        nextRange.collapse(liEl.firstChild?.nodeName === 'BR');
+        ctx.sel.removeAllRanges();
+        ctx.sel.addRange(nextRange);
+      } else if (!executed) {
+        // already in list
+      }
+    }
+
+    if (ctx.sel.rangeCount > 0) {
+      savedEditorRangeRef.current = ctx.sel.getRangeAt(0).cloneRange();
+    }
+    syncActiveFormats();
+    setBodyVersion((v) => v + 1);
+  };
+
+  const applyFontFamily = (fontValue: string) => {
+    const ctx = restoreOrCreateEditorRange();
+    if (!ctx) return;
+
+    if (ctx.range.collapsed) {
+      const span = ctx.doc.createElement('span');
+      span.style.fontFamily = fontValue || 'inherit';
+      const zwsp = ctx.doc.createTextNode('\u200B');
+      span.appendChild(zwsp);
+      ctx.range.insertNode(span);
+      const nextRange = ctx.doc.createRange();
+      nextRange.setStart(zwsp, 1);
+      nextRange.collapse(true);
+      ctx.sel.removeAllRanges();
+      ctx.sel.addRange(nextRange);
+      savedEditorRangeRef.current = nextRange.cloneRange();
+    } else {
+      ctx.doc.execCommand('styleWithCSS', false, 'false');
+      ctx.doc.execCommand('fontName', false, '__ZENO_FONT__');
+      ctx.editor.querySelectorAll('font[face="__ZENO_FONT__"]').forEach((fontEl) => {
+        const span = ctx.doc.createElement('span');
+        if (fontValue) {
+          span.style.fontFamily = fontValue;
+        }
+        while (fontEl.firstChild) {
+          span.appendChild(fontEl.firstChild);
+        }
+        fontEl.replaceWith(span);
+      });
+      ctx.editor.querySelectorAll<HTMLElement>('[style*="__ZENO_FONT__"]').forEach((styledEl) => {
+        styledEl.style.fontFamily = fontValue || '';
+      });
+      if (ctx.sel.rangeCount > 0) {
+        savedEditorRangeRef.current = ctx.sel.getRangeAt(0).cloneRange();
+      }
+    }
+    setActiveFormats((prev) => ({ ...prev, fontFamily: fontValue }));
+    setBodyVersion((v) => v + 1);
+  };
+
+  const applyFontSize = (sizePx: string) => {
+    const ctx = restoreOrCreateEditorRange();
+    if (!ctx) return;
+
+    if (ctx.range.collapsed) {
+      const span = ctx.doc.createElement('span');
+      span.style.fontSize = sizePx;
+      const zwsp = ctx.doc.createTextNode('\u200B');
+      span.appendChild(zwsp);
+      ctx.range.insertNode(span);
+      const nextRange = ctx.doc.createRange();
+      nextRange.setStart(zwsp, 1);
+      nextRange.collapse(true);
+      ctx.sel.removeAllRanges();
+      ctx.sel.addRange(nextRange);
+      savedEditorRangeRef.current = nextRange.cloneRange();
+    } else {
+      ctx.doc.execCommand('styleWithCSS', false, 'false');
+      ctx.doc.execCommand('fontSize', false, '7');
+      ctx.editor.querySelectorAll('font[size="7"]').forEach((fontEl) => {
+        const span = ctx.doc.createElement('span');
+        span.style.fontSize = sizePx;
+        while (fontEl.firstChild) {
+          span.appendChild(fontEl.firstChild);
+        }
+        fontEl.replaceWith(span);
+      });
+      if (ctx.sel.rangeCount > 0) {
+        savedEditorRangeRef.current = ctx.sel.getRangeAt(0).cloneRange();
+      }
+    }
+    setActiveFormats((prev) => ({ ...prev, fontSize: sizePx }));
     setBodyVersion((v) => v + 1);
   };
 
   const handleInsertLink = () => {
-    const url = window.prompt('Inserisci URL di destinazione (es. https://...):');
+    const ownerWin = editorRef.current?.ownerDocument.defaultView || window;
+    const url = ownerWin.prompt('Inserisci URL di destinazione (es. https://...):');
     if (url && /^https?:\/\//i.test(url)) {
       execFormat('createLink', url);
     }
@@ -783,7 +1077,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     img.style.margin = '8px 0';
     img.style.display = 'block';
 
-    const sel = window.getSelection();
+    const doc = editorRef.current.ownerDocument;
+    const win = doc.defaultView || window;
+    const sel = win.getSelection();
     if (
       sel &&
       sel.rangeCount > 0 &&
@@ -1045,6 +1341,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             initialAttachments: payload.attachments,
             draftId: activeDraftIdRef.current,
             initialFollowUpDays: followUpEnabled ? followUpDays : undefined,
+            requestReadReceipt,
           },
         });
         onClose();
@@ -1273,7 +1570,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   // Draggable Header Mouse Handler
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isMobile || isExpanded || isMinimized) return;
+    if (inExternalWindow || isMobile || isExpanded || isMinimized) return;
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
 
@@ -1362,7 +1659,33 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const dockRightPx = 16 + dockIndex * (DOCK_WIDTH + DOCK_GAP);
 
-  const windowInlineStyle: React.CSSProperties = isMobile
+  const inExternalWindow = Boolean(externalPipWindow && !externalPipWindow.closed);
+
+  const handleToggleExternalWindow = async () => {
+    if (externalPipWindow && !externalPipWindow.closed) {
+      externalPipWindow.close();
+      setExternalPipWindow(null);
+      return;
+    }
+    const win = await openExternalMonitorWindow({
+      title: `${modalTitle}${subject.trim() ? ` · ${subject.trim()}` : ''} — Zeno Mail`,
+      width: Math.max(760, windowSize.w),
+      height: Math.max(640, windowSize.h),
+      onError: (msg) => onNotify(msg, 'error'),
+    });
+    if (win) {
+      setIsExpanded(false);
+      setMinimizedState(false);
+      setExternalPipWindow(win);
+    }
+  };
+
+  const windowInlineStyle: React.CSSProperties = inExternalWindow
+    ? {
+        width: '100%',
+        height: '100%',
+      }
+    : isMobile
     ? isMinimized
       ? {
           bottom: 'calc(64px + env(safe-area-inset-bottom, 0px))',
@@ -1451,9 +1774,14 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   };
 
   return (
-    <div
-      style={windowInlineStyle}
-      onMouseDown={() => onFocus?.()}
+    <ExternalMonitorPortal
+      pipWindow={externalPipWindow}
+      title={`${modalTitle}${subject.trim() ? ` · ${subject.trim()}` : ''} — Zeno Mail`}
+      onClosed={() => setExternalPipWindow(null)}
+    >
+      <div
+        style={windowInlineStyle}
+        onMouseDown={() => onFocus?.()}
       onDragEnter={(e) => {
         const types = e.dataTransfer?.types;
         if (types?.includes(ZENO_DRIVE_MIME)) {
@@ -1507,14 +1835,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           await handleDroppedFilesWithZone(dropped, zone);
         }
       }}
-      className={`fixed flex flex-col overflow-hidden border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
-        isMobile
-          ? isMinimized
-            ? 'rounded-xl'
-            : 'pt-safe pb-safe rounded-none border-0'
-          : isMinimized
-          ? 'rounded-t-xl border-b-0'
-          : 'rounded-xl'
+      className={`${
+        inExternalWindow
+          ? 'relative flex h-full w-full flex-col overflow-hidden bg-white dark:bg-slate-900'
+          : `fixed flex flex-col overflow-hidden border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
+              isMobile
+                ? isMinimized
+                  ? 'rounded-xl'
+                  : 'pt-safe pb-safe rounded-none border-0'
+                : isMinimized
+                ? 'rounded-t-xl border-b-0'
+                : 'rounded-xl'
+            }`
       } ${isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''} ${
         isMinimized && dragOverType !== 'none'
           ? 'ring-2 ring-[#0F6CBD] dark:ring-[#479EF5]'
@@ -1652,7 +1984,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {!isMobile && !isExpanded && !isMinimized && windowPos && (
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => void handleToggleExternalWindow()}
+              className={`rounded p-1.5 transition-colors ${
+                inExternalWindow
+                  ? 'bg-white/25 text-white'
+                  : 'text-white/85 hover:bg-white/15 hover:text-white'
+              }`}
+              title={
+                inExternalWindow
+                  ? 'Riporta la finestra dentro Zeno Mail'
+                  : 'Apri in finestra esterna spostabile su altro monitor'
+              }
+            >
+              <MonitorUp className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {!inExternalWindow && !isMobile && !isExpanded && !isMinimized && windowPos && (
             <button
               type="button"
               onClick={resetWindowPosition}
@@ -1662,23 +2012,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              if (isMinimized) {
-                setMinimizedState(false);
-                onFocus?.();
-              } else {
-                setIsExpanded(false);
-                setMinimizedState(true);
-              }
-            }}
-            className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
-            title={isMinimized ? 'Ripristina finestra' : 'Riduci al dock in basso'}
-          >
-            <Minus className="h-4 w-4" />
-          </button>
-          {!isMobile && !isMinimized && (
+          {!inExternalWindow && (
+            <button
+              type="button"
+              onClick={() => {
+                if (isMinimized) {
+                  setMinimizedState(false);
+                  onFocus?.();
+                } else {
+                  setIsExpanded(false);
+                  setMinimizedState(true);
+                }
+              }}
+              className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
+              title={isMinimized ? 'Ripristina finestra' : 'Riduci al dock in basso'}
+            >
+              <Minus className="h-4 w-4" />
+            </button>
+          )}
+          {!inExternalWindow && !isMobile && !isMinimized && (
             <button
               type="button"
               onClick={() => {
@@ -1814,6 +2166,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 {followUpEnabled ? `Follow-up (${followUpDays}g)` : 'Follow-up'}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setRequestReadReceipt((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                requestReadReceipt
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-800 dark:border-emerald-500/70 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title="Richiedi conferma di lettura (Disposition-Notification-To) al destinatario"
+            >
+              <MailCheck
+                className={`h-3.5 w-3.5 ${
+                  requestReadReceipt ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-300'
+                }`}
+              />
+              <span className="hidden md:inline">
+                {requestReadReceipt ? 'Notifica lettura: Sì' : 'Notifica lettura'}
+              </span>
+            </button>
             <input
               ref={fileInputRef}
               type="file"
@@ -1831,10 +2202,47 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             />
           </div>
 
-          {/* Rich formatting + Inline image + Discard Draft */}
-          <div className="flex items-center gap-1">
+          {/* Rich formatting (Font Family, Font Size, Bold/Italic/Underline, Lists, Link, Emoji) + Discard */}
+          <div className="flex flex-wrap items-center gap-1">
+            <select
+              aria-label="Tipologia carattere"
+              title="Seleziona il tipo di carattere"
+              value={activeFormats.fontFamily}
+              onMouseDown={() => saveEditorSelection()}
+              onChange={(e) => applyFontFamily(e.target.value)}
+              className="h-7 max-w-[138px] rounded border border-slate-200 bg-white px-1.5 text-[11px] font-medium text-slate-700 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              {COMPOSE_FONT_OPTIONS.map((opt) => (
+                <option
+                  key={opt.label}
+                  value={opt.value}
+                  style={opt.value ? { fontFamily: opt.value } : undefined}
+                >
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Dimensione carattere"
+              title="Seleziona la dimensione del carattere"
+              value={activeFormats.fontSize}
+              onMouseDown={() => saveEditorSelection()}
+              onChange={(e) => applyFontSize(e.target.value)}
+              className="h-7 rounded border border-slate-200 bg-white px-1 text-[11px] font-medium text-slate-700 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              {COMPOSE_FONT_SIZES.map((sz) => (
+                <option key={sz} value={sz}>
+                  {sz}
+                </option>
+              ))}
+            </select>
+            <div className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" />
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={() => inlineImageInputRef.current?.click()}
               className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
               title="Inserisci immagine o screenshot nel corpo dell'email"
@@ -1843,38 +2251,90 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </button>
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={() => execFormat('bold')}
-              className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              className={`rounded p-1.5 transition-colors ${
+                activeFormats.bold
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
               title="Grassetto"
             >
               <Bold className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={() => execFormat('italic')}
-              className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              className={`rounded p-1.5 transition-colors ${
+                activeFormats.italic
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
               title="Corsivo"
             >
               <Italic className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={() => execFormat('underline')}
-              className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              className={`rounded p-1.5 transition-colors ${
+                activeFormats.underline
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
               title="Sottolineato"
             >
               <Underline className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={() => execFormat('insertUnorderedList')}
-              className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              className={`rounded p-1.5 transition-colors ${
+                activeFormats.ul
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
               title="Elenco puntato"
             >
               <List className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
+              onClick={() => execFormat('insertOrderedList')}
+              className={`rounded p-1.5 transition-colors ${
+                activeFormats.ol
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+              title="Elenco numerato"
+            >
+              <ListOrdered className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
               onClick={handleInsertLink}
               className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
               title="Inserisci collegamento"
@@ -2045,6 +2505,23 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               type="button"
               onClick={() => setFollowUpEnabled(false)}
               className="text-[11px] font-medium text-amber-800 hover:underline dark:text-amber-300"
+            >
+              Disattiva
+            </button>
+          </div>
+        )}
+
+        {/* Read Receipt Confirmation Strip */}
+        {requestReadReceipt && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/80 px-4 py-1.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <MailCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              Richiesta conferma di lettura attiva (verrà inviata a {userEmail || 'questo account'}).
+            </span>
+            <button
+              type="button"
+              onClick={() => setRequestReadReceipt(false)}
+              className="text-[11px] font-medium text-emerald-800 hover:underline dark:text-emerald-300"
             >
               Disattiva
             </button>
@@ -2512,7 +2989,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               setBodyVersion((v) => v + 1);
             }}
             onPaste={handleEditorPaste}
-            className="min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
+            className="zeno-compose-editor min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
           />
           {attachments.length === 0 && (
             <p className="pointer-events-none mt-4 text-[11px] text-slate-400">
@@ -2522,7 +2999,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
 
         {/* Bottom-right resize handle */}
-        {!isMobile && !isExpanded && (
+        {!inExternalWindow && !isMobile && !isExpanded && (
           <div
             onMouseDown={handleResizeMouseDown}
             title="Trascina per ridimensionare la finestra"
@@ -2535,5 +3012,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         )}
       </div>
     </div>
+    </ExternalMonitorPortal>
   );
 };

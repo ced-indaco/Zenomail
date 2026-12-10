@@ -59,6 +59,8 @@ export interface ParsedMessage {
   precedence?: string;
   xGoogleGroupId?: string;
   deliveredTo?: string;
+  dispositionNotificationTo?: string;
+  returnReceiptTo?: string;
   icsParts?: string[];
 }
 
@@ -590,6 +592,8 @@ export function parseGmailMessage(
     precedence: headers['precedence'] || '',
     xGoogleGroupId: headers['x-google-group-id'] || '',
     deliveredTo: headers['delivered-to'] || '',
+    dispositionNotificationTo: headers['disposition-notification-to'] || '',
+    returnReceiptTo: headers['return-receipt-to'] || '',
     icsParts: acc.icsParts.length > 0 ? acc.icsParts : undefined,
   };
 }
@@ -1014,7 +1018,7 @@ export async function listThreads(
   }
 
   const metadataHeadersQuery =
-    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To&metadataHeaders=Disposition-Notification-To&metadataHeaders=Return-Receipt-To';
 
   const metaById = new Map<string, BatchThreadMeta>();
   try {
@@ -1281,7 +1285,7 @@ export async function listMessages(
   }
 
   const metadataHeadersQuery =
-    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To';
+    '&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Id&metadataHeaders=List-Post&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=X-Google-Group-Id&metadataHeaders=Delivered-To&metadataHeaders=Disposition-Notification-To&metadataHeaders=Return-Receipt-To';
 
   const metaById = new Map<string, RawGmailMessage>();
   try {
@@ -1474,6 +1478,8 @@ export interface ComposePayload {
   inReplyTo?: string;
   references?: string;
   attachments?: OutgoingAttachment[];
+  dispositionNotificationTo?: string;
+  autoSubmitted?: string;
 }
 
 interface InlineCidImage {
@@ -1524,6 +1530,14 @@ function buildMimeMessage(payload: ComposePayload): string {
   lines.push(`Subject: ${encodeUtf8Header(payload.subject || '(Nessun oggetto)')}`);
   if (payload.inReplyTo) lines.push(`In-Reply-To: ${payload.inReplyTo}`);
   if (payload.references) lines.push(`References: ${payload.references}`);
+  if (payload.dispositionNotificationTo && payload.dispositionNotificationTo.trim()) {
+    const receiptAddr = payload.dispositionNotificationTo.trim();
+    lines.push(`Disposition-Notification-To: ${receiptAddr}`);
+    lines.push(`Return-Receipt-To: ${receiptAddr}`);
+  }
+  if (payload.autoSubmitted && payload.autoSubmitted.trim()) {
+    lines.push(`Auto-Submitted: ${payload.autoSubmitted.trim()}`);
+  }
 
   const { htmlWithCids, inlineImages } = extractInlineCidImages(payload.htmlBody || '');
   const hasAttachments = Boolean(payload.attachments && payload.attachments.length > 0);
@@ -1623,6 +1637,71 @@ export async function sendEmail(
       raw,
       ...(payload.threadId ? { threadId: payload.threadId } : {}),
     }),
+  });
+}
+
+function escapeReceiptHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export async function sendReadReceiptConfirmation(
+  token: string,
+  params: {
+    to: string;
+    originalSubject: string;
+    originalInternalDate?: number;
+    originalMessageId?: string;
+    threadId?: string;
+    readerEmail?: string;
+    readerName?: string;
+  }
+): Promise<{ id: string; threadId?: string }> {
+  const readAt = new Date().toLocaleString('it-IT', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const sentAt = params.originalInternalDate
+    ? new Date(params.originalInternalDate).toLocaleString('it-IT', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '';
+  const readerLabel = params.readerName
+    ? `${params.readerName}${params.readerEmail ? ` <${params.readerEmail}>` : ''}`
+    : params.readerEmail || 'Destinatario';
+  const subj = params.originalSubject?.trim() || '(Nessun oggetto)';
+
+  const htmlBody = `
+    <div style="font-family: Arial, Helvetica, sans-serif; color: #1e293b; font-size: 14px; line-height: 1.5;">
+      <p style="margin: 0 0 10px 0;"><strong>Conferma di lettura / Read Receipt</strong></p>
+      <p style="margin: 0 0 10px 0;">
+        Il messaggio seguente è stato visualizzato da <strong>${escapeReceiptHtml(readerLabel)}</strong> il <strong>${escapeReceiptHtml(readAt)}</strong>.
+      </p>
+      <div style="border-left: 3px solid #0F6CBD; padding-left: 12px; color: #475569; font-size: 13px;">
+        <div><strong>Oggetto:</strong> ${escapeReceiptHtml(subj)}</div>
+        ${sentAt ? `<div><strong>Inviato il:</strong> ${escapeReceiptHtml(sentAt)}</div>` : ''}
+      </div>
+    </div>
+  `.trim();
+
+  return sendEmail(token, {
+    to: params.to,
+    subject: `Letto: ${subj}`,
+    htmlBody,
+    threadId: params.threadId,
+    inReplyTo: params.originalMessageId || undefined,
+    references: params.originalMessageId || undefined,
+    autoSubmitted: 'auto-replied',
   });
 }
 

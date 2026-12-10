@@ -259,7 +259,7 @@ export default function App() {
       zOrder: number;
     }[]
   >([]);
-  const composeZCounterRef = useRef(45);
+  const composeZCounterRef = useRef(110);
   const [draftEventFromMail, setDraftEventFromMail] = useState<{
     summary: string;
     description: string;
@@ -3291,7 +3291,7 @@ export default function App() {
               }}
               onFocus={() => {
                 setComposeSessions((prev) => {
-                  const maxZ = Math.max(...prev.map((s) => s.zOrder), 45);
+                  const maxZ = Math.max(...prev.map((s) => s.zOrder), 110);
                   const target = prev.find((s) => s.id === session.id);
                   if (!target || target.zOrder === maxZ) return prev;
                   composeZCounterRef.current = Math.max(composeZCounterRef.current + 1, maxZ + 1);
@@ -3356,7 +3356,7 @@ export default function App() {
       {/* Mid-session Google OAuth 1-Click Renewal Modal (keeps open work intact up to 150 min) */}
       {sessionRefreshNeeded && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[230] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
         >
@@ -3465,7 +3465,7 @@ export default function App() {
       {/* Mobile "Altro" Workspace App Launcher Sheet */}
       {isMobile && mobileMoreOpen && (
         <div
-          className="fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
+          className="fixed inset-0 z-[220] flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
           onClick={(e) => {
             if (e.target === e.currentTarget) setMobileMoreOpen(false);
           }}
@@ -3569,7 +3569,7 @@ export default function App() {
       {/* Mobile Themes & Fonts Sheet */}
       {isMobile && mobileThemeModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
+          className="fixed inset-0 z-[220] flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs"
           onClick={(e) => {
             if (e.target === e.currentTarget) setMobileThemeModalOpen(false);
           }}
@@ -3677,7 +3677,7 @@ export default function App() {
       {pendingSend && (
         <div
           role="alert"
-          className={`fixed z-50 flex items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs text-white shadow-2xl dark:border-slate-600 ${
+          className={`fixed z-[240] flex items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs text-white shadow-2xl dark:border-slate-600 ${
             isMobile
               ? 'bottom-20 left-4 right-4 justify-between'
               : 'bottom-6 left-1/2 -translate-x-1/2'
@@ -3779,7 +3779,7 @@ export default function App() {
       {/* Toast Notification */}
       {toast && (
         <div
-          className={`fixed z-[70] rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
+          className={`fixed z-[250] rounded-lg px-4 py-2.5 text-xs font-semibold text-white shadow-lg ${
             isMobile ? 'bottom-20 left-4 right-4 text-center' : 'bottom-4 right-4'
           } ${toast.type === 'error' ? 'bg-red-600' : 'bg-slate-900 dark:bg-[#0F6CBD]'}`}
         >
