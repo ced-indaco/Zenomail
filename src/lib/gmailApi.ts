@@ -987,6 +987,33 @@ async function batchGetThreadsMetadata(
   return results;
 }
 
+export function compareThreadsNewestFirst(a: ThreadSummary, b: ThreadSummary): number {
+  const diff = (b.lastMessage?.internalDate || 0) - (a.lastMessage?.internalDate || 0);
+  if (diff !== 0) return diff;
+  return Number(b.historyId || 0) - Number(a.historyId || 0);
+}
+
+export function sortThreadsNewestFirst(threads: ThreadSummary[]): ThreadSummary[] {
+  const byId = new Map<string, ThreadSummary>();
+  for (const t of threads) {
+    if (!t?.id) continue;
+    const prev = byId.get(t.id);
+    if (!prev) {
+      byId.set(t.id, t);
+      continue;
+    }
+    const prevTs = prev.lastMessage?.internalDate || 0;
+    const nextTs = t.lastMessage?.internalDate || 0;
+    if (
+      nextTs > prevTs ||
+      (nextTs === prevTs && (t.messageCount || 0) >= (prev.messageCount || 0))
+    ) {
+      byId.set(t.id, t);
+    }
+  }
+  return Array.from(byId.values()).sort(compareThreadsNewestFirst);
+}
+
 export async function listThreads(
   token: string,
   options: ListThreadsOptions = {}
@@ -1057,6 +1084,10 @@ export async function listThreads(
     });
   }
 
+  const viewingTrash =
+    Boolean(options.labelIds?.includes('TRASH')) ||
+    /\bin:trash\b/i.test(options.q || '');
+
   let latestHistoryId: string | undefined;
   const threads: ThreadSummary[] = [];
 
@@ -1068,25 +1099,37 @@ export async function listThreads(
       .map((m) => parseGmailMessage(m, { metadataOnly: true }))
       .sort((a, b) => a.internalDate - b.internalDate);
     if (parsedMsgs.length === 0) continue;
-    const lastMessage = parsedMsgs[parsedMsgs.length - 1];
+
+    const nonTrashedMsgs = viewingTrash
+      ? parsedMsgs
+      : parsedMsgs.filter((m) => !(m.labelIds || []).includes('TRASH'));
+    const effectiveMsgs = nonTrashedMsgs.length > 0 ? nonTrashedMsgs : parsedMsgs;
+    const effectiveIds = new Set(effectiveMsgs.map((m) => m.id));
+    const effectiveRawMsgs = rawMsgs.filter((m) => effectiveIds.has(m.id));
+    const lastMessage = effectiveMsgs[effectiveMsgs.length - 1];
+
     const hid = meta.historyId || t.historyId;
     if (hid && (!latestHistoryId || Number(hid) > Number(latestHistoryId))) {
       latestHistoryId = hid;
     }
     threads.push({
       id: meta.id,
-      snippet: decodeHtmlEntities(t.snippet || lastMessage.snippet),
+      snippet: decodeHtmlEntities(lastMessage.snippet || t.snippet),
       historyId: hid,
-      labelIds: Array.from(new Set(parsedMsgs.flatMap((m) => m.labelIds || []))),
+      labelIds: Array.from(new Set(effectiveMsgs.flatMap((m) => m.labelIds || []))),
       messages: [],
       lastMessage,
-      messageToList: parsedMsgs.map((m) => ({ fromEmail: m.fromEmail, to: m.to })),
-      isUnread: parsedMsgs.some((m) => m.isUnread),
-      isStarred: parsedMsgs.some((m) => m.isStarred),
-      hasAttachments: rawMsgs.some((m) => hasNonInlineAttachmentInPart(m.payload)),
-      messageCount: parsedMsgs.length,
+      messageToList: effectiveMsgs.map((m) => ({ fromEmail: m.fromEmail, to: m.to })),
+      isUnread: effectiveMsgs.some((m) => m.isUnread),
+      isStarred: effectiveMsgs.some((m) => m.isStarred),
+      hasAttachments: (effectiveRawMsgs.length > 0 ? effectiveRawMsgs : rawMsgs).some((m) =>
+        hasNonInlineAttachmentInPart(m.payload)
+      ),
+      messageCount: effectiveMsgs.length,
     });
   }
+
+  threads.sort(compareThreadsNewestFirst);
 
   return {
     threads,
@@ -1347,6 +1390,8 @@ export async function listMessages(
       messageCount: 1,
     });
   }
+
+  items.sort(compareThreadsNewestFirst);
 
   return {
     threads: items,

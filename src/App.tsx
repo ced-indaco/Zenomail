@@ -75,6 +75,7 @@ import {
   deleteDraft,
   detectActiveVacationStatus,
   getInboxStatus,
+  getMailboxHistoryId,
   getVacationSettings,
   listThreads,
   modifyThreadLabels,
@@ -335,6 +336,7 @@ export default function App() {
   pendingSendRef.current = pendingSend;
   const prevUnreadCountRef = useRef<number | null>(null);
   const prevInboxTotalRef = useRef<number | null>(null);
+  const prevInboxHistoryIdRef = useRef<string | null>(null);
   const lastFocusPollAtRef = useRef<number>(0);
   const drivePrefsFileIdRef = useRef<string | null>(null);
   const loadedEmailRef = useRef<string>('');
@@ -852,17 +854,28 @@ export default function App() {
   const pollInboxUnread = useCallback(async () => {
     if (!token || needsAuth) return;
     try {
-      const { unreadCount: nextCount, totalCount: nextTotal } = await getInboxStatus(token);
+      const [{ unreadCount: nextCount, totalCount: nextTotal }, nextHistoryId] = await Promise.all([
+        getInboxStatus(token),
+        getMailboxHistoryId(token).catch(() => undefined),
+      ]);
       setUnreadCount(nextCount);
 
       const prevCount = prevUnreadCountRef.current;
       const prevTotal = prevInboxTotalRef.current;
+      const prevHistoryId = prevInboxHistoryIdRef.current;
       prevUnreadCountRef.current = nextCount;
       prevInboxTotalRef.current = nextTotal;
+      if (nextHistoryId) {
+        prevInboxHistoryIdRef.current = nextHistoryId;
+      }
 
+      const historyChanged = Boolean(
+        prevHistoryId !== null && nextHistoryId && nextHistoryId !== prevHistoryId
+      );
       if (
         (prevCount !== null && nextCount !== prevCount) ||
-        (prevTotal !== null && nextTotal !== prevTotal)
+        (prevTotal !== null && nextTotal !== prevTotal) ||
+        historyChanged
       ) {
         setAutoMailSyncTick((n) => n + 1);
       }
@@ -995,6 +1008,7 @@ export default function App() {
       if (!token || needsAuth) {
         prevUnreadCountRef.current = null;
         prevInboxTotalRef.current = null;
+        prevInboxHistoryIdRef.current = null;
         setUnreadCount(0);
         setChatUnreadBySpace({});
         chatLastSeenMsgRef.current = {};
@@ -1009,12 +1023,12 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void pollInboxUnread();
       }
-    }, 20_000);
+    }, 8_000);
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState !== 'visible') return;
       const now = Date.now();
-      if (now - lastFocusPollAtRef.current < 5000) return;
+      if (now - lastFocusPollAtRef.current < 2000) return;
       lastFocusPollAtRef.current = now;
       void pollInboxUnread();
     };
@@ -1553,6 +1567,7 @@ export default function App() {
         drivePrefsFileIdRef.current = null;
         prevUnreadCountRef.current = null;
         prevInboxTotalRef.current = null;
+        prevInboxHistoryIdRef.current = null;
         chatLastSeenMsgRef.current = {};
         chatNotifiedMsgNamesRef.current.clear();
         chatUnavailableRef.current = false;

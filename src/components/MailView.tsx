@@ -73,6 +73,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  compareThreadsNewestFirst,
   createGmailFilter,
   createLabel,
   deleteDraft,
@@ -108,6 +109,7 @@ import {
   sendDraft,
   sendEmail,
   sendReadReceiptConfirmation,
+  sortThreadsNewestFirst,
   ThreadSummary,
   trashMessage,
   trashThread,
@@ -634,6 +636,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const suppressClickUntilRef = useRef<number>(0);
   const folderAbortRef = useRef<AbortController | null>(null);
   const silentSyncInFlightRef = useRef<boolean>(false);
+  const pendingForcedSilentSyncRef = useRef<boolean>(false);
   const lastSilentSyncAtRef = useRef<number>(0);
   const latestMailboxHistoryIdRef = useRef<string | undefined>(undefined);
   const allGroupsRef = useRef<DiscoveredGroup[]>([]);
@@ -987,6 +990,36 @@ export const MailView: React.FC<MailViewProps> = ({
     [patchThreadFlagsLocally]
   );
 
+  const upsertThreadSummaryInList = useCallback(
+    (full: ThreadSummary) => {
+      if (!full?.id || !full.lastMessage) return;
+      const summaryItem: ThreadSummary = {
+        ...full,
+        messages: [],
+      };
+      setThreads((prev) => {
+        if (!prev.some((t) => t.id === full.id)) return prev;
+        return sortThreadsNewestFirst(
+          prev.map((t) => (t.id === full.id ? summaryItem : t))
+        );
+      });
+      const cached = folderCacheRef.current.get(folderCacheKey);
+      if (cached && cached.threads.some((t) => t.id === full.id)) {
+        const nextThreads = sortThreadsNewestFirst(
+          cached.threads.map((t) => (t.id === full.id ? summaryItem : t))
+        );
+        const nextEntry = {
+          ...cached,
+          threads: nextThreads,
+          historyId: full.historyId || cached.historyId,
+        };
+        folderCacheRef.current.set(folderCacheKey, nextEntry);
+        void setCachedFolder(userEmail || 'default', folderCacheKey, nextEntry);
+      }
+    },
+    [folderCacheKey, userEmail]
+  );
+
   const pruneStaleThreadCache = useCallback(
     (summaries: ThreadSummary[]) => {
       for (const summary of summaries) {
@@ -1080,11 +1113,12 @@ export const MailView: React.FC<MailViewProps> = ({
         }
 
         if (cachedEntry) {
-          setThreads(cachedEntry.threads);
+          const sortedCached = sortThreadsNewestFirst(cachedEntry.threads);
+          setThreads(sortedCached);
           setNextPageToken(cachedEntry.nextPageToken);
           setLoadingList(false);
-          // Skip network if fresh in memory (< 30s)
-          if (Date.now() - cachedEntry.ts < 30_000) {
+          // Skip network only briefly (4s) unless forced
+          if (Date.now() - cachedEntry.ts < 4_000) {
             return;
           }
         } else {
@@ -1093,12 +1127,11 @@ export const MailView: React.FC<MailViewProps> = ({
       }
 
       try {
-        // Incremental history check for INBOX stale-while-revalidate
+        // Incremental history check for cached folders (stale-while-revalidate)
         if (
           !pageToken &&
           !forceNetwork &&
           cachedEntry?.historyId &&
-          activeFolder === 'INBOX' &&
           !searchQuery.trim()
         ) {
           const delta = await hasHistoryUpdatesSince(
@@ -1110,6 +1143,7 @@ export const MailView: React.FC<MailViewProps> = ({
           if (!delta.changed) {
             const refreshedEntry = {
               ...cachedEntry,
+              threads: sortThreadsNewestFirst(cachedEntry.threads),
               historyId: delta.latestHistoryId || cachedEntry.historyId,
               ts: Date.now(),
             };
@@ -1126,13 +1160,16 @@ export const MailView: React.FC<MailViewProps> = ({
           searchQuery
         );
 
-        const res = await (mailConversationView ? listThreads : listMessages)(token, {
-          labelIds,
-          q,
-          maxResults: activeFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
-          pageToken,
-          signal: controller.signal,
-        });
+        const [res, profileHid] = await Promise.all([
+          (mailConversationView ? listThreads : listMessages)(token, {
+            labelIds,
+            q,
+            maxResults: activeFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
+            pageToken,
+            signal: controller.signal,
+          }),
+          getMailboxHistoryId(token, controller.signal).catch(() => undefined),
+        ]);
 
         if (controller.signal.aborted) return;
 
@@ -1143,7 +1180,7 @@ export const MailView: React.FC<MailViewProps> = ({
           ])
         ).filter(Boolean);
 
-        const loadedThreads =
+        const filteredThreads =
           activeFolder === GROUP_ALL_ID
             ? res.threads.filter((t) =>
                 isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
@@ -1151,10 +1188,14 @@ export const MailView: React.FC<MailViewProps> = ({
             : activeFolder === SOLE_TO_ME_FOLDER_ID
             ? res.threads.filter((t) => isThreadSoleToMe(t, userEmail))
             : res.threads;
+        const loadedThreads = sortThreadsNewestFirst(filteredThreads);
 
         const mailboxHid =
-          res.latestHistoryId ||
-          (await getMailboxHistoryId(token, controller.signal).catch(() => undefined));
+          profileHid && res.latestHistoryId
+            ? Number(profileHid) >= Number(res.latestHistoryId)
+              ? profileHid
+              : res.latestHistoryId
+            : profileHid || res.latestHistoryId;
         if (mailboxHid) {
           latestMailboxHistoryIdRef.current = mailboxHid;
         }
@@ -1163,8 +1204,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
         if (pageToken) {
           setThreads((prev) => {
-            const existingIds = new Set(prev.map((p) => p.id));
-            const combined = [...prev, ...loadedThreads.filter((t) => !existingIds.has(t.id))];
+            const combined = sortThreadsNewestFirst([...prev, ...loadedThreads]);
             const nextEntry = {
               threads: combined,
               nextPageToken: res.nextPageToken,
@@ -1207,6 +1247,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     void setCachedThread(userEmail || 'default', full);
                   }
                   setActiveThread(full);
+                  upsertThreadSummaryInList(full);
                   setExpandedMessages((prev) => {
                     const next = { ...prev };
                     for (const m of full.messages) {
@@ -1253,13 +1294,20 @@ export const MailView: React.FC<MailViewProps> = ({
       pinnedGroupEmails,
       pruneStaleThreadCache,
       itemCacheKey,
+      upsertThreadSummaryInList,
     ]
   );
 
   const syncActiveFolderSilently = useCallback(
     async (forceCheck = false) => {
       if (!token) return;
-      if (loadingList || loadingMore || silentSyncInFlightRef.current) return;
+      if (loadingList || loadingMore) return;
+      if (silentSyncInFlightRef.current) {
+        if (forceCheck) {
+          pendingForcedSilentSyncRef.current = true;
+        }
+        return;
+      }
       if (
         activeFolder === SCHEDULED_FOLDER_ID ||
         activeFolder === SNOOZED_FOLDER_ID ||
@@ -1269,7 +1317,7 @@ export const MailView: React.FC<MailViewProps> = ({
       }
 
       const now = Date.now();
-      if (!forceCheck && now - lastSilentSyncAtRef.current < 4000) return;
+      if (!forceCheck && now - lastSilentSyncAtRef.current < 2500) return;
 
       const targetCacheKey = folderCacheKey;
       const targetFolder = activeFolder;
@@ -1306,11 +1354,14 @@ export const MailView: React.FC<MailViewProps> = ({
           searchQuery
         );
 
-        const res = await (mailConversationView ? listThreads : listMessages)(token, {
-          labelIds,
-          q,
-          maxResults: targetFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
-        });
+        const [res, profileHid] = await Promise.all([
+          (mailConversationView ? listThreads : listMessages)(token, {
+            labelIds,
+            q,
+            maxResults: targetFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
+          }),
+          getMailboxHistoryId(token).catch(() => undefined),
+        ]);
 
         const knownGroupEmails = Array.from(
           new Set([
@@ -1319,7 +1370,7 @@ export const MailView: React.FC<MailViewProps> = ({
           ])
         ).filter(Boolean);
 
-        const freshThreads =
+        const filteredFresh =
           targetFolder === GROUP_ALL_ID
             ? res.threads.filter((t) =>
                 isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
@@ -1327,11 +1378,20 @@ export const MailView: React.FC<MailViewProps> = ({
             : targetFolder === SOLE_TO_ME_FOLDER_ID
             ? res.threads.filter((t) => isThreadSoleToMe(t, userEmail))
             : res.threads;
+        const freshThreads = sortThreadsNewestFirst(filteredFresh);
 
+        const candidateHid =
+          res.latestHistoryId && nextHistoryId
+            ? Number(res.latestHistoryId) >= Number(nextHistoryId)
+              ? res.latestHistoryId
+              : nextHistoryId
+            : res.latestHistoryId || nextHistoryId;
         const finalHid =
-          res.latestHistoryId ||
-          nextHistoryId ||
-          (await getMailboxHistoryId(token).catch(() => undefined));
+          profileHid && candidateHid
+            ? Number(profileHid) >= Number(candidateHid)
+              ? profileHid
+              : candidateHid
+            : profileHid || candidateHid;
         if (finalHid) {
           latestMailboxHistoryIdRef.current = finalHid;
         }
@@ -1343,14 +1403,14 @@ export const MailView: React.FC<MailViewProps> = ({
           const freshIds = new Set(freshThreads.map((t) => t.id));
           const oldestFreshTs =
             freshThreads.length > 0
-              ? Math.min(...freshThreads.map((t) => t.lastMessage.internalDate))
+              ? Math.min(...freshThreads.map((t) => t.lastMessage?.internalDate || 0))
               : Infinity;
 
           setThreads((prev) => {
             const olderTail = prev.filter(
-              (t) => !freshIds.has(t.id) && t.lastMessage.internalDate < oldestFreshTs
+              (t) => !freshIds.has(t.id) && (t.lastMessage?.internalDate || 0) < oldestFreshTs
             );
-            const merged = [...freshThreads, ...olderTail];
+            const merged = sortThreadsNewestFirst([...freshThreads, ...olderTail]);
             const entry = {
               threads: merged,
               nextPageToken: res.nextPageToken,
@@ -1366,26 +1426,31 @@ export const MailView: React.FC<MailViewProps> = ({
             setNextPageToken(res.nextPageToken);
           }
 
-          // If currently opened thread received a new message or changed, refresh it silently
-          const openId = selectedThreadIdRef.current;
-          if (openId) {
+          // Refresh currently open thread / reader modal / detached popup if it received a new message
+          const openTargets = new Map<string, ThreadSummary>();
+          if (selectedThreadIdRef.current && activeThreadRef.current?.id === selectedThreadIdRef.current) {
+            openTargets.set(selectedThreadIdRef.current, activeThreadRef.current);
+          }
+          if (readerModalThread?.id) {
+            openTargets.set(readerModalThread.id, readerModalThread);
+          }
+          if (detachedPopupThread?.id) {
+            openTargets.set(detachedPopupThread.id, detachedPopupThread);
+          }
+
+          for (const [openId, currentOpen] of openTargets.entries()) {
             const updatedSummary = freshThreads.find((t) => t.id === openId);
-            const currentOpen = activeThreadRef.current;
-            if (
-              updatedSummary &&
-              (!currentOpen ||
-                currentOpen.id !== openId ||
-                !isCachedThreadFresh(currentOpen, updatedSummary))
-            ) {
+            if (updatedSummary && !isCachedThreadFresh(currentOpen, updatedSummary)) {
               try {
                 const full = mailConversationView
                   ? await getThread(token, openId)
                   : await getSingleMessageAsThread(token, openId);
+                threadCacheRef.current.set(itemCacheKey(openId), full);
+                if (mailConversationView) {
+                  void setCachedThread(userEmail || 'default', full);
+                }
+                upsertThreadSummaryInList(full);
                 if (selectedThreadIdRef.current === openId) {
-                  threadCacheRef.current.set(itemCacheKey(openId), full);
-                  if (mailConversationView) {
-                    void setCachedThread(userEmail || 'default', full);
-                  }
                   setActiveThread(full);
                   setExpandedMessages((prev) => {
                     const next = { ...prev };
@@ -1400,6 +1465,12 @@ export const MailView: React.FC<MailViewProps> = ({
                   if (unreadIds.length > 0) {
                     setHighlightedUnreadMsgIds(unreadIds);
                   }
+                }
+                if (readerModalThread?.id === openId) {
+                  setReaderModalThread(full);
+                }
+                if (detachedPopupThread?.id === openId) {
+                  setDetachedPopupThread(full);
                 }
               } catch {
                 // ignore background active thread refresh failure
@@ -1430,6 +1501,12 @@ export const MailView: React.FC<MailViewProps> = ({
         }
       } finally {
         silentSyncInFlightRef.current = false;
+        if (pendingForcedSilentSyncRef.current) {
+          pendingForcedSilentSyncRef.current = false;
+          window.setTimeout(() => {
+            void syncActiveFolderSilently(true);
+          }, 0);
+        }
       }
     },
     [
@@ -1445,9 +1522,12 @@ export const MailView: React.FC<MailViewProps> = ({
       loadingMore,
       nextPageToken,
       pinnedGroupEmails,
+      readerModalThread,
+      detachedPopupThread,
       pruneStaleThreadCache,
       buildFolderQueryParams,
       itemCacheKey,
+      upsertThreadSummaryInList,
       loadLabelsAndFolders,
       onAuthExpired,
     ]
@@ -1469,7 +1549,7 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, [loadFolderThreads, refreshTrigger]);
 
-  // Automatic background refresh triggered by App unread monitor, 20s polling, or tab focus
+  // Automatic background refresh triggered by App unread/history monitor, fast 5s history check, or tab focus
   useEffect(() => {
     if (autoMailSyncTick > 0) {
       void syncActiveFolderSilently(true);
@@ -1478,11 +1558,12 @@ export const MailView: React.FC<MailViewProps> = ({
 
   useEffect(() => {
     if (!token) return;
+    const pollMs = isActive ? 5_000 : 20_000;
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void syncActiveFolderSilently(false);
       }
-    }, 20_000);
+    }, pollMs);
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
@@ -1497,7 +1578,7 @@ export const MailView: React.FC<MailViewProps> = ({
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('focus', handleResume);
     };
-  }, [token, syncActiveFolderSilently]);
+  }, [token, isActive, syncActiveFolderSilently]);
 
   // Invalidate Bozze cache whenever Compose auto-saves or discards a draft
   useEffect(() => {
@@ -1795,9 +1876,10 @@ export const MailView: React.FC<MailViewProps> = ({
       if (mailConversationView) {
         void setCachedThread(userEmail || 'default', full);
       }
+      upsertThreadSummaryInList(full);
       return full;
     },
-    [itemCacheKey, mailConversationView, token, userEmail]
+    [itemCacheKey, mailConversationView, token, userEmail, upsertThreadSummaryInList]
   );
 
   const handleSelectThread = async (summary: ThreadSummary) => {
@@ -1956,6 +2038,7 @@ export const MailView: React.FC<MailViewProps> = ({
         if (mailConversationView) {
           void setCachedThread(userEmail || 'default', full);
         }
+        upsertThreadSummaryInList(full);
         if (!cachedFull || !isCachedThreadFresh(cachedFull, full)) {
           applyLoadedThread(full);
         }
@@ -2481,7 +2564,7 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const visibleThreads = useMemo(() => {
-    return threads.filter((t) => {
+    const filtered = threads.filter((t) => {
       if (filterMode === 'unread' && !t.isUnread) return false;
       if (filterMode === 'attachments' && !t.hasAttachments) return false;
       if (filterMode === 'sole_to_me' && !isThreadSoleToMe(t, userEmail)) return false;
@@ -2494,6 +2577,7 @@ export const MailView: React.FC<MailViewProps> = ({
       }
       return true;
     });
+    return [...filtered].sort(compareThreadsNewestFirst);
   }, [threads, filterMode, activeFolder, inboxTagFilterId, userEmail]);
 
   const targetThreadIds = useMemo(() => {
@@ -3788,10 +3872,15 @@ export const MailView: React.FC<MailViewProps> = ({
       const updated = await getThread(token, msg.threadId).catch(() => null);
       if (updated) {
         threadCacheRef.current.set(itemCacheKey(updated.id), updated);
+        if (mailConversationView) {
+          void setCachedThread(userEmail || 'default', updated);
+        }
+        upsertThreadSummaryInList(updated);
         if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
         if (readerModalThread?.id === updated.id) setReaderModalThread(updated);
         if (detachedPopupThread?.id === updated.id) setDetachedPopupThread(updated);
       }
+      void syncActiveFolderSilently(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
       else onNotify(err instanceof Error ? err.message : 'Invio risposta non riuscito.', 'error');
