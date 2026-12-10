@@ -44,10 +44,7 @@ export const db =
   configuredDatabaseId && configuredDatabaseId !== '(default)'
     ? getFirestore(app, configuredDatabaseId)
     : getFirestore(app);
-export const legacyNamedDb =
-  configuredDatabaseId === 'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813'
-    ? db
-    : getFirestore(app, 'ai-studio-zenomail-a936b36d-5487-42ba-8367-2fe1f2212813');
+export const legacyNamedDb = db;
 
 let isSigningIn = false;
 // In-memory access token cache (never stored in localStorage/sessionStorage)

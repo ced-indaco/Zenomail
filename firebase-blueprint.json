@@ -651,7 +651,7 @@
       "schema": {
         "$ref": "#/entities/ZenoTicket"
       },
-      "description": "IT Helpdesk tickets visible strictly to their requester and helpdesk@gruppoks.it operators."
+      "description": "IT Helpdesk tickets visible strictly to their requester, helpdesk@gruppoks.it operators, and the Helpdesk Admin (read-only oversight); updates/replies remain restricted to helpdesk@gruppoks.it operators."
     },
     "/zeno_tickets/{ticketId}/messages/{messageId}": {
       "schema": {

@@ -161,11 +161,12 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
   const [shareModalTarget, setShareModalTarget] = useState<ThreadSummary | null>(null);
 
   const commentInputRef = useRef<HTMLTextAreaElement>(null);
+  const commentsScrollRef = useRef<HTMLDivElement>(null);
   const commentsEndRef = useRef<HTMLDivElement>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   // Real-time subscription to shared threads
   useEffect(() => {
-    if (!cleanSelfEmail) return;
     setLoadingThreads(true);
     setThreadsError(null);
     const unsub = subscribeSharedThreads({
@@ -185,7 +186,7 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
       },
     });
     return () => unsub();
-  }, [cleanSelfEmail, isMobile]);
+  }, [cleanSelfEmail, userUid, isMobile, refreshTick]);
 
   // Honor external request to open a specific shared thread
   useEffect(() => {
@@ -228,7 +229,10 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
 
   useEffect(() => {
     if (comments.length > 0) {
-      commentsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      const el = commentsScrollRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
     }
   }, [comments.length, selectedId]);
 
@@ -506,9 +510,9 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
   const showDetailOnMobile = isMobile && Boolean(selectedThread);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
       {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <MessagesSquare className="h-5 w-5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -521,14 +525,26 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void openPickRecentEmailModal()}
-          className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0]"
-        >
-          <Plus className="h-4 w-4" />
-          Condividi email
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRefreshTick((n) => n + 1)}
+            disabled={loadingThreads}
+            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            title="Ricarica thread condivisi"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingThreads ? 'animate-spin' : ''}`} />
+            Aggiorna
+          </button>
+          <button
+            type="button"
+            onClick={() => void openPickRecentEmailModal()}
+            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0]"
+          >
+            <Plus className="h-4 w-4" />
+            Condividi email
+          </button>
+        </div>
       </div>
 
       {threadsError && (
@@ -903,7 +919,7 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
               </div>
 
               {/* Scrollable Split Body: Customer Email Snapshot + Private Team Comments */}
-              <div className="zeno-scroll flex-1 space-y-5 overflow-y-auto p-4">
+              <div ref={commentsScrollRef} className="zeno-scroll min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
                 {/* Customer Email Context Accordion */}
                 <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
                   <button
@@ -1133,7 +1149,9 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
                             : '@';
                           setCommentText(next);
                           setMentionQuery('');
-                          window.requestAnimationFrame(() => commentInputRef.current?.focus());
+                          window.requestAnimationFrame(() =>
+                            commentInputRef.current?.focus({ preventScroll: true })
+                          );
                         }}
                         className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                       >

@@ -358,6 +358,7 @@ export default function App() {
   const presenceMenuContainerRef = useRef<HTMLDivElement>(null);
   const profileMenuContainerRef = useRef<HTMLDivElement>(null);
   const themeMenuContainerRef = useRef<HTMLDivElement>(null);
+  const navScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!presenceMenuOpen && !profileMenuOpen && !themeMenuOpen) return;
@@ -492,13 +493,15 @@ export default function App() {
   useEffect(() => {
     const email = (user?.email || '').trim().toLowerCase();
     const uid = user?.uid || '';
-    if (!token || needsAuth || !email || !uid || !helpdeskRole.isOperator) {
+    const canViewAllTickets = helpdeskRole.isOperator || helpdeskRole.isHelpdeskAdmin;
+    if (!token || needsAuth || !email || !uid || !canViewAllTickets) {
       setSupportNewCount(0);
       return;
     }
 
     const unsub = subscribeTickets({
-      isOperator: true,
+      isOperator: helpdeskRole.isOperator,
+      canViewAll: true,
       userUid: uid,
       onUpdate: (tickets) => {
         setSupportNewCount(tickets.filter((t) => t.status === 'nuovo').length);
@@ -511,7 +514,19 @@ export default function App() {
     return () => {
       unsub();
     };
-  }, [token, needsAuth, user?.email, user?.uid, helpdeskRole.isOperator]);
+  }, [token, needsAuth, user?.email, user?.uid, helpdeskRole.isOperator, helpdeskRole.isHelpdeskAdmin]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.scrollTop = 0;
+      document.documentElement.scrollLeft = 0;
+      document.body.scrollTop = 0;
+      document.body.scrollLeft = 0;
+    }
+  }, [activeModule, needsAuth]);
 
   useEffect(() => {
     const email = (user?.email || '').trim().toLowerCase();
@@ -1838,9 +1853,7 @@ export default function App() {
 
   return (
     <div
-      className={`relative flex flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 ${
-        isMobile ? 'h-dvh-screen' : 'h-screen'
-      }`}
+      className="relative flex h-dvh-screen w-full flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100"
     >
       {preferences.customBackground?.mode !== 'none' && (
         <div id="zeno-wallpaper-layer" aria-hidden="true" />
@@ -2388,9 +2401,73 @@ export default function App() {
         {!isMobile && (
         <nav
           aria-label="Moduli Workspace"
-          className="relative z-20 flex w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
+          onWheel={(e) => {
+            const target = e.target as Element | null;
+            if (target?.closest('[data-zeno-theme-popover="true"]')) return;
+            const container = navScrollRef.current;
+            if (!container) return;
+            if (target && container.contains(target)) return;
+            if (e.deltaY !== 0) {
+              container.scrollTop += e.deltaY;
+            }
+          }}
+          onKeyDown={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('[data-zeno-theme-popover="true"]')) return;
+            const navEl = e.currentTarget;
+            const scrollEl = navScrollRef.current;
+            const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'];
+            if (!keys.includes(e.key)) return;
+            e.preventDefault();
+
+            if (e.key === 'PageDown' && scrollEl) {
+              scrollEl.scrollTop += Math.max(120, scrollEl.clientHeight * 0.7);
+              return;
+            }
+            if (e.key === 'PageUp' && scrollEl) {
+              scrollEl.scrollTop -= Math.max(120, scrollEl.clientHeight * 0.7);
+              return;
+            }
+
+            const allButtons = Array.from(
+              navEl.querySelectorAll<HTMLButtonElement>('button')
+            ).filter((btn) => !btn.closest('[data-zeno-theme-popover="true"]'));
+            if (allButtons.length === 0) return;
+
+            const currentIndex = target ? allButtons.indexOf(target as HTMLButtonElement) : -1;
+            let nextIndex = 0;
+            if (e.key === 'ArrowDown') {
+              nextIndex = currentIndex >= 0 ? Math.min(allButtons.length - 1, currentIndex + 1) : 0;
+            } else if (e.key === 'ArrowUp') {
+              nextIndex = currentIndex >= 0 ? Math.max(0, currentIndex - 1) : allButtons.length - 1;
+            } else if (e.key === 'Home') {
+              nextIndex = 0;
+            } else if (e.key === 'End') {
+              nextIndex = allButtons.length - 1;
+            }
+
+            const nextBtn = allButtons[nextIndex];
+            if (!nextBtn) return;
+            nextBtn.focus({ preventScroll: true });
+
+            if (scrollEl && scrollEl.contains(nextBtn)) {
+              const btnTop = nextBtn.offsetTop - scrollEl.offsetTop;
+              const btnBottom = btnTop + nextBtn.offsetHeight;
+              const viewTop = scrollEl.scrollTop;
+              const viewBottom = viewTop + scrollEl.clientHeight;
+              if (btnTop < viewTop) {
+                scrollEl.scrollTop = Math.max(0, btnTop - 6);
+              } else if (btnBottom > viewBottom) {
+                scrollEl.scrollTop = btnBottom - scrollEl.clientHeight + 6;
+              }
+            }
+          }}
+          className="relative z-20 flex min-h-0 w-24 shrink-0 flex-col justify-between border-r border-slate-200 bg-[#EEF2F6] px-2 py-2.5 dark:border-slate-800 dark:bg-slate-950 sm:w-[var(--zeno-nav-w)]"
         >
-          <div className="flex flex-col gap-1">
+          <div
+            ref={navScrollRef}
+            className="zeno-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden pr-0.5"
+          >
             {primaryNavItems.map((item) => {
               const active = activeModule === item.id;
               const badgeCount =
@@ -2512,7 +2589,7 @@ export default function App() {
 
           <div
             ref={themeMenuContainerRef}
-            className="relative flex flex-col gap-1 border-t border-slate-300/80 pt-2 dark:border-slate-800"
+            className="relative flex shrink-0 flex-col gap-1 border-t border-slate-300/80 pt-2 dark:border-slate-800"
           >
             <button
               type="button"
@@ -2535,7 +2612,10 @@ export default function App() {
             </button>
 
             {themeMenuOpen && (
-              <div className="absolute bottom-10 left-full z-50 ml-2 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+              <div
+                data-zeno-theme-popover="true"
+                className="absolute bottom-10 left-full z-50 ml-2 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
                 <div className="flex items-center border-b border-slate-200 bg-slate-50 p-1.5 dark:border-slate-800 dark:bg-slate-950">
                   <button
                     type="button"

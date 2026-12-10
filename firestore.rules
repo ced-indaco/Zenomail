@@ -50,11 +50,11 @@ service cloud.firestore {
     }
 
     function currentUserEmailHash() {
-      return hashing.sha256(currentUserEmailLower()).toHexString().lower();
+      return hashing.sha256(currentUserEmailLower().toUtf8()).toHexString().lower();
     }
 
     function userEmailParts() {
-      return request.auth.token.email.lower().split('@');
+      return currentUserEmailLower().split('@');
     }
 
     function userEmailDomain() {
@@ -728,13 +728,17 @@ service cloud.firestore {
         && (
           resource == null
           || isHelpdeskOperator()
+          || isHelpdeskAdmin()
           || existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
         );
 
       allow list: if isVerifiedUser()
         && (
           isHelpdeskOperator()
+          || isHelpdeskAdmin()
           || existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
         );
 
       // Any verified user across any Workspace domain can open a new ticket.
@@ -792,14 +796,18 @@ service cloud.firestore {
           && isValidDocId(messageId)
           && (
             isHelpdeskOperator()
+            || isHelpdeskAdmin()
             || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
           );
 
         allow list: if isVerifiedUser()
           && isValidDocId(ticketId)
           && (
             isHelpdeskOperator()
+            || isHelpdeskAdmin()
             || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
           );
 
         allow create: if isVerifiedUser()
@@ -840,12 +848,14 @@ service cloud.firestore {
         && (
           resource == null
           || existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
           || currentUserEmailHash() in existing().participantHashes
         );
 
       allow list: if isVerifiedUser()
         && (
           existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
           || currentUserEmailHash() in existing().participantHashes
         );
 
@@ -916,6 +926,7 @@ service cloud.firestore {
           && isValidDocId(commentId)
           && (
             get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerEmailHash == currentUserEmailHash()
             || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
           );
 
@@ -923,6 +934,7 @@ service cloud.firestore {
           && isValidDocId(threadId)
           && (
             get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerEmailHash == currentUserEmailHash()
             || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
           );
 

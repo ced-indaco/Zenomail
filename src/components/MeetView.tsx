@@ -90,15 +90,15 @@ export const MeetView: React.FC<MeetViewProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
-      <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center gap-2">
-          <Video className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-          <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]">
+      <div className="flex shrink-0 min-w-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 items-center gap-2">
+          <Video className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+          <span className="font-display truncate text-sm font-semibold text-slate-900 dark:text-white">
             Google Meet — Videoconferenze
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             disabled={creating}
@@ -120,17 +120,17 @@ export const MeetView: React.FC<MeetViewProps> = ({
         </div>
       </div>
 
-      <div className="zeno-scroll flex-1 overflow-y-auto p-6">
+      <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-4xl space-y-6">
           {/* Created Instant Meet Room */}
           {createdSpace && (
             <div className="rounded-xl border border-[#0F6CBD]/40 bg-white p-5 dark:border-[#479EF5]/40 dark:bg-slate-900">
               <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
+                <div className="min-w-0">
                   <p className="text-xs font-semibold uppercase tracking-wide text-[#0F6CBD] dark:text-[#479EF5]">
                     Stanza Google Meet pronta
                   </p>
-                  <p className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                  <p className="mt-1 break-all font-mono text-sm font-semibold text-slate-900 dark:text-white">
                     {createdSpace.meetingUri}
                   </p>
                   <p className="mt-0.5 text-xs text-slate-500">

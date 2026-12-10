@@ -21,6 +21,8 @@
   body,
   #root {
     height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
     font-family: var(--zeno-ui-font);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;

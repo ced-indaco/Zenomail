@@ -287,6 +287,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setLocalSidebarWidth(sidebarWidthPx);
   }, [sidebarWidthPx]);
 
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const prevMsgCountRef = useRef<number>(0);
   const composerInputRef = useRef<HTMLInputElement>(null);
@@ -303,7 +304,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const focusComposer = useCallback(() => {
     window.requestAnimationFrame(() => {
-      composerInputRef.current?.focus();
+      composerInputRef.current?.focus({ preventScroll: true });
     });
   }, []);
 
@@ -661,7 +662,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     if (messages.length !== prevMsgCountRef.current) {
       prevMsgCountRef.current = messages.length;
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      const el = messagesScrollRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
     }
   }, [messages]);
 
@@ -996,11 +1000,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]">
       {/* Header (hidden on mobile when actively inside a chat thread so thread gets full vertical room) */}
       {!(isMobile && mobileThreadOpen && activeSpace && !configError) && (
         <div
-          className={`flex items-center justify-between border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+          className={`flex shrink-0 min-w-0 items-center justify-between gap-2 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
             isMobile ? 'px-3 py-2' : 'px-4 py-2.5'
           }`}
         >
@@ -1109,8 +1113,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
               isMobile
                 ? mobileThreadOpen && activeSpace
                   ? 'hidden'
-                  : 'flex w-full flex-1 flex-col bg-white dark:bg-slate-900'
-                : 'flex shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+                  : 'flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden bg-white dark:bg-slate-900'
+                : 'flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
             }`}
           >
             <div className="border-b border-slate-200 p-3 dark:border-slate-800">
@@ -1399,13 +1403,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
           {/* Right Column: Active Chat Thread & Composer */}
           <div
-            className={`min-w-0 flex-1 flex-col ${
+            className={`min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
               isMobile && !(mobileThreadOpen && activeSpace) ? 'hidden' : 'flex'
             }`}
           >
             {activeSpace && (
               <div
-                className={`flex items-center justify-between gap-2 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+                className={`flex shrink-0 min-w-0 items-center justify-between gap-2 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
                   isMobile ? 'px-3 py-2.5' : 'px-5 py-3'
                 }`}
               >
@@ -1497,7 +1501,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             )}
 
-            <div className={`zeno-scroll flex-1 space-y-3 overflow-y-auto ${isMobile ? 'p-3' : 'p-5'}`}>
+            <div ref={messagesScrollRef} className={`zeno-scroll min-h-0 flex-1 space-y-3 overflow-y-auto ${isMobile ? 'p-3' : 'p-5'}`}>
               {!activeSpace ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <MessageSquare className="h-10 w-10 text-slate-300 dark:text-slate-700" />
@@ -1598,7 +1602,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             </span>
                           </div>
                           {(m.text || m.formattedText) && (
-                            <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">
+                            <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-relaxed">
                               {m.text || m.formattedText}
                             </p>
                           )}
@@ -1634,7 +1638,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             {activeSpace && (
               <div
-                className={`relative border-t border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+                className={`relative shrink-0 border-t border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
                   isMobile ? 'p-2' : 'p-3'
                 }`}
               >

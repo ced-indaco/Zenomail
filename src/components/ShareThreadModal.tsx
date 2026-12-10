@@ -160,8 +160,24 @@ export const ShareThreadModal: React.FC<ShareThreadModalProps> = ({
       });
       onShared(res.sharedThreadId, res.updatedExisting);
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Impossibile condividere il thread in Threads.';
+      let msg = 'Impossibile condividere il thread in Threads.';
+      if (err instanceof Error && err.message?.trim()) {
+        const raw = err.message.trim();
+        if (raw.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(raw) as { error?: string };
+            if (parsed?.error) {
+              msg = /permission|insufficient/i.test(parsed.error)
+                ? 'Permessi insufficienti su Firestore per creare il thread. Riprova tra un istante o verifica l’accesso Google.'
+                : String(parsed.error);
+            }
+          } catch {
+            msg = raw;
+          }
+        } else {
+          msg = raw;
+        }
+      }
       setErrorMsg(msg);
       onNotify(msg, 'error');
     } finally {

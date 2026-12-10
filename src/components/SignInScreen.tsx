@@ -31,7 +31,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
+    <div className="flex h-dvh-screen flex-col overflow-y-auto overflow-x-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
       <header className="flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
           <img

@@ -225,6 +225,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   >('idle');
   const [liveTranscript, setLiveTranscript] = useState('');
 
+  const listScrollRef = useRef<HTMLDivElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<GeminiMessage[]>(messages);
   const sessionSourcesRef = useRef<ZenoMailSource[]>(sessionSources);
@@ -243,7 +244,10 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
   }, [sessionSources]);
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = listScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
   }, [messages, loading, liveTranscript]);
 
   const stopSpeaking = useCallback(() => {
@@ -761,7 +765,7 @@ export const GeminiPanel: React.FC<GeminiPanelProps> = ({
       )}
 
       {/* Messages / Empty State */}
-      <div className="zeno-scroll flex-1 space-y-3 overflow-y-auto p-4">
+      <div ref={listScrollRef} className="zeno-scroll min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
         {messages.length === 0 ? (
           <div className="space-y-4">
             <div className="rounded-xl border border-sky-200/80 bg-sky-50/70 p-3.5 dark:border-sky-900/60 dark:bg-sky-950/30">

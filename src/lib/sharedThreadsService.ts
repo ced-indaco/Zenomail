@@ -3,6 +3,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -11,11 +12,11 @@ import {
   Timestamp,
   where,
   writeBatch,
-  type Firestore,
   type Unsubscribe,
   type WriteBatch,
 } from 'firebase/firestore';
-import { auth, db, legacyNamedDb } from './workspaceAuth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { auth, db } from './workspaceAuth';
 import {
   emailToPresenceId,
   handleFirestoreError,
@@ -84,13 +85,6 @@ export interface ZenoSharedThreadComment {
   createdAtMs: number;
 }
 
-let activeThreadsDb: Firestore = db;
-
-function getAlternateThreadsDb(current: Firestore): Firestore {
-  if (legacyNamedDb === db) return current;
-  return current === db ? legacyNamedDb : db;
-}
-
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -109,51 +103,17 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
   });
 }
 
-function isFallbackTriggerError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
-  const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
-  return (
-    code === 'permission-denied' ||
-    code === 'not-found' ||
-    code === 'unavailable' ||
-    code === 'failed-precondition' ||
-    code === 'deadline-exceeded' ||
-    code === 'aborted' ||
-    /missing or insufficient permissions|client is offline|not[- ]found|timeout|scadut|deadline-exceeded|unavailable|offline/i.test(
-      msg
-    )
-  );
-}
-
-async function commitBatchWithFallback(
-  buildBatch: (targetDb: Firestore) => WriteBatch,
+async function commitBatch(
+  buildBatch: () => WriteBatch,
   path: string
 ): Promise<void> {
-  const primary = activeThreadsDb;
-  const alternate = getAlternateThreadsDb(primary);
-
   try {
     await withTimeout(
-      buildBatch(primary).commit(),
-      7000,
+      buildBatch().commit(),
+      15000,
       'Salvataggio thread condiviso scaduto: verifica la connessione e riprova.'
     );
-    return;
   } catch (err) {
-    if (alternate !== primary && isFallbackTriggerError(err)) {
-      try {
-        await withTimeout(
-          buildBatch(alternate).commit(),
-          7000,
-          'Salvataggio thread condiviso scaduto.'
-        );
-        activeThreadsDb = alternate;
-        return;
-      } catch (altErr) {
-        handleFirestoreError(altErr, OperationType.WRITE, path);
-      }
-    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -420,7 +380,7 @@ export async function shareEmailThread(params: {
   }
 
   const docId = buildSharedThreadDocId(ownerEmailHash, params.thread.id);
-  const docRef = doc(activeThreadsDb, SHARED_THREADS_COLLECTION, docId);
+  const docRef = doc(db, SHARED_THREADS_COLLECTION, docId);
   const existingSnap = await getDoc(docRef).catch(() => null);
 
   const snapshots = buildEmailSnapshots(params.thread);
@@ -436,15 +396,20 @@ export async function shareEmailThread(params: {
   if (existingSnap?.exists()) {
     const existingData = mapSharedThreadDoc(existingSnap.id, existingSnap.data() as Record<string, unknown>);
     const mergedMap = new Map<string, SharedThreadParticipant>();
+    // Keep owner first so ownerEmailHash is always retained within MAX_PARTICIPANTS
+    mergedMap.set(ownerEmailHash, {
+      emailHash: ownerEmailHash,
+      email: actor.email,
+      displayName: ownerName,
+    });
     for (const p of existingData.participants) mergedMap.set(p.emailHash, p);
     for (const p of participants) mergedMap.set(p.emailHash, p);
     const mergedParticipants = Array.from(mergedMap.values()).slice(0, MAX_PARTICIPANTS);
     const mergedHashes = mergedParticipants.map((p) => p.emailHash);
-    const nextCommentCount = cleanComment ? existingData.commentCount + 1 : existingData.commentCount;
 
-    await commitBatchWithFallback((targetDb) => {
-      const batch = writeBatch(targetDb);
-      const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, docId);
+    await commitBatch(() => {
+      const batch = writeBatch(db);
+      const tRef = doc(db, SHARED_THREADS_COLLECTION, docId);
       batch.update(tRef, {
         subject,
         snippet,
@@ -454,14 +419,14 @@ export async function shareEmailThread(params: {
         status: 'aperto',
         lastCommentPreview: cleanComment
           ? cleanComment.replace(/\s+/g, ' ').slice(0, 300)
-          : existingData.lastCommentPreview,
-        lastCommentAuthor: cleanComment ? ownerName : existingData.lastCommentAuthor,
-        commentCount: nextCommentCount,
+          : existingData.lastCommentPreview.slice(0, 300),
+        lastCommentAuthor: cleanComment ? ownerName : existingData.lastCommentAuthor.slice(0, 120),
+        commentCount: cleanComment ? increment(1) : existingData.commentCount,
         updatedAt: serverTimestamp(),
       });
 
       if (cleanComment && commentId) {
-        const cRef = doc(targetDb, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
+        const cRef = doc(db, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
         batch.set(cRef, {
           id: commentId,
           threadDocId: docId,
@@ -481,9 +446,9 @@ export async function shareEmailThread(params: {
     return { sharedThreadId: docId, updatedExisting: true };
   }
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, docId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const tRef = doc(db, SHARED_THREADS_COLLECTION, docId);
 
     batch.set(tRef, {
       id: docId,
@@ -508,7 +473,7 @@ export async function shareEmailThread(params: {
     });
 
     if (cleanComment && commentId) {
-      const cRef = doc(targetDb, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
+      const cRef = doc(db, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
       batch.set(cRef, {
         id: commentId,
         threadDocId: docId,
@@ -549,15 +514,15 @@ export async function addSharedThreadComment(params: {
   const mentionHashes = extractMentionHashes(body, params.thread.participants);
   const preview = body.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
     batch.update(tRef, {
       lastCommentPreview: preview,
       lastCommentAuthor: authorName,
-      commentCount: params.thread.commentCount + 1,
+      commentCount: increment(1),
       updatedAt: serverTimestamp(),
     });
 
@@ -594,16 +559,16 @@ export async function updateSharedThreadStatus(params: {
       ? `${authorName} ha segnato la discussione come risolta`
       : `${authorName} ha riaperto la discussione`;
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
     batch.update(tRef, {
       status: params.nextStatus,
       lastCommentPreview: body.slice(0, 300),
       lastCommentAuthor: authorName,
-      commentCount: params.thread.commentCount + 1,
+      commentCount: increment(1),
       updatedAt: serverTimestamp(),
     });
 
@@ -659,17 +624,17 @@ export async function updateSharedThreadParticipants(params: {
     .join(', ');
   const body = clampText(`${actorName} ha aggiornato i partecipanti: ${namesSummary}`, 1000);
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
     batch.update(tRef, {
       participantHashes,
       participants,
       lastCommentPreview: body.slice(0, 300),
       lastCommentAuthor: actorName,
-      commentCount: params.thread.commentCount + 1,
+      commentCount: increment(1),
       updatedAt: serverTimestamp(),
     });
 
@@ -705,9 +670,9 @@ export async function refreshSharedThreadEmailSnapshots(params: {
     300
   );
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const tRef = doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
     batch.update(tRef, {
       snippet,
       emailSnapshots: snapshots,
@@ -724,17 +689,17 @@ export async function deleteSharedThread(thread: ZenoSharedThread): Promise<void
   }
   const safeThreadId = sanitizeDocId(thread.id);
   const commentsSnap = await getDocs(
-    query(collection(activeThreadsDb, SHARED_THREADS_COLLECTION, safeThreadId, 'comments'), limit(250))
+    query(collection(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments'), limit(250))
   ).catch(() => null);
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
     if (commentsSnap) {
       commentsSnap.docs.forEach((d) => {
-        batch.delete(doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', d.id));
+        batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', d.id));
       });
     }
-    batch.delete(doc(targetDb, SHARED_THREADS_COLLECTION, safeThreadId));
+    batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId));
     return batch;
   }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}`);
 }
@@ -744,70 +709,154 @@ export function subscribeSharedThreads(params: {
   onUpdate: (threads: ZenoSharedThread[]) => void;
   onError?: (err: unknown) => void;
 }): Unsubscribe {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified || !user.email) {
-    params.onUpdate([]);
-    return () => {};
-  }
-
   let disposed = false;
-  let activeUnsub: Unsubscribe | null = null;
+  let activeUnsubs: Unsubscribe[] = [];
+  let attachedKey = '';
 
-  const attach = (targetDb: Firestore, myHash: string, allowFallback: boolean) => {
-    if (disposed) return;
-    const q = query(
-      collection(targetDb, SHARED_THREADS_COLLECTION),
-      where('participantHashes', 'array-contains', myHash),
-      limit(100)
-    );
-    activeUnsub = onSnapshot(
-      q,
-      (snap) => {
-        if (disposed) return;
-        activeThreadsDb = targetDb;
-        const list = snap.docs
-          .map((d) => mapSharedThreadDoc(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        params.onUpdate(list);
-      },
-      (err) => {
-        if (disposed) return;
-        if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb = getAlternateThreadsDb(targetDb);
-          if (fallbackDb !== targetDb) {
-            if (activeUnsub) {
-              activeUnsub();
-              activeUnsub = null;
-            }
-            attach(fallbackDb, myHash, false);
-            return;
-          }
-        }
-        if (isFirestoreQuotaError(err)) {
-          params.onError?.(
-            new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
-          );
-          return;
-        }
-        if (params.onError) params.onError(err);
-        else handleFirestoreError(err, OperationType.LIST, SHARED_THREADS_COLLECTION);
-      }
-    );
+  const stopActive = () => {
+    activeUnsubs.forEach((u) => u());
+    activeUnsubs = [];
+    attachedKey = '';
   };
 
-  void (async () => {
-    const cleanEmail = normalizeEmailKey(params.userEmail || user.email || '');
-    const myHash = await emailToPresenceId(cleanEmail);
-    if (disposed || !myHash) return;
-    attach(activeThreadsDb, myHash, true);
-  })();
+  const attachForUser = async (user: User | null) => {
+    if (disposed) return;
+    if (!user || !user.emailVerified || !user.email) {
+      stopActive();
+      params.onUpdate([]);
+      return;
+    }
+
+    const authEmail = normalizeEmailKey(user.email);
+    const paramEmail = normalizeEmailKey(params.userEmail || authEmail);
+    const nextKey = `${user.uid}|${authEmail}|${paramEmail}`;
+    if (attachedKey === nextKey && activeUnsubs.length > 0) return;
+
+    stopActive();
+    attachedKey = nextKey;
+
+    const authHash = await emailToPresenceId(authEmail);
+    const paramHash =
+      paramEmail && paramEmail !== authEmail ? await emailToPresenceId(paramEmail) : '';
+    if (disposed || attachedKey !== nextKey) return;
+
+    const ownerDocs = new Map<string, ZenoSharedThread>();
+    const participantDocs = new Map<string, ZenoSharedThread>();
+    const altParticipantDocs = new Map<string, ZenoSharedThread>();
+    let ownerLoaded = false;
+    let participantLoaded = false;
+
+    const emitMerged = () => {
+      if (disposed) return;
+      if (!ownerLoaded && !participantLoaded) return;
+      const merged = new Map<string, ZenoSharedThread>();
+      ownerDocs.forEach((v, k) => merged.set(k, v));
+      participantDocs.forEach((v, k) => merged.set(k, v));
+      altParticipantDocs.forEach((v, k) => merged.set(k, v));
+      const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      params.onUpdate(list);
+    };
+
+    const handleStreamErr = (err: unknown, isPrimary: boolean) => {
+      if (disposed) return;
+      if (isFirestoreQuotaError(err)) {
+        params.onError?.(
+          new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
+        );
+        return;
+      }
+      if (!isPrimary) return;
+      if (params.onError) params.onError(err);
+      else handleFirestoreError(err, OperationType.LIST, SHARED_THREADS_COLLECTION);
+    };
+
+    const qOwner = query(
+      collection(db, SHARED_THREADS_COLLECTION),
+      where('ownerUid', '==', user.uid),
+      limit(100)
+    );
+    activeUnsubs.push(
+      onSnapshot(
+        qOwner,
+        (snap) => {
+          if (disposed) return;
+          ownerDocs.clear();
+          snap.docs.forEach((d) => {
+            ownerDocs.set(d.id, mapSharedThreadDoc(d.id, d.data() as Record<string, unknown>));
+          });
+          ownerLoaded = true;
+          emitMerged();
+        },
+        (err) => handleStreamErr(err, !authHash)
+      )
+    );
+
+    if (authHash) {
+      const qParticipant = query(
+        collection(db, SHARED_THREADS_COLLECTION),
+        where('participantHashes', 'array-contains', authHash),
+        limit(100)
+      );
+      activeUnsubs.push(
+        onSnapshot(
+          qParticipant,
+          (snap) => {
+            if (disposed) return;
+            participantDocs.clear();
+            snap.docs.forEach((d) => {
+              participantDocs.set(
+                d.id,
+                mapSharedThreadDoc(d.id, d.data() as Record<string, unknown>)
+              );
+            });
+            participantLoaded = true;
+            emitMerged();
+          },
+          (err) => handleStreamErr(err, true)
+        )
+      );
+    }
+
+    if (paramHash && paramHash !== authHash) {
+      const qAlt = query(
+        collection(db, SHARED_THREADS_COLLECTION),
+        where('participantHashes', 'array-contains', paramHash),
+        limit(100)
+      );
+      activeUnsubs.push(
+        onSnapshot(
+          qAlt,
+          (snap) => {
+            if (disposed) return;
+            altParticipantDocs.clear();
+            snap.docs.forEach((d) => {
+              altParticipantDocs.set(
+                d.id,
+                mapSharedThreadDoc(d.id, d.data() as Record<string, unknown>)
+              );
+            });
+            emitMerged();
+          },
+          () => {
+            // Non-fatal secondary alias lookup
+          }
+        )
+      );
+    }
+  };
+
+  if (auth.currentUser?.emailVerified && auth.currentUser.email) {
+    void attachForUser(auth.currentUser);
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    void attachForUser(user);
+  });
 
   return () => {
     disposed = true;
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    unsubAuth();
+    stopActive();
   };
 }
 
@@ -816,15 +865,33 @@ export function subscribeSharedThreadComments(
   onUpdate: (comments: ZenoSharedThreadComment[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const safeId = sanitizeDocId(threadDocId);
-  const path = `${SHARED_THREADS_COLLECTION}/${safeId}/comments`;
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
+  let attachedUid = '';
+  const safeId = sanitizeDocId(threadDocId);
+  const path = `${SHARED_THREADS_COLLECTION}/${safeId}/comments`;
 
-  const attach = (targetDb: Firestore, allowFallback: boolean) => {
+  const stopActive = () => {
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
+      attachedUid = '';
+    }
+  };
+
+  const attachForUser = (user: User | null) => {
     if (disposed) return;
+    if (!user || !user.emailVerified) {
+      stopActive();
+      onUpdate([]);
+      return;
+    }
+    if (attachedUid === user.uid && activeUnsub) return;
+    stopActive();
+    attachedUid = user.uid;
+
     const q = query(
-      collection(targetDb, SHARED_THREADS_COLLECTION, safeId, 'comments'),
+      collection(db, SHARED_THREADS_COLLECTION, safeId, 'comments'),
       orderBy('createdAt', 'asc'),
       limit(250)
     );
@@ -839,30 +906,23 @@ export function subscribeSharedThreadComments(
       },
       (err) => {
         if (disposed) return;
-        if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb = getAlternateThreadsDb(targetDb);
-          if (fallbackDb !== targetDb) {
-            if (activeUnsub) {
-              activeUnsub();
-              activeUnsub = null;
-            }
-            attach(fallbackDb, false);
-            return;
-          }
-        }
         if (onError) onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
   };
 
-  attach(activeThreadsDb, true);
+  if (auth.currentUser?.emailVerified) {
+    attachForUser(auth.currentUser);
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    attachForUser(user);
+  });
 
   return () => {
     disposed = true;
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    unsubAuth();
+    stopActive();
   };
 }

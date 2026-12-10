@@ -12,6 +12,7 @@ import {
   Loader2,
   Paperclip,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -224,7 +225,9 @@ export const SupportView: React.FC<SupportViewProps> = ({
   const replyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const replyFileInputRef = useRef<HTMLInputElement>(null);
   const replyImageInputRef = useRef<HTMLInputElement>(null);
+  const threadScrollRef = useRef<HTMLDivElement>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   // New Ticket Modal state
   const [newModalOpen, setNewModalOpen] = useState(false);
@@ -255,14 +258,15 @@ export const SupportView: React.FC<SupportViewProps> = ({
   } | null>(null);
 
   const canManageOperators = helpdeskRole.isOperator || helpdeskRole.isHelpdeskAdmin;
+  const canViewAllTickets = helpdeskRole.isOperator || helpdeskRole.isHelpdeskAdmin;
 
   // Subscribe to tickets in real time
   useEffect(() => {
-    if (!effectiveUid) return;
     setLoadingTickets(true);
     setTicketsError(null);
     const unsub = subscribeTickets({
       isOperator: helpdeskRole.isOperator,
+      canViewAll: canViewAllTickets,
       userUid: effectiveUid,
       onUpdate: (list) => {
         setTickets(list);
@@ -281,7 +285,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       },
     });
     return () => unsub();
-  }, [helpdeskRole.isOperator, effectiveUid, isMobile]);
+  }, [helpdeskRole.isOperator, canViewAllTickets, effectiveUid, isMobile, refreshTick]);
 
   // Subscribe to operators when team modal is open (or operator/admin)
   useEffect(() => {
@@ -329,12 +333,15 @@ export const SupportView: React.FC<SupportViewProps> = ({
 
   useEffect(() => {
     if (messages.length > 0) {
-      threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      const el = threadScrollRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
     }
   }, [messages.length, selectedTicketId]);
 
   const scopedTickets = useMemo(() => {
-    if (helpdeskRole.isOperator && operatorScope === 'mine') {
+    if (canViewAllTickets && operatorScope === 'mine') {
       const cleanSelf = userEmail.trim().toLowerCase();
       return tickets.filter(
         (t) =>
@@ -343,7 +350,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
       );
     }
     return tickets;
-  }, [tickets, helpdeskRole.isOperator, operatorScope, userEmail]);
+  }, [tickets, canViewAllTickets, operatorScope, userEmail]);
 
   const counts = useMemo(() => {
     return {
@@ -615,21 +622,26 @@ export const SupportView: React.FC<SupportViewProps> = ({
   const showDetailOnMobile = isMobile && Boolean(selectedTicket);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#F5F7FA] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Headset className="h-5 w-5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
             <h1 className="font-display truncate text-base font-bold text-slate-900 dark:text-white">
               Assistenza
             </h1>
-            {helpdeskRole.isOperator && (
+            {helpdeskRole.isOperator ? (
               <span className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]">
                 <ShieldCheck className="h-3 w-3" />
                 Operatore helpdesk
               </span>
-            )}
+            ) : helpdeskRole.isHelpdeskAdmin ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <ShieldCheck className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Supervisione CED (sola lettura)
+              </span>
+            ) : null}
           </div>
           <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
             Richieste indirizzate esclusivamente al gruppo {HELPDESK_GROUP_EMAIL}
@@ -637,7 +649,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {helpdeskRole.isOperator && (
+          {canViewAllTickets && (
             <div className="flex items-center rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
               <button
                 type="button"
@@ -659,10 +671,21 @@ export const SupportView: React.FC<SupportViewProps> = ({
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
                 }`}
               >
-                Assegnati / Miei
+                {helpdeskRole.isOperator ? 'Assegnati / Miei' : 'I miei ticket'}
               </button>
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => setRefreshTick((n) => n + 1)}
+            disabled={loadingTickets}
+            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            title="Ricarica elenco ticket"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingTickets ? 'animate-spin' : ''}`} />
+            Aggiorna
+          </button>
 
           {canManageOperators && (
             <button
@@ -963,7 +986,7 @@ export const SupportView: React.FC<SupportViewProps> = ({
               </div>
 
               {/* Conversation Thread */}
-              <div className="zeno-scroll flex-1 space-y-4 overflow-y-auto p-4">
+              <div ref={threadScrollRef} className="zeno-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
                 {loadingMessages ? (
                   <div className="flex items-center justify-center py-10 text-xs text-slate-500">
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1096,12 +1119,24 @@ export const SupportView: React.FC<SupportViewProps> = ({
                     <span className="flex items-center gap-2">
                       <ShieldCheck className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
                       <span>
-                        Richiesta inviata a <strong>{HELPDESK_GROUP_EMAIL}</strong>. Solo i membri
-                        del gruppo helpdesk possono rispondere o chiudere il ticket
-                        {selectedTicket.assignedToName
-                          ? ` · In carico a ${selectedTicket.assignedToName}`
-                          : ''}
-                        .
+                        {helpdeskRole.isHelpdeskAdmin ? (
+                          <>
+                            Modalità <strong>Supervisione CED</strong>: visualizzi tutti i ticket aziendali. Solo gli operatori di <strong>{HELPDESK_GROUP_EMAIL}</strong> possono prendere in carico, rispondere o chiudere il ticket
+                            {selectedTicket.assignedToName
+                              ? ` · In carico a ${selectedTicket.assignedToName}`
+                              : ''}
+                            .
+                          </>
+                        ) : (
+                          <>
+                            Richiesta inviata a <strong>{HELPDESK_GROUP_EMAIL}</strong>. Solo i membri
+                            del gruppo helpdesk possono rispondere o chiudere il ticket
+                            {selectedTicket.assignedToName
+                              ? ` · In carico a ${selectedTicket.assignedToName}`
+                              : ''}
+                            .
+                          </>
+                        )}
                       </span>
                     </span>
                   </div>

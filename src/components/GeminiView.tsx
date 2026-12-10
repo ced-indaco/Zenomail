@@ -387,6 +387,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
   const [liveTranscript, setLiveTranscript] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
 
+  const listScrollRef = useRef<HTMLDivElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -401,7 +402,10 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
   const transcriptAccumRef = useRef('');
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = listScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
   }, [activeConv?.messages.length, loading, liveTranscript]);
 
   useEffect(() => {
@@ -1311,7 +1315,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
         </div>
 
         {/* Message Stream / Welcome View */}
-        <div className="zeno-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+        <div ref={listScrollRef} className="zeno-scroll min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8">
           <div className="mx-auto max-w-4xl space-y-5">
             {activeConv.messages.length === 0 ? (
               <div className="space-y-6 py-4">

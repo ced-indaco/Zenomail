@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -13,11 +14,11 @@ import {
   Timestamp,
   where,
   writeBatch,
-  type Firestore,
   type Unsubscribe,
   type WriteBatch,
 } from 'firebase/firestore';
-import { auth, db, legacyNamedDb } from './workspaceAuth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { auth, db } from './workspaceAuth';
 import {
   emailToPresenceId,
   handleFirestoreError,
@@ -148,18 +149,6 @@ export interface UserHelpdeskRole {
 
 let cachedDriveFolderByEmail = new Map<string, string>();
 let connectionTested = false;
-let activeHelpdeskDb: Firestore = db;
-let verifiedDbUid = '';
-let resolveDbPromise: Promise<Firestore> | null = null;
-
-function getAlternateHelpdeskDb(current: Firestore): Firestore {
-  if (legacyNamedDb === db) return current;
-  return current === db ? legacyNamedDb : db;
-}
-
-function getHelpdeskDb(): Firestore {
-  return activeHelpdeskDb;
-}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -179,130 +168,17 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
   });
 }
 
-function isFallbackTriggerError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
-  const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
-  return (
-    code === 'permission-denied' ||
-    code === 'not-found' ||
-    code === 'unavailable' ||
-    code === 'failed-precondition' ||
-    code === 'deadline-exceeded' ||
-    code === 'aborted' ||
-    /missing or insufficient permissions|client is offline|not[- ]found|timeout|scadut|deadline-exceeded|unavailable|offline/i.test(
-      msg
-    )
-  );
-}
-
-async function probeFirestoreDb(candidate: Firestore): Promise<boolean> {
-  try {
-    await withTimeout(
-      getDocFromServer(doc(candidate, TICKETS_COLLECTION, '__probe__')),
-      4000,
-      'Probe timeout'
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function resolveWorkingHelpdeskDb(): Promise<Firestore> {
-  const uid = auth.currentUser?.uid || '';
-  if (verifiedDbUid && verifiedDbUid === uid && resolveDbPromise) {
-    return resolveDbPromise;
-  }
-
-  const candidates = legacyNamedDb === db ? [db] : [db, legacyNamedDb];
-  if (candidates.length === 1) {
-    activeHelpdeskDb = db;
-    if (uid) {
-      verifiedDbUid = uid;
-      resolveDbPromise = Promise.resolve(db);
-    }
-    return db;
-  }
-
-  const run = (async (): Promise<Firestore> => {
-    try {
-      const working = await new Promise<Firestore | null>((resolve) => {
-        let pending = candidates.length;
-        let settled = false;
-        for (const c of candidates) {
-          void probeFirestoreDb(c).then((ok) => {
-            if (settled) return;
-            if (ok) {
-              settled = true;
-              resolve(c);
-              return;
-            }
-            pending -= 1;
-            if (pending <= 0) {
-              settled = true;
-              resolve(null);
-            }
-          });
-        }
-      });
-      if (working) {
-        activeHelpdeskDb = working;
-        if (uid) {
-          verifiedDbUid = uid;
-        }
-        return working;
-      }
-    } catch {
-      // fall back to primary db
-    }
-    if (uid) {
-      verifiedDbUid = '';
-      resolveDbPromise = null;
-    }
-    activeHelpdeskDb = db;
-    return db;
-  })();
-
-  if (uid) {
-    resolveDbPromise = run;
-  }
-  return run;
-}
-
-async function commitBatchWithFallback(
-  buildBatch: (targetDb: Firestore) => WriteBatch,
+async function commitBatch(
+  buildBatch: () => WriteBatch,
   path: string
 ): Promise<void> {
-  const primary = await resolveWorkingHelpdeskDb();
-  const alternate = getAlternateHelpdeskDb(primary);
-
   try {
     await withTimeout(
-      buildBatch(primary).commit(),
-      6000,
+      buildBatch().commit(),
+      15000,
       'Salvataggio ticket scaduto: verifica la connessione e riprova.'
     );
-    activeHelpdeskDb = primary;
-    return;
   } catch (err) {
-    if (alternate !== primary && isFallbackTriggerError(err)) {
-      try {
-        await withTimeout(
-          buildBatch(alternate).commit(),
-          7000,
-          'Salvataggio ticket scaduto sul database Firestore.'
-        );
-        activeHelpdeskDb = alternate;
-        if (auth.currentUser?.uid) {
-          verifiedDbUid = auth.currentUser.uid;
-          resolveDbPromise = Promise.resolve(alternate);
-        }
-        return;
-      } catch (altErr) {
-        handleFirestoreError(altErr, OperationType.WRITE, path);
-      }
-    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -312,7 +188,7 @@ export async function testHelpdeskFirestoreConnection(): Promise<void> {
   connectionTested = true;
   try {
     await withTimeout(
-      getDocFromServer(doc(getHelpdeskDb(), 'test', 'connection')),
+      getDocFromServer(doc(db, 'test', 'connection')),
       4000,
       'Connection test timeout'
     );
@@ -449,7 +325,7 @@ function requireVerifiedFirebaseUser(): {
   }
   const email = normalizeEmailKey(user.email);
   return {
-    uid: user.uid,
+    uid: user.uid.slice(0, 128),
     email,
     displayName: clampText(user.displayName || '', 120, email.split('@')[0]),
   };
@@ -478,9 +354,8 @@ export async function resolveUserHelpdeskRole(
     const myHash = await emailToPresenceId(cleanEmail);
     if (myHash) {
       try {
-        const targetDb = await resolveWorkingHelpdeskDb();
         const snap = await withTimeout(
-          getDoc(doc(targetDb, OPERATORS_COLLECTION, myHash)),
+          getDoc(doc(db, OPERATORS_COLLECTION, myHash)),
           5000,
           'Timeout lettura ruolo helpdesk'
         );
@@ -514,13 +389,24 @@ export function subscribeHelpdeskOperators(
   onUpdate: (operators: ZenoHelpdeskOperatorRecord[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const path = OPERATORS_COLLECTION;
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
+  const path = OPERATORS_COLLECTION;
 
-  const attach = (targetDb: Firestore, allowFallback: boolean) => {
+  const stopActive = () => {
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
+    }
+  };
+
+  const attachForUser = (user: User | null) => {
+    stopActive();
     if (disposed) return;
-    const q = query(collection(targetDb, OPERATORS_COLLECTION), limit(50));
+    if (!user || !user.emailVerified) {
+      return;
+    }
+    const q = query(collection(db, OPERATORS_COLLECTION), limit(50));
     activeUnsub = onSnapshot(
       q,
       async (snap) => {
@@ -546,39 +432,30 @@ export function subscribeHelpdeskOperators(
             isDefault: DEFAULT_HELPDESK_OPERATORS.some((op) => op.email === em),
           });
         }
-        onUpdate(Array.from(byEmail.values()));
+        if (!disposed) onUpdate(Array.from(byEmail.values()));
       },
       (err) => {
         if (disposed) return;
-        if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb = getAlternateHelpdeskDb(targetDb);
-          if (fallbackDb !== targetDb) {
-            if (activeUnsub) {
-              activeUnsub();
-              activeUnsub = null;
-            }
-            attach(fallbackDb, false);
-            return;
-          }
-        }
         if (onError) onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
   };
 
-  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
-    if (!disposed) {
-      attach(resolvedDb, true);
-    }
+  if (auth.currentUser?.emailVerified) {
+    attachForUser(auth.currentUser);
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    if (disposed) return;
+    if (user?.emailVerified && activeUnsub) return;
+    attachForUser(user);
   });
 
   return () => {
     disposed = true;
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    unsubAuth();
+    stopActive();
   };
 }
 
@@ -596,10 +473,9 @@ export async function addHelpdeskOperator(
     throw new Error('Impossibile calcolare l’identificativo dell’operatore.');
   }
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
-  const targetDb = await resolveWorkingHelpdeskDb();
   try {
     await withTimeout(
-      setDoc(doc(targetDb, OPERATORS_COLLECTION, emailHash), {
+      setDoc(doc(db, OPERATORS_COLLECTION, emailHash), {
         emailHash,
         email: cleanEmail.slice(0, 254),
         displayName: clampText(displayNameRaw || '', 120, cleanEmail.split('@')[0]),
@@ -623,10 +499,9 @@ export async function removeHelpdeskOperator(emailRaw: string): Promise<void> {
   const emailHash = await emailToPresenceId(cleanEmail);
   if (!emailHash) return;
   const path = `${OPERATORS_COLLECTION}/${emailHash}`;
-  const targetDb = await resolveWorkingHelpdeskDb();
   try {
     await withTimeout(
-      deleteDoc(doc(targetDb, OPERATORS_COLLECTION, emailHash)),
+      deleteDoc(doc(db, OPERATORS_COLLECTION, emailHash)),
       8000,
       'Rimozione operatore scaduta.'
     );
@@ -636,66 +511,137 @@ export async function removeHelpdeskOperator(emailRaw: string): Promise<void> {
 }
 
 export function subscribeTickets(params: {
-  isOperator: boolean;
-  userUid: string;
+  isOperator?: boolean;
+  canViewAll?: boolean;
+  userUid?: string;
   onUpdate: (tickets: ZenoTicket[]) => void;
   onError?: (err: unknown) => void;
 }): Unsubscribe {
-  const path = TICKETS_COLLECTION;
   let disposed = false;
-  let activeUnsub: Unsubscribe | null = null;
+  let activeUnsubs: Unsubscribe[] = [];
+  let attachedUid = '';
+  const path = TICKETS_COLLECTION;
+  const viewAll = Boolean(params.canViewAll ?? params.isOperator);
 
-  const attach = (targetDb: Firestore, allowFallback: boolean) => {
+  const stopActive = () => {
+    activeUnsubs.forEach((u) => u());
+    activeUnsubs = [];
+    attachedUid = '';
+  };
+
+  const attachForUser = (user: User | null) => {
     if (disposed) return;
-    const q = params.isOperator
-      ? query(collection(targetDb, TICKETS_COLLECTION), orderBy('updatedAt', 'desc'), limit(100))
-      : query(
-          collection(targetDb, TICKETS_COLLECTION),
-          where('requesterUid', '==', params.userUid),
-          limit(60)
-        );
+    if (!user || !user.emailVerified || !user.email) {
+      stopActive();
+      params.onUpdate([]);
+      return;
+    }
+    if (attachedUid === user.uid && activeUnsubs.length > 0) return;
+    stopActive();
+    attachedUid = user.uid;
 
-    activeUnsub = onSnapshot(
-      q,
+    if (viewAll) {
+      const q = query(collection(db, TICKETS_COLLECTION), orderBy('updatedAt', 'desc'), limit(120));
+      const unsub = onSnapshot(
+        q,
+        (snap) => {
+          if (disposed) return;
+          const list = snap.docs
+            .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+          params.onUpdate(list);
+        },
+        (err) => {
+          if (disposed) return;
+          if (params.onError) params.onError(err);
+          else handleFirestoreError(err, OperationType.LIST, path);
+        }
+      );
+      activeUnsubs.push(unsub);
+      return;
+    }
+
+    const uidMap = new Map<string, ZenoTicket>();
+    const hashMap = new Map<string, ZenoTicket>();
+    let uidLoaded = false;
+    let hashLoaded = false;
+    let hashReady = false;
+
+    const emitMerged = () => {
+      if (disposed) return;
+      if (!uidLoaded && !(hashReady && hashLoaded)) return;
+      const merged = new Map<string, ZenoTicket>();
+      uidMap.forEach((v, k) => merged.set(k, v));
+      hashMap.forEach((v, k) => merged.set(k, v));
+      const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      params.onUpdate(list);
+    };
+
+    const qUid = query(
+      collection(db, TICKETS_COLLECTION),
+      where('requesterUid', '==', user.uid),
+      limit(80)
+    );
+    const unsubUid = onSnapshot(
+      qUid,
       (snap) => {
         if (disposed) return;
-        activeHelpdeskDb = targetDb;
-        const list = snap.docs
-          .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        params.onUpdate(list);
+        uidMap.clear();
+        snap.docs.forEach((d) => {
+          uidMap.set(d.id, mapTicketDoc(d.id, d.data() as Record<string, unknown>));
+        });
+        uidLoaded = true;
+        emitMerged();
       },
       (err) => {
         if (disposed) return;
-        if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb = getAlternateHelpdeskDb(targetDb);
-          if (fallbackDb !== targetDb) {
-            if (activeUnsub) {
-              activeUnsub();
-              activeUnsub = null;
-            }
-            attach(fallbackDb, false);
-            return;
-          }
-        }
         if (params.onError) params.onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
+    activeUnsubs.push(unsubUid);
+
+    void emailToPresenceId(normalizeEmailKey(user.email)).then((myHash) => {
+      if (disposed || !myHash || attachedUid !== user.uid) return;
+      hashReady = true;
+      const qHash = query(
+        collection(db, TICKETS_COLLECTION),
+        where('requesterEmailHash', '==', myHash),
+        limit(80)
+      );
+      const unsubHash = onSnapshot(
+        qHash,
+        (snap) => {
+          if (disposed) return;
+          hashMap.clear();
+          snap.docs.forEach((d) => {
+            hashMap.set(d.id, mapTicketDoc(d.id, d.data() as Record<string, unknown>));
+          });
+          hashLoaded = true;
+          emitMerged();
+        },
+        () => {
+          // Keep requesterUid stream active if secondary email-hash query lags or errors
+          hashLoaded = true;
+          emitMerged();
+        }
+      );
+      activeUnsubs.push(unsubHash);
+    });
   };
 
-  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
-    if (!disposed) {
-      attach(resolvedDb, true);
-    }
+  if (auth.currentUser?.emailVerified && auth.currentUser.email) {
+    attachForUser(auth.currentUser);
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    attachForUser(user);
   });
 
   return () => {
     disposed = true;
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    unsubAuth();
+    stopActive();
   };
 }
 
@@ -704,15 +650,33 @@ export function subscribeTicketMessages(
   onUpdate: (messages: ZenoTicketMessage[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const safeTicketId = sanitizeDocId(ticketId);
-  const path = `${TICKETS_COLLECTION}/${safeTicketId}/messages`;
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
+  let attachedUid = '';
+  const safeTicketId = sanitizeDocId(ticketId);
+  const path = `${TICKETS_COLLECTION}/${safeTicketId}/messages`;
 
-  const attach = (targetDb: Firestore, allowFallback: boolean) => {
+  const stopActive = () => {
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
+      attachedUid = '';
+    }
+  };
+
+  const attachForUser = (user: User | null) => {
     if (disposed) return;
+    if (!user || !user.emailVerified) {
+      stopActive();
+      onUpdate([]);
+      return;
+    }
+    if (attachedUid === user.uid && activeUnsub) return;
+    stopActive();
+    attachedUid = user.uid;
+
     const q = query(
-      collection(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages'),
+      collection(db, TICKETS_COLLECTION, safeTicketId, 'messages'),
       orderBy('createdAt', 'asc'),
       limit(200)
     );
@@ -727,35 +691,24 @@ export function subscribeTicketMessages(
       },
       (err) => {
         if (disposed) return;
-        if (allowFallback && isFallbackTriggerError(err)) {
-          const fallbackDb = getAlternateHelpdeskDb(targetDb);
-          if (fallbackDb !== targetDb) {
-            if (activeUnsub) {
-              activeUnsub();
-              activeUnsub = null;
-            }
-            attach(fallbackDb, false);
-            return;
-          }
-        }
         if (onError) onError(err);
         else handleFirestoreError(err, OperationType.LIST, path);
       }
     );
   };
 
-  void resolveWorkingHelpdeskDb().then((resolvedDb) => {
-    if (!disposed) {
-      attach(resolvedDb, true);
-    }
+  if (auth.currentUser?.emailVerified) {
+    attachForUser(auth.currentUser);
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    attachForUser(user);
   });
 
   return () => {
     disposed = true;
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    unsubAuth();
+    stopActive();
   };
 }
 
@@ -1004,10 +957,10 @@ export async function createSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : subject);
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const ticketRef = doc(targetDb, TICKETS_COLLECTION, ticketId);
-    const msgRef = doc(targetDb, TICKETS_COLLECTION, ticketId, 'messages', messageId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const ticketRef = doc(db, TICKETS_COLLECTION, ticketId);
+    const msgRef = doc(db, TICKETS_COLLECTION, ticketId, 'messages', messageId);
 
     batch.set(ticketRef, {
       id: ticketId,
@@ -1120,17 +1073,17 @@ export async function replyToSupportTicket(params: {
     nextStatus = 'in_lavorazione';
   }
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const ticketRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId);
-    const msgRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
+    const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
     batch.update(ticketRef, {
       status: nextStatus,
       assignedToEmail: params.ticket.assignedToEmail || actor.email,
       assignedToName: params.ticket.assignedToName || actor.displayName,
       lastMessagePreview,
-      messageCount: params.ticket.messageCount + 1,
+      messageCount: increment(1),
       closedAtMs: 0,
       updatedAt: serverTimestamp(),
     });
@@ -1235,17 +1188,17 @@ export async function updateTicketWorkflowStatus(params: {
   const messageBody = cleanNote ? `${statusText}\n${cleanNote}` : statusText;
   const lastMessagePreview = messageBody.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatchWithFallback((targetDb) => {
-    const batch = writeBatch(targetDb);
-    const ticketRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId);
-    const msgRef = doc(targetDb, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  await commitBatch(() => {
+    const batch = writeBatch(db);
+    const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
+    const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
     batch.update(ticketRef, {
       status: nextStatus,
       assignedToEmail,
       assignedToName,
       lastMessagePreview,
-      messageCount: params.ticket.messageCount + 1,
+      messageCount: increment(1),
       closedAtMs,
       updatedAt: serverTimestamp(),
     });

@@ -439,8 +439,13 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     }
   }, [waState.status, activeJid, fetchMessages]);
 
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = messagesScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
   }, [messages.length, activeJid]);
 
   const handleDisconnect = async () => {
@@ -871,7 +876,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                 </div>
 
                 {/* Message History */}
-                <div className="zeno-scroll flex-1 space-y-2 overflow-y-auto px-4 py-4">
+                <div ref={messagesScrollRef} className="zeno-scroll min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-4">
                   {loadingMsgs && messages.length === 0 ? (
                     <div className="flex items-center justify-center py-10 text-xs text-slate-500">
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
