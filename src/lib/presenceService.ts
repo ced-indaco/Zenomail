@@ -12,6 +12,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db } from './workspaceAuth';
+import {
+  commitRestWrites,
+  getDocumentRest,
+  REST_SERVER_TIMESTAMP,
+  runQueryRest,
+} from './firestoreRest';
 
 export type ZenoPresenceStatus = 'online' | 'busy' | 'vacation' | 'sick' | 'offline';
 export type AutoAbsenceType = 'none' | 'ferie' | 'malattia';
@@ -363,23 +369,88 @@ export async function upsertOwnPresence(params: {
     updatedAt: serverTimestamp(),
   };
 
+  const runWithTimeout = async <T>(p: Promise<T>, ms: number, tag: string): Promise<T> => {
+    let timer = 0;
+    try {
+      return await Promise.race([
+        p,
+        new Promise<T>((_res, rej) => {
+          timer = window.setTimeout(() => rej(new Error(tag)), ms);
+        }),
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
   let docExists = cached?.exists ?? false;
   try {
     if (!cached) {
-      const existingSnap = await getDoc(docRef);
-      docExists = existingSnap.exists();
+      try {
+        const existingSnap = await runWithTimeout(getDoc(docRef), 3500, 'SDK_GET_TIMEOUT');
+        docExists = existingSnap.exists();
+      } catch (getErr) {
+        if (getErr instanceof Error && getErr.message === 'SDK_GET_TIMEOUT') {
+          const restDoc = await getDocumentRest(path, 5000).catch(() => null);
+          docExists = Boolean(restDoc);
+        } else {
+          throw getErr;
+        }
+      }
     }
-    if (docExists) {
-      await updateDoc(docRef, mutablePayload);
-    } else {
-      await setDoc(docRef, {
-        ownerUid: user.uid.slice(0, 128),
-        emailHash,
-        domain,
-        ...mutablePayload,
-        createdAt: serverTimestamp(),
-      });
-      docExists = true;
+    try {
+      if (docExists) {
+        await runWithTimeout(updateDoc(docRef, mutablePayload), 5000, 'SDK_WRITE_TIMEOUT');
+      } else {
+        await runWithTimeout(
+          setDoc(docRef, {
+            ownerUid: user.uid.slice(0, 128),
+            emailHash,
+            domain,
+            ...mutablePayload,
+            createdAt: serverTimestamp(),
+          }),
+          5000,
+          'SDK_WRITE_TIMEOUT'
+        );
+        docExists = true;
+      }
+    } catch (writeErr) {
+      if (writeErr instanceof Error && writeErr.message === 'SDK_WRITE_TIMEOUT') {
+        const restMutable = {
+          status,
+          manualBusy,
+          autoAbsenceType: params.autoAbsenceType,
+          autoAbsenceUntil,
+          inMeeting,
+          lastSeenMs: params.isLoggedIn ? nowMs : 0,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        };
+        if (docExists) {
+          await commitRestWrites([{ type: 'update', path, data: restMutable }], 8000);
+        } else {
+          await commitRestWrites(
+            [
+              {
+                type: 'set',
+                path,
+                exists: false,
+                data: {
+                  ownerUid: user.uid.slice(0, 128),
+                  emailHash,
+                  domain,
+                  ...restMutable,
+                  createdAt: REST_SERVER_TIMESTAMP,
+                },
+              },
+            ],
+            8000
+          );
+          docExists = true;
+        }
+      } else {
+        throw writeErr;
+      }
     }
   } catch (error) {
     if (isFirestoreQuotaError(error)) {
@@ -445,14 +516,39 @@ export function subscribeDomainPresence(
     return () => {};
   }
 
+  let sdkDelivered = false;
+  let disposed = false;
+  const fallbackTimer =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => {
+          if (disposed || sdkDelivered) return;
+          void runQueryRest({
+            collectionId: COLLECTION_NAME,
+            filters: [{ fieldPath: 'domain', op: 'EQUAL', value: domain }],
+            limit: 100,
+          })
+            .then((rows) => {
+              if (disposed || sdkDelivered) return;
+              const next: Record<string, ZenoPresenceRecord> = {};
+              rows.forEach((r) => {
+                const data = r.data as unknown as ZenoPresenceRecord;
+                if (data?.emailHash) next[data.emailHash] = data;
+              });
+              onRecords(next);
+            })
+            .catch(() => {});
+        }, 3500)
+      : 0;
+
   const q = query(
     collection(db, COLLECTION_NAME),
     where('domain', '==', domain),
     limit(100)
   );
-  return onSnapshot(
+  const unsub = onSnapshot(
     q,
     (snapshot) => {
+      sdkDelivered = true;
       const next: Record<string, ZenoPresenceRecord> = {};
       snapshot.forEach((docSnap) => {
         const data = docSnap.data() as ZenoPresenceRecord;
@@ -476,6 +572,11 @@ export function subscribeDomainPresence(
       }
     }
   );
+  return () => {
+    disposed = true;
+    if (fallbackTimer) window.clearTimeout(fallbackTimer);
+    unsub();
+  };
 }
 
 export async function fetchPresenceForEmails(

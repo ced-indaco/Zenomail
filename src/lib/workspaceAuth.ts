@@ -6,7 +6,7 @@ import {
   signInWithPopup,
   User,
 } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const SCOPES = [
@@ -40,10 +40,18 @@ export const auth = getAuth(app);
 const configuredDatabaseId = (
   (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || ''
 ).trim();
-export const db =
+export const firestoreProjectId = firebaseConfig.projectId;
+export const firestoreApiKey = firebaseConfig.apiKey;
+export const firestoreDatabaseId =
   configuredDatabaseId && configuredDatabaseId !== '(default)'
-    ? getFirestore(app, configuredDatabaseId)
-    : getFirestore(app);
+    ? configuredDatabaseId
+    : '(default)';
+const firestoreSettings =
+  typeof window !== 'undefined' ? { experimentalForceLongPolling: true } : {};
+export const db =
+  firestoreDatabaseId !== '(default)'
+    ? initializeFirestore(app, firestoreSettings, firestoreDatabaseId)
+    : initializeFirestore(app, firestoreSettings);
 export const legacyNamedDb = db;
 
 let isSigningIn = false;

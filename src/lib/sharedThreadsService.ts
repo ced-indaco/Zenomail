@@ -18,6 +18,14 @@ import {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, db } from './workspaceAuth';
 import {
+  commitRestWrites,
+  getDocumentRest,
+  REST_SERVER_TIMESTAMP,
+  restIncrement,
+  runQueryRest,
+  type RestWriteOp,
+} from './firestoreRest';
+import {
   emailToPresenceId,
   handleFirestoreError,
   isFirestoreQuotaError,
@@ -103,16 +111,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
   });
 }
 
+const SDK_WRITE_TIMEOUT_ERR = 'SDK_WRITE_TIMEOUT';
+
 async function commitBatch(
   buildBatch: () => WriteBatch,
+  restOps: RestWriteOp[],
   path: string
 ): Promise<void> {
   try {
-    await withTimeout(
-      buildBatch().commit(),
-      15000,
-      'Salvataggio thread condiviso scaduto: verifica la connessione e riprova.'
-    );
+    try {
+      await withTimeout(buildBatch().commit(), 7000, SDK_WRITE_TIMEOUT_ERR);
+    } catch (sdkErr) {
+      if (sdkErr instanceof Error && sdkErr.message === SDK_WRITE_TIMEOUT_ERR) {
+        await commitRestWrites(
+          restOps,
+          15000,
+          'Salvataggio thread condiviso scaduto: verifica la connessione e riprova.'
+        );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('zeno:threads-mutated'));
+        }
+      } else {
+        throw sdkErr;
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -380,8 +402,23 @@ export async function shareEmailThread(params: {
   }
 
   const docId = buildSharedThreadDocId(ownerEmailHash, params.thread.id);
+  const docPath = `${SHARED_THREADS_COLLECTION}/${docId}`;
   const docRef = doc(db, SHARED_THREADS_COLLECTION, docId);
-  const existingSnap = await getDoc(docRef).catch(() => null);
+  let existingData: ZenoSharedThread | null = null;
+  try {
+    const existingSnap = await withTimeout(getDoc(docRef), 3500, 'SDK_GET_TIMEOUT');
+    if (existingSnap.exists()) {
+      existingData = mapSharedThreadDoc(
+        existingSnap.id,
+        existingSnap.data() as Record<string, unknown>
+      );
+    }
+  } catch {
+    const restExisting = await getDocumentRest(docPath, 5000).catch(() => null);
+    if (restExisting) {
+      existingData = mapSharedThreadDoc(restExisting.id || docId, restExisting.data);
+    }
+  }
 
   const snapshots = buildEmailSnapshots(params.thread);
   const customer = detectCustomerContact(params.thread, actor.email);
@@ -393,8 +430,7 @@ export async function shareEmailThread(params: {
     : '';
   const mentionHashes = cleanComment ? extractMentionHashes(cleanComment, participants) : [];
 
-  if (existingSnap?.exists()) {
-    const existingData = mapSharedThreadDoc(existingSnap.id, existingSnap.data() as Record<string, unknown>);
+  if (existingData) {
     const mergedMap = new Map<string, SharedThreadParticipant>();
     // Keep owner first so ownerEmailHash is always retained within MAX_PARTICIPANTS
     mergedMap.set(ownerEmailHash, {
@@ -406,22 +442,149 @@ export async function shareEmailThread(params: {
     for (const p of participants) mergedMap.set(p.emailHash, p);
     const mergedParticipants = Array.from(mergedMap.values()).slice(0, MAX_PARTICIPANTS);
     const mergedHashes = mergedParticipants.map((p) => p.emailHash);
+    const commentPath = `${SHARED_THREADS_COLLECTION}/${docId}/comments/${commentId}`;
+    const restOps: RestWriteOp[] = [
+      {
+        type: 'update',
+        path: docPath,
+        data: {
+          subject,
+          snippet,
+          emailSnapshots: snapshots,
+          participantHashes: mergedHashes,
+          participants: mergedParticipants,
+          status: 'aperto',
+          lastCommentPreview: cleanComment
+            ? cleanComment.replace(/\s+/g, ' ').slice(0, 300)
+            : existingData.lastCommentPreview.slice(0, 300),
+          lastCommentAuthor: cleanComment ? ownerName : existingData.lastCommentAuthor.slice(0, 120),
+          commentCount: cleanComment ? restIncrement(1) : existingData.commentCount,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ];
+    if (cleanComment && commentId) {
+      restOps.push({
+        type: 'set',
+        path: commentPath,
+        exists: false,
+        data: {
+          id: commentId,
+          threadDocId: docId,
+          authorUid: actor.uid,
+          authorEmail: actor.email,
+          authorEmailHash: ownerEmailHash,
+          authorName: ownerName,
+          kind: 'comment',
+          body: cleanComment,
+          mentionHashes,
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      });
+    }
 
-    await commitBatch(() => {
+    await commitBatch(
+      () => {
+        const batch = writeBatch(db);
+        const tRef = doc(db, SHARED_THREADS_COLLECTION, docId);
+        batch.update(tRef, {
+          subject,
+          snippet,
+          emailSnapshots: snapshots,
+          participantHashes: mergedHashes,
+          participants: mergedParticipants,
+          status: 'aperto',
+          lastCommentPreview: cleanComment
+            ? cleanComment.replace(/\s+/g, ' ').slice(0, 300)
+            : existingData.lastCommentPreview.slice(0, 300),
+          lastCommentAuthor: cleanComment ? ownerName : existingData.lastCommentAuthor.slice(0, 120),
+          commentCount: cleanComment ? increment(1) : existingData.commentCount,
+          updatedAt: serverTimestamp(),
+        });
+
+        if (cleanComment && commentId) {
+          const cRef = doc(db, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
+          batch.set(cRef, {
+            id: commentId,
+            threadDocId: docId,
+            authorUid: actor.uid,
+            authorEmail: actor.email,
+            authorEmailHash: ownerEmailHash,
+            authorName: ownerName,
+            kind: 'comment',
+            body: cleanComment,
+            mentionHashes,
+            createdAt: serverTimestamp(),
+          });
+        }
+        return batch;
+      },
+      restOps,
+      docPath
+    );
+
+    return { sharedThreadId: docId, updatedExisting: true };
+  }
+
+  const threadPayload = {
+    id: docId,
+    gmailThreadId: clampText(params.thread.id, 128, docId),
+    subject,
+    customerName: customer.name,
+    customerEmail: customer.email,
+    snippet,
+    emailSnapshots: snapshots,
+    ownerUid: actor.uid,
+    ownerEmail: actor.email,
+    ownerEmailHash,
+    ownerName,
+    participantHashes,
+    participants,
+    status: 'aperto',
+    lastCommentPreview: cleanComment ? cleanComment.replace(/\s+/g, ' ').slice(0, 300) : '',
+    lastCommentAuthor: cleanComment ? ownerName : '',
+    commentCount: cleanComment ? 1 : 0,
+  };
+  const restCreateOps: RestWriteOp[] = [
+    {
+      type: 'set',
+      path: docPath,
+      exists: false,
+      data: {
+        ...threadPayload,
+        createdAt: REST_SERVER_TIMESTAMP,
+        updatedAt: REST_SERVER_TIMESTAMP,
+      },
+    },
+  ];
+  if (cleanComment && commentId) {
+    restCreateOps.push({
+      type: 'set',
+      path: `${SHARED_THREADS_COLLECTION}/${docId}/comments/${commentId}`,
+      exists: false,
+      data: {
+        id: commentId,
+        threadDocId: docId,
+        authorUid: actor.uid,
+        authorEmail: actor.email,
+        authorEmailHash: ownerEmailHash,
+        authorName: ownerName,
+        kind: 'comment',
+        body: cleanComment,
+        mentionHashes,
+        createdAt: REST_SERVER_TIMESTAMP,
+      },
+    });
+  }
+
+  await commitBatch(
+    () => {
       const batch = writeBatch(db);
       const tRef = doc(db, SHARED_THREADS_COLLECTION, docId);
-      batch.update(tRef, {
-        subject,
-        snippet,
-        emailSnapshots: snapshots,
-        participantHashes: mergedHashes,
-        participants: mergedParticipants,
-        status: 'aperto',
-        lastCommentPreview: cleanComment
-          ? cleanComment.replace(/\s+/g, ' ').slice(0, 300)
-          : existingData.lastCommentPreview.slice(0, 300),
-        lastCommentAuthor: cleanComment ? ownerName : existingData.lastCommentAuthor.slice(0, 120),
-        commentCount: cleanComment ? increment(1) : existingData.commentCount,
+
+      batch.set(tRef, {
+        ...threadPayload,
+        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
@@ -440,56 +603,12 @@ export async function shareEmailThread(params: {
           createdAt: serverTimestamp(),
         });
       }
+
       return batch;
-    }, `${SHARED_THREADS_COLLECTION}/${docId}`);
-
-    return { sharedThreadId: docId, updatedExisting: true };
-  }
-
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const tRef = doc(db, SHARED_THREADS_COLLECTION, docId);
-
-    batch.set(tRef, {
-      id: docId,
-      gmailThreadId: clampText(params.thread.id, 128, docId),
-      subject,
-      customerName: customer.name,
-      customerEmail: customer.email,
-      snippet,
-      emailSnapshots: snapshots,
-      ownerUid: actor.uid,
-      ownerEmail: actor.email,
-      ownerEmailHash,
-      ownerName,
-      participantHashes,
-      participants,
-      status: 'aperto',
-      lastCommentPreview: cleanComment ? cleanComment.replace(/\s+/g, ' ').slice(0, 300) : '',
-      lastCommentAuthor: cleanComment ? ownerName : '',
-      commentCount: cleanComment ? 1 : 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    if (cleanComment && commentId) {
-      const cRef = doc(db, SHARED_THREADS_COLLECTION, docId, 'comments', commentId);
-      batch.set(cRef, {
-        id: commentId,
-        threadDocId: docId,
-        authorUid: actor.uid,
-        authorEmail: actor.email,
-        authorEmailHash: ownerEmailHash,
-        authorName: ownerName,
-        kind: 'comment',
-        body: cleanComment,
-        mentionHashes,
-        createdAt: serverTimestamp(),
-      });
-    }
-
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${docId}`);
+    },
+    restCreateOps,
+    docPath
+  );
 
   return { sharedThreadId: docId, updatedExisting: false };
 }
@@ -514,33 +633,65 @@ export async function addSharedThreadComment(params: {
   const mentionHashes = extractMentionHashes(body, params.thread.participants);
   const preview = body.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+      const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
-    batch.update(tRef, {
-      lastCommentPreview: preview,
-      lastCommentAuthor: authorName,
-      commentCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
+      batch.update(tRef, {
+        lastCommentPreview: preview,
+        lastCommentAuthor: authorName,
+        commentCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
 
-    batch.set(cRef, {
-      id: commentId,
-      threadDocId: safeThreadId,
-      authorUid: actor.uid,
-      authorEmail: actor.email,
-      authorEmailHash,
-      authorName,
-      kind: 'comment',
-      body,
-      mentionHashes,
-      createdAt: serverTimestamp(),
-    });
+      batch.set(cRef, {
+        id: commentId,
+        threadDocId: safeThreadId,
+        authorUid: actor.uid,
+        authorEmail: actor.email,
+        authorEmailHash,
+        authorName,
+        kind: 'comment',
+        body,
+        mentionHashes,
+        createdAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${commentId}`);
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+        data: {
+          lastCommentPreview: preview,
+          lastCommentAuthor: authorName,
+          commentCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${commentId}`,
+        exists: false,
+        data: {
+          id: commentId,
+          threadDocId: safeThreadId,
+          authorUid: actor.uid,
+          authorEmail: actor.email,
+          authorEmailHash,
+          authorName,
+          kind: 'comment',
+          body,
+          mentionHashes,
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${commentId}`
+  );
 }
 
 export async function updateSharedThreadStatus(params: {
@@ -559,34 +710,67 @@ export async function updateSharedThreadStatus(params: {
       ? `${authorName} ha segnato la discussione come risolta`
       : `${authorName} ha riaperto la discussione`;
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+      const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
-    batch.update(tRef, {
-      status: params.nextStatus,
-      lastCommentPreview: body.slice(0, 300),
-      lastCommentAuthor: authorName,
-      commentCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
+      batch.update(tRef, {
+        status: params.nextStatus,
+        lastCommentPreview: body.slice(0, 300),
+        lastCommentAuthor: authorName,
+        commentCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
 
-    batch.set(cRef, {
-      id: commentId,
-      threadDocId: safeThreadId,
-      authorUid: actor.uid,
-      authorEmail: actor.email,
-      authorEmailHash,
-      authorName,
-      kind: 'status_change',
-      body,
-      mentionHashes: [],
-      createdAt: serverTimestamp(),
-    });
+      batch.set(cRef, {
+        id: commentId,
+        threadDocId: safeThreadId,
+        authorUid: actor.uid,
+        authorEmail: actor.email,
+        authorEmailHash,
+        authorName,
+        kind: 'status_change',
+        body,
+        mentionHashes: [],
+        createdAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}`);
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+        data: {
+          status: params.nextStatus,
+          lastCommentPreview: body.slice(0, 300),
+          lastCommentAuthor: authorName,
+          commentCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${commentId}`,
+        exists: false,
+        data: {
+          id: commentId,
+          threadDocId: safeThreadId,
+          authorUid: actor.uid,
+          authorEmail: actor.email,
+          authorEmailHash,
+          authorName,
+          kind: 'status_change',
+          body,
+          mentionHashes: [],
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${SHARED_THREADS_COLLECTION}/${safeThreadId}`
+  );
 }
 
 export async function updateSharedThreadParticipants(params: {
@@ -624,35 +808,69 @@ export async function updateSharedThreadParticipants(params: {
     .join(', ');
   const body = clampText(`${actorName} ha aggiornato i partecipanti: ${namesSummary}`, 1000);
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
-    const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+      const cRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', commentId);
 
-    batch.update(tRef, {
-      participantHashes,
-      participants,
-      lastCommentPreview: body.slice(0, 300),
-      lastCommentAuthor: actorName,
-      commentCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
+      batch.update(tRef, {
+        participantHashes,
+        participants,
+        lastCommentPreview: body.slice(0, 300),
+        lastCommentAuthor: actorName,
+        commentCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
 
-    batch.set(cRef, {
-      id: commentId,
-      threadDocId: safeThreadId,
-      authorUid: actor.uid,
-      authorEmail: actor.email,
-      authorEmailHash: ownerEmailHash,
-      authorName: actorName,
-      kind: 'participants_update',
-      body,
-      mentionHashes: [],
-      createdAt: serverTimestamp(),
-    });
+      batch.set(cRef, {
+        id: commentId,
+        threadDocId: safeThreadId,
+        authorUid: actor.uid,
+        authorEmail: actor.email,
+        authorEmailHash: ownerEmailHash,
+        authorName: actorName,
+        kind: 'participants_update',
+        body,
+        mentionHashes: [],
+        createdAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}`);
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+        data: {
+          participantHashes,
+          participants,
+          lastCommentPreview: body.slice(0, 300),
+          lastCommentAuthor: actorName,
+          commentCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${commentId}`,
+        exists: false,
+        data: {
+          id: commentId,
+          threadDocId: safeThreadId,
+          authorUid: actor.uid,
+          authorEmail: actor.email,
+          authorEmailHash: ownerEmailHash,
+          authorName: actorName,
+          kind: 'participants_update',
+          body,
+          mentionHashes: [],
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${SHARED_THREADS_COLLECTION}/${safeThreadId}`
+  );
 }
 
 export async function refreshSharedThreadEmailSnapshots(params: {
@@ -670,16 +888,30 @@ export async function refreshSharedThreadEmailSnapshots(params: {
     300
   );
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
-    batch.update(tRef, {
-      snippet,
-      emailSnapshots: snapshots,
-      updatedAt: serverTimestamp(),
-    });
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}`);
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const tRef = doc(db, SHARED_THREADS_COLLECTION, safeThreadId);
+      batch.update(tRef, {
+        snippet,
+        emailSnapshots: snapshots,
+        updatedAt: serverTimestamp(),
+      });
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+        data: {
+          snippet,
+          emailSnapshots: snapshots,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${SHARED_THREADS_COLLECTION}/${safeThreadId}`
+  );
 }
 
 export async function deleteSharedThread(thread: ZenoSharedThread): Promise<void> {
@@ -688,20 +920,44 @@ export async function deleteSharedThread(thread: ZenoSharedThread): Promise<void
     throw new Error('Solo il proprietario può eliminare questo thread condiviso.');
   }
   const safeThreadId = sanitizeDocId(thread.id);
-  const commentsSnap = await getDocs(
-    query(collection(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments'), limit(250))
-  ).catch(() => null);
+  const commentIds = await withTimeout(
+    getDocs(query(collection(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments'), limit(250))),
+    3500,
+    'SDK_LIST_TIMEOUT'
+  )
+    .then((snap) => snap.docs.map((d) => d.id))
+    .catch(async () => {
+      const restComments = await runQueryRest({
+        parentPath: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+        collectionId: 'comments',
+        limit: 250,
+      }).catch(() => []);
+      return restComments.map((d) => d.id);
+    });
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    if (commentsSnap) {
-      commentsSnap.docs.forEach((d) => {
-        batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', d.id));
+  const restDeleteOps: RestWriteOp[] = [
+    ...commentIds.map((cid) => ({
+      type: 'delete' as const,
+      path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}/comments/${cid}`,
+    })),
+    {
+      type: 'delete' as const,
+      path: `${SHARED_THREADS_COLLECTION}/${safeThreadId}`,
+    },
+  ];
+
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      commentIds.forEach((cid) => {
+        batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId, 'comments', cid));
       });
-    }
-    batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId));
-    return batch;
-  }, `${SHARED_THREADS_COLLECTION}/${safeThreadId}`);
+      batch.delete(doc(db, SHARED_THREADS_COLLECTION, safeThreadId));
+      return batch;
+    },
+    restDeleteOps,
+    `${SHARED_THREADS_COLLECTION}/${safeThreadId}`
+  );
 }
 
 export function subscribeSharedThreads(params: {
@@ -713,7 +969,18 @@ export function subscribeSharedThreads(params: {
   let activeUnsubs: Unsubscribe[] = [];
   let attachedKey = '';
 
+  let fallbackTimer: number | null = null;
+  let mutatedHandler: (() => void) | null = null;
+
   const stopActive = () => {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (mutatedHandler && typeof window !== 'undefined') {
+      window.removeEventListener('zeno:threads-mutated', mutatedHandler);
+      mutatedHandler = null;
+    }
     activeUnsubs.forEach((u) => u());
     activeUnsubs = [];
     attachedKey = '';
@@ -756,6 +1023,56 @@ export function subscribeSharedThreads(params: {
       const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       params.onUpdate(list);
     };
+
+    const runRestFetch = async () => {
+      if (disposed || attachedKey !== nextKey) return;
+      try {
+        const queries: Promise<void>[] = [
+          runQueryRest({
+            collectionId: SHARED_THREADS_COLLECTION,
+            filters: [{ fieldPath: 'ownerUid', op: 'EQUAL', value: user.uid }],
+            limit: 100,
+          }).then((rows) => {
+            if (disposed) return;
+            ownerDocs.clear();
+            rows.forEach((r) => ownerDocs.set(r.id, mapSharedThreadDoc(r.id, r.data)));
+            ownerLoaded = true;
+          }),
+        ];
+        if (authHash) {
+          queries.push(
+            runQueryRest({
+              collectionId: SHARED_THREADS_COLLECTION,
+              filters: [{ fieldPath: 'participantHashes', op: 'ARRAY_CONTAINS', value: authHash }],
+              limit: 100,
+            }).then((rows) => {
+              if (disposed) return;
+              participantDocs.clear();
+              rows.forEach((r) => participantDocs.set(r.id, mapSharedThreadDoc(r.id, r.data)));
+              participantLoaded = true;
+            })
+          );
+        }
+        await Promise.all(queries);
+        emitMerged();
+      } catch (err) {
+        if (!ownerLoaded && !participantLoaded && params.onError) {
+          params.onError(err);
+        }
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        if (!ownerLoaded && !participantLoaded) {
+          void runRestFetch();
+        }
+      }, 3500);
+      mutatedHandler = () => {
+        void runRestFetch();
+      };
+      window.addEventListener('zeno:threads-mutated', mutatedHandler);
+    }
 
     const handleStreamErr = (err: unknown, isPrimary: boolean) => {
       if (disposed) return;
@@ -868,10 +1185,20 @@ export function subscribeSharedThreadComments(
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
   let attachedUid = '';
+  let fallbackTimer: number | null = null;
+  let mutatedHandler: (() => void) | null = null;
   const safeId = sanitizeDocId(threadDocId);
   const path = `${SHARED_THREADS_COLLECTION}/${safeId}/comments`;
 
   const stopActive = () => {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (mutatedHandler && typeof window !== 'undefined') {
+      window.removeEventListener('zeno:threads-mutated', mutatedHandler);
+      mutatedHandler = null;
+    }
     if (activeUnsub) {
       activeUnsub();
       activeUnsub = null;
@@ -890,6 +1217,35 @@ export function subscribeSharedThreadComments(
     stopActive();
     attachedUid = user.uid;
 
+    let sdkDelivered = false;
+    const runRestComments = async () => {
+      if (disposed || attachedUid !== user.uid) return;
+      try {
+        const rows = await runQueryRest({
+          parentPath: `${SHARED_THREADS_COLLECTION}/${safeId}`,
+          collectionId: 'comments',
+          orderBy: { fieldPath: 'createdAt', direction: 'ASCENDING' },
+          limit: 250,
+        });
+        if (!disposed && !sdkDelivered) {
+          onUpdate(rows.map((r) => mapCommentDoc(r.id, r.data)));
+        }
+      } catch {
+        // SDK error handler already notifies if needed
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        if (!sdkDelivered) void runRestComments();
+      }, 3000);
+      mutatedHandler = () => {
+        sdkDelivered = false;
+        void runRestComments();
+      };
+      window.addEventListener('zeno:threads-mutated', mutatedHandler);
+    }
+
     const q = query(
       collection(db, SHARED_THREADS_COLLECTION, safeId, 'comments'),
       orderBy('createdAt', 'asc'),
@@ -899,6 +1255,7 @@ export function subscribeSharedThreadComments(
       q,
       (snap) => {
         if (disposed) return;
+        sdkDelivered = true;
         const items = snap.docs.map((d) =>
           mapCommentDoc(d.id, d.data() as Record<string, unknown>)
         );

@@ -20,6 +20,13 @@ import {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, db } from './workspaceAuth';
 import {
+  commitRestWrites,
+  REST_SERVER_TIMESTAMP,
+  restIncrement,
+  runQueryRest,
+  type RestWriteOp,
+} from './firestoreRest';
+import {
   emailToPresenceId,
   handleFirestoreError,
   normalizeEmailKey,
@@ -168,16 +175,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
   });
 }
 
+const SDK_WRITE_TIMEOUT_ERR = 'SDK_WRITE_TIMEOUT';
+
 async function commitBatch(
   buildBatch: () => WriteBatch,
+  restOps: RestWriteOp[],
   path: string
 ): Promise<void> {
   try {
-    await withTimeout(
-      buildBatch().commit(),
-      15000,
-      'Salvataggio ticket scaduto: verifica la connessione e riprova.'
-    );
+    try {
+      await withTimeout(buildBatch().commit(), 7000, SDK_WRITE_TIMEOUT_ERR);
+    } catch (sdkErr) {
+      if (sdkErr instanceof Error && sdkErr.message === SDK_WRITE_TIMEOUT_ERR) {
+        await commitRestWrites(
+          restOps,
+          15000,
+          'Salvataggio ticket scaduto: verifica la connessione e riprova.'
+        );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('zeno:tickets-mutated'));
+        }
+      } else {
+        throw sdkErr;
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -523,7 +544,18 @@ export function subscribeTickets(params: {
   const path = TICKETS_COLLECTION;
   const viewAll = Boolean(params.canViewAll ?? params.isOperator);
 
+  let fallbackTimer: number | null = null;
+  let mutatedHandler: (() => void) | null = null;
+
   const stopActive = () => {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (mutatedHandler && typeof window !== 'undefined') {
+      window.removeEventListener('zeno:tickets-mutated', mutatedHandler);
+      mutatedHandler = null;
+    }
     activeUnsubs.forEach((u) => u());
     activeUnsubs = [];
     attachedUid = '';
@@ -541,11 +573,41 @@ export function subscribeTickets(params: {
     attachedUid = user.uid;
 
     if (viewAll) {
+      let sdkDelivered = false;
+      const runRestAll = async () => {
+        if (disposed || attachedUid !== user.uid) return;
+        try {
+          const rows = await runQueryRest({
+            collectionId: TICKETS_COLLECTION,
+            orderBy: { fieldPath: 'updatedAt', direction: 'DESCENDING' },
+            limit: 120,
+          });
+          if (disposed) return;
+          const list = rows
+            .map((r) => mapTicketDoc(r.id, r.data))
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+          params.onUpdate(list);
+        } catch (err) {
+          if (!sdkDelivered && params.onError) params.onError(err);
+        }
+      };
+
+      if (typeof window !== 'undefined') {
+        fallbackTimer = window.setTimeout(() => {
+          if (!sdkDelivered) void runRestAll();
+        }, 3500);
+        mutatedHandler = () => {
+          void runRestAll();
+        };
+        window.addEventListener('zeno:tickets-mutated', mutatedHandler);
+      }
+
       const q = query(collection(db, TICKETS_COLLECTION), orderBy('updatedAt', 'desc'), limit(120));
       const unsub = onSnapshot(
         q,
         (snap) => {
           if (disposed) return;
+          sdkDelivered = true;
           const list = snap.docs
             .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -576,6 +638,58 @@ export function subscribeTickets(params: {
       const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       params.onUpdate(list);
     };
+
+    const runRestMine = async () => {
+      if (disposed || attachedUid !== user.uid) return;
+      try {
+        const myHash = await emailToPresenceId(normalizeEmailKey(user.email || ''));
+        const reqs: Promise<void>[] = [
+          runQueryRest({
+            collectionId: TICKETS_COLLECTION,
+            filters: [{ fieldPath: 'requesterUid', op: 'EQUAL', value: user.uid }],
+            limit: 80,
+          }).then((rows) => {
+            if (disposed) return;
+            uidMap.clear();
+            rows.forEach((r) => uidMap.set(r.id, mapTicketDoc(r.id, r.data)));
+            uidLoaded = true;
+          }),
+        ];
+        if (myHash) {
+          hashReady = true;
+          reqs.push(
+            runQueryRest({
+              collectionId: TICKETS_COLLECTION,
+              filters: [{ fieldPath: 'requesterEmailHash', op: 'EQUAL', value: myHash }],
+              limit: 80,
+            })
+              .then((rows) => {
+                if (disposed) return;
+                hashMap.clear();
+                rows.forEach((r) => hashMap.set(r.id, mapTicketDoc(r.id, r.data)));
+                hashLoaded = true;
+              })
+              .catch(() => {
+                hashLoaded = true;
+              })
+          );
+        }
+        await Promise.all(reqs);
+        emitMerged();
+      } catch (err) {
+        if (!uidLoaded && params.onError) params.onError(err);
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        if (!uidLoaded && !hashLoaded) void runRestMine();
+      }, 3500);
+      mutatedHandler = () => {
+        void runRestMine();
+      };
+      window.addEventListener('zeno:tickets-mutated', mutatedHandler);
+    }
 
     const qUid = query(
       collection(db, TICKETS_COLLECTION),
@@ -653,10 +767,20 @@ export function subscribeTicketMessages(
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
   let attachedUid = '';
+  let fallbackTimer: number | null = null;
+  let mutatedHandler: (() => void) | null = null;
   const safeTicketId = sanitizeDocId(ticketId);
   const path = `${TICKETS_COLLECTION}/${safeTicketId}/messages`;
 
   const stopActive = () => {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (mutatedHandler && typeof window !== 'undefined') {
+      window.removeEventListener('zeno:tickets-mutated', mutatedHandler);
+      mutatedHandler = null;
+    }
     if (activeUnsub) {
       activeUnsub();
       activeUnsub = null;
@@ -675,6 +799,35 @@ export function subscribeTicketMessages(
     stopActive();
     attachedUid = user.uid;
 
+    let sdkDelivered = false;
+    const runRestMessages = async () => {
+      if (disposed || attachedUid !== user.uid) return;
+      try {
+        const rows = await runQueryRest({
+          parentPath: `${TICKETS_COLLECTION}/${safeTicketId}`,
+          collectionId: 'messages',
+          orderBy: { fieldPath: 'createdAt', direction: 'ASCENDING' },
+          limit: 200,
+        });
+        if (!disposed && !sdkDelivered) {
+          onUpdate(rows.map((r) => mapTicketMessageDoc(r.id, r.data)));
+        }
+      } catch {
+        // SDK error handler already notifies if needed
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        if (!sdkDelivered) void runRestMessages();
+      }, 3000);
+      mutatedHandler = () => {
+        sdkDelivered = false;
+        void runRestMessages();
+      };
+      window.addEventListener('zeno:tickets-mutated', mutatedHandler);
+    }
+
     const q = query(
       collection(db, TICKETS_COLLECTION, safeTicketId, 'messages'),
       orderBy('createdAt', 'asc'),
@@ -684,6 +837,7 @@ export function subscribeTicketMessages(
       q,
       (snap) => {
         if (disposed) return;
+        sdkDelivered = true;
         const items = snap.docs.map((d) =>
           mapTicketMessageDoc(d.id, d.data() as Record<string, unknown>)
         );
@@ -957,46 +1111,77 @@ export async function createSupportTicket(params: {
     (driveAttachments.length > 0 ? `[Allegato: ${driveAttachments[0].name}]` : subject);
   const lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const ticketRef = doc(db, TICKETS_COLLECTION, ticketId);
-    const msgRef = doc(db, TICKETS_COLLECTION, ticketId, 'messages', messageId);
+  const ticketPayload = {
+    id: ticketId,
+    ticketNumber,
+    subject,
+    category: params.category,
+    priority: params.priority,
+    status: 'nuovo',
+    requesterUid: actor.uid,
+    requesterEmail: actor.email,
+    requesterEmailHash,
+    requesterName: actor.displayName,
+    assignedToEmail: '',
+    assignedToName: '',
+    lastMessagePreview,
+    messageCount: 1,
+    closedAtMs: 0,
+  };
+  const messagePayload = {
+    id: messageId,
+    ticketId,
+    senderUid: actor.uid,
+    senderEmail: actor.email,
+    senderName: actor.displayName,
+    senderRole: 'requester',
+    kind: 'message',
+    body,
+    attachments: driveAttachments,
+  };
 
-    batch.set(ticketRef, {
-      id: ticketId,
-      ticketNumber,
-      subject,
-      category: params.category,
-      priority: params.priority,
-      status: 'nuovo',
-      requesterUid: actor.uid,
-      requesterEmail: actor.email,
-      requesterEmailHash,
-      requesterName: actor.displayName,
-      assignedToEmail: '',
-      assignedToName: '',
-      lastMessagePreview,
-      messageCount: 1,
-      closedAtMs: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const ticketRef = doc(db, TICKETS_COLLECTION, ticketId);
+      const msgRef = doc(db, TICKETS_COLLECTION, ticketId, 'messages', messageId);
 
-    batch.set(msgRef, {
-      id: messageId,
-      ticketId,
-      senderUid: actor.uid,
-      senderEmail: actor.email,
-      senderName: actor.displayName,
-      senderRole: 'requester',
-      kind: 'message',
-      body,
-      attachments: driveAttachments,
-      createdAt: serverTimestamp(),
-    });
+      batch.set(ticketRef, {
+        ...ticketPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${TICKETS_COLLECTION}/${ticketId}`);
+      batch.set(msgRef, {
+        ...messagePayload,
+        createdAt: serverTimestamp(),
+      });
+
+      return batch;
+    },
+    [
+      {
+        type: 'set',
+        path: `${TICKETS_COLLECTION}/${ticketId}`,
+        exists: false,
+        data: {
+          ...ticketPayload,
+          createdAt: REST_SERVER_TIMESTAMP,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${TICKETS_COLLECTION}/${ticketId}/messages/${messageId}`,
+        exists: false,
+        data: {
+          ...messagePayload,
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${TICKETS_COLLECTION}/${ticketId}`
+  );
 
   // Send ticket notification exclusively to helpdesk@gruppoks.it
   const categoryLabel =
@@ -1073,36 +1258,69 @@ export async function replyToSupportTicket(params: {
     nextStatus = 'in_lavorazione';
   }
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
-    const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  const assignedToEmail = params.ticket.assignedToEmail || actor.email;
+  const assignedToName = params.ticket.assignedToName || actor.displayName;
+  const replyMessagePayload = {
+    id: messageId,
+    ticketId: safeTicketId,
+    senderUid: actor.uid,
+    senderEmail: actor.email,
+    senderName: actor.displayName,
+    senderRole: 'helpdesk',
+    kind: 'message',
+    body,
+    attachments: driveAttachments,
+  };
 
-    batch.update(ticketRef, {
-      status: nextStatus,
-      assignedToEmail: params.ticket.assignedToEmail || actor.email,
-      assignedToName: params.ticket.assignedToName || actor.displayName,
-      lastMessagePreview,
-      messageCount: increment(1),
-      closedAtMs: 0,
-      updatedAt: serverTimestamp(),
-    });
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
+      const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
-    batch.set(msgRef, {
-      id: messageId,
-      ticketId: safeTicketId,
-      senderUid: actor.uid,
-      senderEmail: actor.email,
-      senderName: actor.displayName,
-      senderRole: 'helpdesk',
-      kind: 'message',
-      body,
-      attachments: driveAttachments,
-      createdAt: serverTimestamp(),
-    });
+      batch.update(ticketRef, {
+        status: nextStatus,
+        assignedToEmail,
+        assignedToName,
+        lastMessagePreview,
+        messageCount: increment(1),
+        closedAtMs: 0,
+        updatedAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`);
+      batch.set(msgRef, {
+        ...replyMessagePayload,
+        createdAt: serverTimestamp(),
+      });
+
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${TICKETS_COLLECTION}/${safeTicketId}`,
+        data: {
+          status: nextStatus,
+          assignedToEmail,
+          assignedToName,
+          lastMessagePreview,
+          messageCount: restIncrement(1),
+          closedAtMs: 0,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`,
+        exists: false,
+        data: {
+          ...replyMessagePayload,
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`
+  );
 
   const categoryLabel =
     TICKET_CATEGORIES.find((c) => c.id === params.ticket.category)?.label || params.ticket.category;
@@ -1188,36 +1406,67 @@ export async function updateTicketWorkflowStatus(params: {
   const messageBody = cleanNote ? `${statusText}\n${cleanNote}` : statusText;
   const lastMessagePreview = messageBody.replace(/\s+/g, ' ').slice(0, 300);
 
-  await commitBatch(() => {
-    const batch = writeBatch(db);
-    const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
-    const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
+  const statusMessagePayload = {
+    id: messageId,
+    ticketId: safeTicketId,
+    senderUid: actor.uid,
+    senderEmail: actor.email,
+    senderName: actor.displayName,
+    senderRole: 'helpdesk',
+    kind: 'status_change',
+    body: messageBody,
+    attachments: [],
+  };
 
-    batch.update(ticketRef, {
-      status: nextStatus,
-      assignedToEmail,
-      assignedToName,
-      lastMessagePreview,
-      messageCount: increment(1),
-      closedAtMs,
-      updatedAt: serverTimestamp(),
-    });
+  await commitBatch(
+    () => {
+      const batch = writeBatch(db);
+      const ticketRef = doc(db, TICKETS_COLLECTION, safeTicketId);
+      const msgRef = doc(db, TICKETS_COLLECTION, safeTicketId, 'messages', messageId);
 
-    batch.set(msgRef, {
-      id: messageId,
-      ticketId: safeTicketId,
-      senderUid: actor.uid,
-      senderEmail: actor.email,
-      senderName: actor.displayName,
-      senderRole: 'helpdesk',
-      kind: 'status_change',
-      body: messageBody,
-      attachments: [],
-      createdAt: serverTimestamp(),
-    });
+      batch.update(ticketRef, {
+        status: nextStatus,
+        assignedToEmail,
+        assignedToName,
+        lastMessagePreview,
+        messageCount: increment(1),
+        closedAtMs,
+        updatedAt: serverTimestamp(),
+      });
 
-    return batch;
-  }, `${TICKETS_COLLECTION}/${safeTicketId}`);
+      batch.set(msgRef, {
+        ...statusMessagePayload,
+        createdAt: serverTimestamp(),
+      });
+
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: `${TICKETS_COLLECTION}/${safeTicketId}`,
+        data: {
+          status: nextStatus,
+          assignedToEmail,
+          assignedToName,
+          lastMessagePreview,
+          messageCount: restIncrement(1),
+          closedAtMs,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${TICKETS_COLLECTION}/${safeTicketId}/messages/${messageId}`,
+        exists: false,
+        data: {
+          ...statusMessagePayload,
+          createdAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    `${TICKETS_COLLECTION}/${safeTicketId}`
+  );
 
   const categoryLabel =
     TICKET_CATEGORIES.find((c) => c.id === params.ticket.category)?.label || params.ticket.category;
