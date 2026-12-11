@@ -31,8 +31,15 @@ export type GeminiAssistTask =
   | 'draft_email'
   | 'rewrite_email'
   | 'extract_event'
+  | 'extract_sheet_row'
   | 'drive_assist'
   | 'chat';
+
+export interface ExtractedSheetRowResult {
+  headers: string[];
+  values: string[];
+  summary: string;
+}
 
 export interface ExtractedCalendarEvent {
   summary: string;
@@ -145,6 +152,8 @@ const SYSTEM_INSTRUCTIONS: Record<GeminiAssistTask, string> = {
     "Sei un assistente email professionale integrato in Zeno Mail. Riscrivi e migliora il testo dell'email fornito rendendolo chiaro, naturale e professionale. Restituisci solo il testo riscritto senza commenti aggiuntivi.",
   extract_event:
     "Estrai i dettagli di un eventuale evento o riunione dal testo dell'email e restituisci ESCLUSIVAMENTE un oggetto JSON valido con queste esatte chiavi: summary (stringa), startDateTime (stringa ISO 8601 locale YYYY-MM-DDTHH:mm oppure vuota se non trovata), endDateTime (stringa ISO 8601 locale YYYY-MM-DDTHH:mm oppure vuota), location (stringa), attendees (array di indirizzi email), description (stringa breve). Non aggiungere markdown o testo fuori dal JSON.",
+  extract_sheet_row:
+    "Sei un estrattore di dati strutturati per Google Fogli integrato in Zeno Mail. Restituisci ESCLUSIVAMENTE un oggetto JSON valido con queste chiavi esatte: headers (array di stringhe con i nomi colonna), values (array di stringhe della STESSA lunghezza di headers, uno per ogni colonna nell'ordine esatto), summary (frase brevissima in italiano che riassume cosa è stato estratto). Regole ferree: non inventare mai importi, date, codici o nomi assenti dal testo; se un campo non è presente lascia stringa vuota \"\". Se l'utente fornisce già le colonne del foglio, devi restituire ESATTAMENTE quelle stesse colonne in headers nello stesso ordine. Se le colonne fornite sono vuote (foglio nuovo), proponi 4-7 intestazioni italiane pulite adatte al contenuto (es. Data, Mittente, Riferimento, Importo, Scadenza, Stato, Note). Usa date in formato DD/MM/YYYY compatibile con Google Fogli Italia (o segui lo stile delle righe di esempio se fornite). Non aggiungere markdown né testo fuori dal JSON.",
   drive_assist:
     'Sei un assistente produttività integrato in Zeno Workspace. Analizza le informazioni dei documenti e file forniti e rispondi in italiano in modo chiaro, preciso e utile.',
   chat:
@@ -214,7 +223,7 @@ export async function askGeminiAssist(
   return callGeminiEndpoint({
     prompt: promptParts.join('\n\n'),
     systemInstruction,
-    ...(task === 'extract_event' && {
+    ...((task === 'extract_event' || task === 'extract_sheet_row') && {
       generationConfig: { responseMimeType: 'application/json' },
     }),
   });
@@ -244,6 +253,71 @@ export async function extractCalendarEventFromEmail(
       ? parsed.attendees.filter((a): a is string => typeof a === 'string' && a.includes('@'))
       : [],
     description: typeof parsed.description === 'string' ? parsed.description.trim() : '',
+  };
+}
+
+export async function extractSheetRowFromEmail(
+  token: string,
+  params: {
+    sourceText: string;
+    emailMeta: string;
+    headers: string[];
+    sampleRows?: string[][];
+    userNote?: string;
+  }
+): Promise<ExtractedSheetRowResult> {
+  const todayIt = new Date().toLocaleDateString('it-IT');
+  const cleanHeaders = params.headers.map((h) => h.trim());
+  const hasExistingHeaders = cleanHeaders.some((h) => h.length > 0);
+  const samplePreview = (params.sampleRows || [])
+    .slice(0, 3)
+    .map((r, idx) => `Riga esempio ${idx + 2}: ${JSON.stringify(r.slice(0, cleanHeaders.length || 12))}`)
+    .join('\n');
+
+  const promptLines = [
+    `Data odierna di riferimento: ${todayIt}`,
+    hasExistingHeaders
+      ? `Colonne esistenti nel foglio (${cleanHeaders.length}, mantieni ordine esatto): ${JSON.stringify(cleanHeaders)}`
+      : 'Il foglio di destinazione è vuoto (nessuna intestazione nella riga 1): proponi 4-7 colonne chiare in italiano e i relativi valori.',
+    samplePreview ? `Righe di esempio per formato valori:\n${samplePreview}` : '',
+    params.userNote?.trim() ? `Indicazione extra dell'utente: ${params.userNote.trim()}` : '',
+  ].filter(Boolean);
+
+  const raw = await askGeminiAssist(token, {
+    task: 'extract_sheet_row',
+    prompt: promptLines.join('\n\n'),
+    context: `${params.emailMeta.trim()}\n\nTesto sorgente:\n${params.sourceText.trim().slice(0, 14_000)}`,
+  });
+
+  const parsed = JSON.parse(stripJsonFences(raw)) as {
+    headers?: unknown;
+    values?: unknown;
+    summary?: unknown;
+  };
+
+  const outHeaders = hasExistingHeaders
+    ? cleanHeaders
+    : Array.isArray(parsed.headers)
+    ? parsed.headers
+        .map((h) => String(h ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 16)
+    : [];
+
+  if (outHeaders.length === 0) {
+    throw new Error('Impossibile determinare le colonne dal risultato AI.');
+  }
+
+  const rawVals = Array.isArray(parsed.values) ? parsed.values : [];
+  const outValues = outHeaders.map((_, idx) => {
+    const v = rawVals[idx];
+    return v === null || v === undefined ? '' : String(v).trim();
+  });
+
+  return {
+    headers: outHeaders,
+    values: outValues,
+    summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
   };
 }
 

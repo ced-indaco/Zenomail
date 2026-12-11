@@ -127,6 +127,15 @@ export async function handleGeminiAssistRequest(
       '"attendees" (array di stringhe con soli indirizzi email validi trovati nella conversazione, senza duplicati), ' +
       '"description" (breve ordine del giorno in italiano estratto dall’email).';
     contents = `${prompt ? `${prompt}\n\n` : ''}Email da cui estrarre l'evento:\n\n${context}`.trim();
+  } else if (task === 'extract_sheet_row') {
+    responseMimeType = 'application/json';
+    systemInstruction =
+      'Sei un estrattore di dati strutturati per Google Fogli integrato in Zeno Mail. ' +
+      'Restituisci ESCLUSIVAMENTE un oggetto JSON valido con le chiavi esatte: "headers" (array di stringhe), ' +
+      '"values" (array di stringhe della stessa lunghezza di headers) e "summary" (breve riepilogo in italiano). ' +
+      'Non inventare mai valori assenti dal contesto: lascia "" se un dato non è presente. ' +
+      'Se sono fornite colonne esistenti, mantieni esattamente quelle nello stesso ordine.';
+    contents = `${prompt ? `${prompt}\n\n` : ''}Contenuto da estrarre:\n\n${context}`.trim();
   } else if (task === 'drive_assist') {
     systemInstruction +=
       ' Elabora il contenuto del documento Google Drive fornito secondo le istruzioni dell’utente (riassunto chiaro per punti o traduzione fedele mantenendo la struttura).';

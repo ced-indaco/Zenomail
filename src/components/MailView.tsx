@@ -52,10 +52,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
+  PanelRightOpen,
   Paperclip,
   Pencil,
   PenSquare,
   Plus,
+  Presentation,
   Printer,
   RefreshCw,
   Reply,
@@ -216,6 +218,14 @@ import {
   type ZenoCollabDraft,
 } from '../lib/liveEmailService';
 import { LifecycleStartModal } from './LifecycleStartModal';
+import { EmailToSheetModal, type EmailToSheetSource } from './EmailToSheetModal';
+import { WorkspaceQuickEditDrawer } from './WorkspaceQuickEditDrawer';
+import {
+  extractWorkspaceDocLinksFromMessage,
+  parseWorkspaceDocUrl,
+  WORKSPACE_EMBED_META,
+  type WorkspaceDocLink,
+} from '../lib/workspaceLinks';
 import {
   classifyEmailForLifecycle,
   DEFAULT_LIFECYCLE_TEMPLATES,
@@ -580,6 +590,9 @@ export const MailView: React.FC<MailViewProps> = ({
     title: string;
     webViewLink: string;
   } | null>(null);
+  const [emailToSheetSource, setEmailToSheetSource] = useState<EmailToSheetSource | null>(null);
+  const [quickEditWorkspaceLink, setQuickEditWorkspaceLink] = useState<WorkspaceDocLink | null>(null);
+  const pendingSheetSelectionRef = useRef<string>('');
 
   const [ruleModal, setRuleModal] = useState<{
     threadId: string;
@@ -3443,6 +3456,51 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  const handleOpenEmailToSheet = async (thread: ThreadSummary) => {
+    const capturedSelection =
+      pendingSheetSelectionRef.current || window.getSelection()?.toString().trim() || '';
+    pendingSheetSelectionRef.current = '';
+    const full = await resolveFullThreadItem(thread).catch(() => thread);
+    const msgsChronological = [
+      ...(full.messages.length > 0 ? full.messages : [full.lastMessage]),
+    ].sort((a, b) => a.internalDate - b.internalDate);
+    const blocks = msgsChronological.map((m) => {
+      const dt = m.internalDate ? new Date(m.internalDate).toLocaleString('it-IT') : '';
+      const sender = m.fromName ? `${m.fromName} <${m.fromEmail}>` : m.fromEmail || '';
+      const bodyTxt = m.textBody?.trim() || htmlToCleanText(m.htmlBody || '') || m.snippet || '';
+      return [`Da: ${sender}`, dt ? `Data: ${dt}` : '', bodyTxt].filter(Boolean).join('\n');
+    });
+    const fullText = blocks.join('\n\n---\n\n').trim();
+    if (!fullText && !capturedSelection) {
+      onNotify('Questa email non contiene testo leggibile da estrarre.', 'error');
+      return;
+    }
+    const last = full.lastMessage || thread.lastMessage;
+    setEmailToSheetSource({
+      subject: last.subject || '(senza oggetto)',
+      fromLabel: last.fromName ? `${last.fromName} <${last.fromEmail}>` : last.fromEmail || '',
+      dateLabel: last.internalDate ? new Date(last.internalDate).toLocaleString('it-IT') : '',
+      fullText,
+      selectedText: capturedSelection,
+    });
+  };
+
+  const handleEmailBodyWorkspaceLinkClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const rawHref = anchor.getAttribute('href') || anchor.href || '';
+    if (!rawHref.toLowerCase().includes('docs.google.com')) return;
+    const parsed = parseWorkspaceDocUrl(rawHref, anchor.textContent || undefined);
+    if (!parsed) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setQuickEditWorkspaceLink(parsed);
+  };
+
   const openSnoozePicker = (targetThreads: ThreadSummary[]) => {
     if (targetThreads.length === 0) return;
     const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -5006,6 +5064,18 @@ export const MailView: React.FC<MailViewProps> = ({
               </button>
               <button
                 type="button"
+                onMouseDown={() => {
+                  pendingSheetSelectionRef.current = window.getSelection()?.toString().trim() || '';
+                }}
+                onClick={() => void handleOpenEmailToSheet(thread)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/70"
+                title="Estrai dati strutturati dall'email (o dal testo evidenziato) in una riga di Google Fogli"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                Invia a Foglio
+              </button>
+              <button
+                type="button"
                 onClick={() => openSnoozePicker([liveThread])}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 title="Posticipa questa email a più tardi"
@@ -6072,6 +6142,43 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
                     )}
 
+                    {(() => {
+                      const workspaceDocLinks = extractWorkspaceDocLinksFromMessage(
+                        msg.htmlBody,
+                        msg.textBody
+                      );
+                      if (workspaceDocLinks.length === 0) return null;
+                      return (
+                        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            <PanelRightOpen className="h-3 w-3" />
+                            Apri qui:
+                          </span>
+                          {workspaceDocLinks.map((docLink) => {
+                            const meta = WORKSPACE_EMBED_META[docLink.kind];
+                            const DocIcon =
+                              docLink.kind === 'spreadsheets'
+                                ? FileSpreadsheet
+                                : docLink.kind === 'presentation'
+                                ? Presentation
+                                : FileText;
+                            return (
+                              <button
+                                key={docLink.key}
+                                type="button"
+                                onClick={() => setQuickEditWorkspaceLink(docLink)}
+                                className={`inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${meta.chipClass}`}
+                                title={`Apri "${docLink.label}" (${meta.name}) nel pannello interno`}
+                              >
+                                <DocIcon className={`h-3.5 w-3.5 shrink-0 ${meta.iconColorClass}`} />
+                                <span className="truncate">{docLink.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+
                     {/* White paper container preserves HTML email contrast in both light & dark modes */}
                     <div
                       data-email-paper="1"
@@ -6080,6 +6187,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       {sanitizedHtml ? (
                         <div
                           className="email-html-body"
+                          onClick={handleEmailBodyWorkspaceLinkClick}
                           dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
                         />
                       ) : (
@@ -8630,6 +8738,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       {openedMsgEmail.bodyHtml ? (
                         <div
                           className="email-html-body"
+                          onClick={handleEmailBodyWorkspaceLinkClick}
                           dangerouslySetInnerHTML={{
                             __html: sanitizeEmailHtmlWithImages(openedMsgEmail.bodyHtml),
                           }}
@@ -10052,6 +10161,23 @@ export const MailView: React.FC<MailViewProps> = ({
           </button>
         </div>
       )}
+      <EmailToSheetModal
+        token={token}
+        userEmail={userEmail}
+        source={emailToSheetSource}
+        onClose={() => setEmailToSheetSource(null)}
+        onOpenSheetInDrawer={(sheetLink) => {
+          setEmailToSheetSource(null);
+          setQuickEditWorkspaceLink(sheetLink);
+        }}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+      />
+      <WorkspaceQuickEditDrawer
+        token={token}
+        link={quickEditWorkspaceLink}
+        onClose={() => setQuickEditWorkspaceLink(null)}
+      />
     </div>
   );
 };

@@ -2042,6 +2042,96 @@ export async function updateGoogleSpreadsheetValues(
   };
 }
 
+function parseRowNumberFromA1Range(range: string): number | null {
+  const bang = range.includes('!') ? range.split('!').pop() || range : range;
+  const match = bang.match(/^[A-Za-z]+(\d+)/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) && n >= 1 ? n : null;
+}
+
+export async function appendGoogleSpreadsheetRow(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string | undefined,
+  rowValues: string[]
+): Promise<{ updatedRange: string; updatedRowNumber: number | null }> {
+  const safeSheet = sheetTitle
+    ? `'${sheetTitle.replace(/'/g, "''")}'!A1`
+    : 'A1';
+  const res = await googleApiFetch<{
+    updates?: { updatedRange?: string };
+  }>(
+    token,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${encodeURIComponent(safeSheet)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS&includeValuesInResponse=false`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        majorDimension: 'ROWS',
+        values: [rowValues],
+      }),
+    }
+  );
+  const updatedRange = res.updates?.updatedRange || safeSheet;
+  return {
+    updatedRange,
+    updatedRowNumber: parseRowNumberFromA1Range(updatedRange),
+  };
+}
+
+export async function updateGoogleSpreadsheetSingleRow(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string | undefined,
+  rowNumber: number,
+  rowValues: string[]
+): Promise<{ updatedRange: string; updatedRowNumber: number }> {
+  const safeRow = Math.max(1, Math.floor(rowNumber));
+  const endCol = columnIndexToLetter(Math.max(1, rowValues.length));
+  const a1Range = sheetTitle
+    ? `'${sheetTitle.replace(/'/g, "''")}'!A${safeRow}:${endCol}${safeRow}`
+    : `A${safeRow}:${endCol}${safeRow}`;
+  const res = await googleApiFetch<{ updatedRange?: string }>(
+    token,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${encodeURIComponent(a1Range)}?valueInputOption=USER_ENTERED`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        range: a1Range,
+        majorDimension: 'ROWS',
+        values: [rowValues],
+      }),
+    }
+  );
+  return {
+    updatedRange: res.updatedRange || a1Range,
+    updatedRowNumber: safeRow,
+  };
+}
+
+export async function getDriveFileTitle(
+  token: string,
+  fileId: string
+): Promise<{ name: string; mimeType?: string } | null> {
+  const cleanId = fileId.trim();
+  if (!/^[a-zA-Z0-9_-]{10,128}$/.test(cleanId)) return null;
+  try {
+    const res = await googleApiFetch<{ id?: string; name?: string; mimeType?: string }>(
+      token,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        cleanId
+      )}?fields=id,name,mimeType&supportsAllDrives=true`
+    );
+    return res?.name ? { name: res.name, mimeType: res.mimeType } : null;
+  } catch {
+    return null;
+  }
+}
+
 // ==========================================
 // GOOGLE DOCS API v1
 // ==========================================
