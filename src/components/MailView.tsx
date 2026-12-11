@@ -208,6 +208,13 @@ import { IcsInviteCard } from './IcsInviteCard';
 import { MailMergeModal } from './MailMergeModal';
 import { ShareThreadModal } from './ShareThreadModal';
 import { EmailContactInput } from './EmailContactInput';
+import { LiveEmailBlockCard } from './LiveEmailBlockCard';
+import {
+  deleteCollabDraft,
+  extractLiveBlockIdsFromEmail,
+  stripHydratedLiveBlockHtml,
+  type ZenoCollabDraft,
+} from '../lib/liveEmailService';
 import { LifecycleStartModal } from './LifecycleStartModal';
 import {
   classifyEmailForLifecycle,
@@ -281,6 +288,8 @@ interface MailViewProps {
   lifecycleTemplates?: ZenoLifecycleTemplate[];
   onOpenLifecycleCase?: (caseId: string) => void;
   onOpenLifecycleTemplateStudio?: (initialTemplateId?: string) => void;
+  collabDrafts?: ZenoCollabDraft[];
+  onOpenCollabDraft?: (draft: ZenoCollabDraft) => void;
   onWorkspaceMutated?: () => void;
 }
 
@@ -321,6 +330,7 @@ const SOLE_TO_ME_FOLDER_ID = '__SOLE_TO_ME__';
 const SCHEDULED_FOLDER_ID = '__SCHEDULED__';
 const SNOOZED_FOLDER_ID = '__SNOOZED__';
 const FOLLOWUP_FOLDER_ID = '__FOLLOWUPS__';
+const COLLAB_DRAFTS_FOLDER_ID = '__COLLAB_DRAFTS__';
 const TAG_LABEL_PREFIX = ZENO_TAG_LABEL_PREFIX;
 
 async function blobToBase64String(blob: Blob): Promise<string> {
@@ -437,8 +447,15 @@ export const MailView: React.FC<MailViewProps> = ({
   lifecycleTemplates = DEFAULT_LIFECYCLE_TEMPLATES,
   onOpenLifecycleCase,
   onOpenLifecycleTemplateStudio,
+  collabDrafts = [],
+  onOpenCollabDraft,
   onWorkspaceMutated,
 }) => {
+  const [confirmDeleteCollabId, setConfirmDeleteCollabId] = useState<string | null>(null);
+  const activeCollabDraftCount = useMemo(
+    () => collabDrafts.filter((d) => d.status === 'draft').length,
+    [collabDrafts]
+  );
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
@@ -1165,7 +1182,8 @@ export const MailView: React.FC<MailViewProps> = ({
       if (
         activeFolder === SCHEDULED_FOLDER_ID ||
         activeFolder === SNOOZED_FOLDER_ID ||
-        activeFolder === FOLLOWUP_FOLDER_ID
+        activeFolder === FOLLOWUP_FOLDER_ID ||
+        activeFolder === COLLAB_DRAFTS_FOLDER_ID
       ) {
         folderAbortRef.current?.abort();
         setLoadingList(false);
@@ -1400,7 +1418,8 @@ export const MailView: React.FC<MailViewProps> = ({
       if (
         activeFolder === SCHEDULED_FOLDER_ID ||
         activeFolder === SNOOZED_FOLDER_ID ||
-        activeFolder === FOLLOWUP_FOLDER_ID
+        activeFolder === FOLLOWUP_FOLDER_ID ||
+        activeFolder === COLLAB_DRAFTS_FOLDER_ID
       ) {
         return;
       }
@@ -2775,6 +2794,7 @@ export const MailView: React.FC<MailViewProps> = ({
     if (activeFolder === SCHEDULED_FOLDER_ID) return 'Invio programmato';
     if (activeFolder === SNOOZED_FOLDER_ID) return 'Posticipate';
     if (activeFolder === FOLLOWUP_FOLDER_ID) return 'In attesa di risposta (Follow-up)';
+    if (activeFolder === COLLAB_DRAFTS_FOLDER_ID) return 'Bozze condivise';
     if (activeFolder === GROUP_ALL_ID) return 'Tutti i Gruppi';
     if (activeFolder.startsWith(GROUP_PREFIX)) {
       const key = activeFolder.slice(GROUP_PREFIX.length);
@@ -4495,7 +4515,8 @@ export const MailView: React.FC<MailViewProps> = ({
     if (
       activeFolder === SCHEDULED_FOLDER_ID ||
       activeFolder === SNOOZED_FOLDER_ID ||
-      activeFolder === FOLLOWUP_FOLDER_ID
+      activeFolder === FOLLOWUP_FOLDER_ID ||
+      activeFolder === COLLAB_DRAFTS_FOLDER_ID
     )
       return;
 
@@ -5474,8 +5495,13 @@ export const MailView: React.FC<MailViewProps> = ({
             const isExpanded = expandedMessages[msg.id] ?? true;
             const isHighlightedUnread =
               msg.isUnread || highlightedUnreadMsgIds.includes(msg.id);
-            const sanitizedHtml = msg.htmlBody
-              ? sanitizeEmailHtmlWithImages(msg.htmlBody, cidMapsByMsgId[msg.id] || {})
+            const liveBlockIds = extractLiveBlockIdsFromEmail(msg.htmlBody, msg.textBody);
+            const htmlForSanitize =
+              msg.htmlBody && liveBlockIds.length > 0
+                ? stripHydratedLiveBlockHtml(msg.htmlBody, liveBlockIds)
+                : msg.htmlBody;
+            const sanitizedHtml = htmlForSanitize
+              ? sanitizeEmailHtmlWithImages(htmlForSanitize, cidMapsByMsgId[msg.id] || {})
               : '';
             const visibleAttachments = msg.attachments.filter(
               (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
@@ -5966,6 +5992,23 @@ export const MailView: React.FC<MailViewProps> = ({
                         });
                       }}
                     />
+
+                    {liveBlockIds.length > 0 && (
+                      <div className="my-2 space-y-2">
+                        {liveBlockIds.map((blockId) => (
+                          <LiveEmailBlockCard
+                            key={blockId}
+                            blockId={blockId}
+                            googleToken={token}
+                            userEmail={userEmail}
+                            userName={userName}
+                            onNotify={(text, kind) =>
+                              onNotify(text, kind === 'error' ? 'error' : 'success')
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
 
                     {visibleAttachments.length > 0 && (
                       <div className="mb-4 flex flex-wrap gap-2">
@@ -6676,31 +6719,54 @@ export const MailView: React.FC<MailViewProps> = ({
                 const isDropTarget = draggingThreadIds.length > 0 && isDroppableFolder(f.id);
                 const isDropHover = dragOverFolderId === f.id;
                 return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => selectFolderFromAside(f.id)}
-                    {...getFolderDropProps(f.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      isDropHover
-                        ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
-                        : active
-                        ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
-                        : isDropTarget
-                        ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
-                        : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {unread > 0 && (
-                      <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
-                        {unread}
+                  <React.Fragment key={f.id}>
+                    <button
+                      type="button"
+                      onClick={() => selectFolderFromAside(f.id)}
+                      {...getFolderDropProps(f.id)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                        isDropHover
+                          ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5] dark:ring-[#479EF5]'
+                          : active
+                          ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                          : isDropTarget
+                          ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:outline-sky-700/70 dark:hover:bg-slate-800'
+                          : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span className="truncate">{f.label}</span>
                       </span>
+                      {unread > 0 && (
+                        <span className="ml-2 font-mono text-[11px] font-semibold tabular-nums">
+                          {unread}
+                        </span>
+                      )}
+                    </button>
+                    {f.id === 'DRAFT' && (
+                      <button
+                        type="button"
+                        onClick={() => selectFolderFromAside(COLLAB_DRAFTS_FOLDER_ID)}
+                        title="Bozze email in co-authoring in tempo reale con colleghi del dominio"
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                          activeFolder === COLLAB_DRAFTS_FOLDER_ID
+                            ? 'bg-orange-100/90 font-semibold text-orange-800 dark:bg-orange-950/60 dark:text-orange-300'
+                            : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 truncate">
+                          <Users className="h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
+                          <span className="truncate">Bozze condivise</span>
+                        </span>
+                        {activeCollabDraftCount > 0 && (
+                          <span className="ml-2 font-mono text-[11px] font-semibold text-orange-600 tabular-nums dark:text-orange-400">
+                            {activeCollabDraftCount}
+                          </span>
+                        )}
+                      </button>
                     )}
-                  </button>
+                  </React.Fragment>
                 );
               })}
 
@@ -7193,6 +7259,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   <option value={FOLLOWUP_FOLDER_ID}>
                     In attesa ({followUpItems.filter((i) => i.status === 'waiting' || i.status === 'due').length})
                   </option>
+                  <option value={COLLAB_DRAFTS_FOLDER_ID}>
+                    Bozze condivise ({activeCollabDraftCount})
+                  </option>
                   <option value={GROUP_ALL_ID}>Gruppi — Tutti</option>
                   {allGroups.map((g) => (
                     <option key={g.key} value={`${GROUP_PREFIX}${g.key}`}>
@@ -7421,6 +7490,155 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
                     </div>
                   ))
+                )
+              ) : activeFolder === COLLAB_DRAFTS_FOLDER_ID ? (
+                collabDrafts.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+                    <Users className="h-10 w-10 text-slate-300 dark:text-slate-700" />
+                    <p className="mt-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      Nessuna bozza condivisa
+                    </p>
+                    <p className="mt-1 max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                      Apri una nuova email e clicca <strong>Co-author</strong> per scrivere a quattro mani con i colleghi del tuo dominio con cursori live e commenti a margine.
+                    </p>
+                  </div>
+                ) : (
+                  collabDrafts.map((cd) => {
+                    const isMine = normalizeEmailKey(cd.ownerEmail) === normalizeEmailKey(userEmail);
+                    const statusBadge =
+                      cd.status === 'sent'
+                        ? {
+                            label: 'Inviata',
+                            cls: 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                          }
+                        : cd.reviewStatus === 'ready'
+                        ? {
+                            label: 'Pronta',
+                            cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
+                          }
+                        : {
+                            label: 'In modifica',
+                            cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
+                          };
+                    return (
+                      <div
+                        key={cd.id}
+                        className="space-y-2 border-b border-slate-100 px-4 py-3 transition-colors hover:bg-orange-50/40 dark:border-slate-800/80 dark:hover:bg-orange-950/15"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onOpenCollabDraft?.(cd)}
+                          className="w-full text-left space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                              {cd.subject.trim() || '(Senza oggetto)'}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${statusBadge.cls}`}
+                            >
+                              {statusBadge.label}
+                            </span>
+                          </div>
+                          <div className="truncate text-[11px] text-slate-600 dark:text-slate-300">
+                            {cd.to.trim() ? `A: ${cd.to}` : 'Destinatario non ancora inserito'}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span>{isMine ? 'Creata da te' : `Di ${cd.ownerName}`}</span>
+                            <span>
+                              · {cd.collaborators.length + 1}{' '}
+                              {cd.collaborators.length === 0 ? 'partecipante' : 'partecipanti'}
+                            </span>
+                            {cd.liveBlockIds.length > 0 && (
+                              <span className="inline-flex items-center gap-0.5 font-semibold text-orange-700 dark:text-orange-300">
+                                · <LayoutGrid className="h-3 w-3" /> {cd.liveBlockIds.length}
+                              </span>
+                            )}
+                            {cd.unresolvedCommentCount > 0 && (
+                              <span className="font-semibold text-orange-700 dark:text-orange-300">
+                                · {cd.unresolvedCommentCount}{' '}
+                                {cd.unresolvedCommentCount === 1 ? 'commento' : 'commenti'}
+                              </span>
+                            )}
+                            {cd.updatedAtMs > 0 && (
+                              <span className="ml-auto tabular-nums">
+                                {formatOutlookDate(cd.updatedAtMs)}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1 overflow-hidden">
+                            {cd.collaborators.slice(0, 4).map((m) => (
+                              <span
+                                key={m.emailHash}
+                                title={m.email}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold text-white"
+                                style={{ backgroundColor: m.color }}
+                              >
+                                {(m.name || m.email).slice(0, 2).toUpperCase()}
+                              </span>
+                            ))}
+                            {cd.collaborators.length > 4 && (
+                              <span className="text-[10px] text-slate-400">
+                                +{cd.collaborators.length - 4}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenCollabDraft?.(cd)}
+                              className="rounded-md border border-orange-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-orange-700 hover:bg-orange-50 dark:border-orange-800 dark:bg-slate-900 dark:text-orange-300"
+                            >
+                              {cd.status === 'sent' ? 'Apri archivio' : 'Modifica insieme'}
+                            </button>
+                            {isMine &&
+                              (confirmDeleteCollabId === cd.id ? (
+                                <div className="flex items-center gap-1 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void deleteCollabDraft(cd.id)
+                                        .then(() => {
+                                          setConfirmDeleteCollabId(null);
+                                          onNotify('Bozza condivisa eliminata.', 'success');
+                                        })
+                                        .catch((err) =>
+                                          onNotify(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Errore eliminazione bozza.',
+                                            'error'
+                                          )
+                                        );
+                                    }}
+                                    className="rounded-md bg-red-600 px-2 py-1 font-semibold text-white hover:bg-red-700"
+                                  >
+                                    Conferma
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteCollabId(null)}
+                                    className="px-1.5 py-1 text-slate-500 hover:text-slate-700"
+                                  >
+                                    Annulla
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCollabId(cd.id)}
+                                  className="rounded-md px-2 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+                                >
+                                  Elimina
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
                 )
               ) : activeFolder === SNOOZED_FOLDER_ID ? (
                 snoozedItems.length === 0 ? (

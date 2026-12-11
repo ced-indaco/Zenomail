@@ -60,6 +60,11 @@ import {
   upsertSavedAccount,
 } from './lib/workspaceAuth';
 import {
+  markCollabDraftSent,
+  subscribeCollabDraftsList,
+  type ZenoCollabDraft,
+} from './lib/liveEmailService';
+import {
   ChatAppNotConfiguredError,
   createTask,
   DriveFile,
@@ -351,11 +356,15 @@ export default function App() {
     nonce: number;
   } | null>(null);
 
+  const [collabDrafts, setCollabDrafts] = useState<ZenoCollabDraft[]>([]);
+
   interface PendingSendItem {
     id: string;
     payload: ComposePayload;
     followUpDays?: number;
     activeDraftId?: string;
+    collabDraftId?: string;
+    liveBlockIds?: string[];
     sessionInitial: ComposeInitialState;
     secondsLeft: number;
   }
@@ -593,6 +602,16 @@ export default function App() {
     const email = user?.email || '';
     const uid = user?.uid || '';
     if (!token || needsAuth || !email || !uid || !user?.emailVerified) {
+      setCollabDrafts([]);
+      return;
+    }
+    return subscribeCollabDraftsList(uid, email, setCollabDrafts);
+  }, [token, needsAuth, user?.email, user?.uid, user?.emailVerified]);
+
+  useEffect(() => {
+    const email = user?.email || '';
+    const uid = user?.uid || '';
+    if (!token || needsAuth || !email || !uid || !user?.emailVerified) {
       setLifecycles([]);
       setLifecycleTemplates(DEFAULT_LIFECYCLE_TEMPLATES);
       return;
@@ -695,6 +714,13 @@ export default function App() {
       setPendingSend((prev) => (prev?.id === current.id ? null : prev));
       try {
       const res = await sendEmail(curToken, current.payload);
+      if (current.collabDraftId) {
+        void markCollabDraftSent(
+          current.collabDraftId,
+          res?.threadId || '',
+          current.liveBlockIds
+        ).catch(() => {});
+      }
       if (current.activeDraftId) {
         await deleteDraft(curToken, current.activeDraftId).catch(() => {});
         setDraftDirtyTick((n) => n + 1);
@@ -3080,6 +3106,23 @@ export default function App() {
               onOpenLifecycleTemplateStudio={(initialTemplateId) => {
                 setLifecycleStudioState({ open: true, initialTemplateId });
               }}
+              collabDrafts={collabDrafts}
+              onOpenCollabDraft={(draft) =>
+                handleOpenCompose({
+                  mode: 'draft',
+                  draftId:
+                    draft.ownerUid === user?.uid && draft.gmailDraftId
+                      ? draft.gmailDraftId
+                      : undefined,
+                  to: draft.to,
+                  cc: draft.cc,
+                  bcc: draft.bcc,
+                  subject: draft.subject,
+                  initialBodyHtml: draft.bodyHtml,
+                  collabDraftId: draft.id,
+                  initialLiveBlockIds: draft.liveBlockIds,
+                })
+              }
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             />
           </div>
@@ -3499,6 +3542,7 @@ export default function App() {
               initial={session.initial}
               token={token}
               userEmail={userEmail}
+              userName={userName}
               signature={preferences.signature}
               contacts={contacts}
               minimized={session.isMinimized}
@@ -3549,6 +3593,8 @@ export default function App() {
                   payload: queueData.payload,
                   followUpDays: queueData.followUpDays,
                   activeDraftId: queueData.activeDraftId,
+                  collabDraftId: queueData.collabDraftId,
+                  liveBlockIds: queueData.liveBlockIds,
                   sessionInitial: queueData.sessionInitial,
                   secondsLeft: 5,
                 });

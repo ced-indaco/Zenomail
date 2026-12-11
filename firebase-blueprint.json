@@ -787,6 +787,225 @@
         "toStageLabel",
         "createdAt"
       ]
+    },
+    "ZenoCollabDraft": {
+      "title": "ZenoCollabDraft",
+      "description": "Collaborative email draft shared among verified colleagues in the same Workspace organization before sending.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerEmail": { "type": "string", "maxLength": 254 },
+        "ownerEmailHash": { "type": "string", "maxLength": 64 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "workspaceDomain": { "type": "string", "maxLength": 120 },
+        "collaboratorHashes": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 15 },
+        "collaborators": { "type": "array", "items": { "type": "object" }, "maxItems": 15 },
+        "to": { "type": "string", "maxLength": 4000 },
+        "cc": { "type": "string", "maxLength": 4000 },
+        "bcc": { "type": "string", "maxLength": 4000 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "bodyHtml": { "type": "string", "maxLength": 120000 },
+        "liveBlockIds": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 8 },
+        "status": { "type": "string", "enum": ["draft", "sent"] },
+        "reviewStatus": { "type": "string", "enum": ["editing", "ready"] },
+        "sentThreadId": { "type": "string", "maxLength": 128 },
+        "gmailDraftId": { "type": "string", "maxLength": 128 },
+        "revision": { "type": "integer" },
+        "commentCount": { "type": "integer" },
+        "unresolvedCommentCount": { "type": "integer" },
+        "lastEditorUid": { "type": "string", "maxLength": 128 },
+        "lastEditorEmail": { "type": "string", "maxLength": 254 },
+        "lastEditorName": { "type": "string", "maxLength": 120 },
+        "lastEditorSessionId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerEmail",
+        "ownerEmailHash",
+        "ownerName",
+        "workspaceDomain",
+        "collaboratorHashes",
+        "collaborators",
+        "to",
+        "cc",
+        "bcc",
+        "subject",
+        "bodyHtml",
+        "liveBlockIds",
+        "status",
+        "reviewStatus",
+        "sentThreadId",
+        "gmailDraftId",
+        "revision",
+        "commentCount",
+        "unresolvedCommentCount",
+        "lastEditorUid",
+        "lastEditorEmail",
+        "lastEditorName",
+        "lastEditorSessionId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoCollabCursor": {
+      "title": "ZenoCollabCursor",
+      "description": "Ephemeral real-time collaborator cursor and active field presence for a shared email draft.",
+      "type": "object",
+      "properties": {
+        "emailHash": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 120 },
+        "color": { "type": "string", "maxLength": 20 },
+        "field": { "type": "string", "enum": ["to", "cc", "bcc", "subject", "editor", "idle"] },
+        "charOffset": { "type": "integer" },
+        "selectionEnd": { "type": "integer" },
+        "caretX": { "type": "integer" },
+        "caretY": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "emailHash",
+        "ownerUid",
+        "email",
+        "name",
+        "color",
+        "field",
+        "charOffset",
+        "selectionEnd",
+        "caretX",
+        "caretY",
+        "active",
+        "updatedAt"
+      ]
+    },
+    "ZenoCollabComment": {
+      "title": "ZenoCollabComment",
+      "description": "Margin comment attached to a collaborative email draft with optional quoted text and resolution status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "draftId": { "type": "string", "maxLength": 128 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorEmail": { "type": "string", "maxLength": 254 },
+        "authorEmailHash": { "type": "string", "maxLength": 64 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "authorColor": { "type": "string", "maxLength": 20 },
+        "quote": { "type": "string", "maxLength": 280 },
+        "body": { "type": "string", "maxLength": 1500 },
+        "resolved": { "type": "boolean" },
+        "resolvedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "draftId",
+        "authorUid",
+        "authorEmail",
+        "authorEmailHash",
+        "authorName",
+        "authorColor",
+        "quote",
+        "body",
+        "resolved",
+        "resolvedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoLiveBlock": {
+      "title": "ZenoLiveBlock",
+      "description": "Interactive live email block (poll, approval checklist, or progress table) synchronized in real time and optionally bidirectionally linked to Google Tasks or Sheets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["poll", "checklist", "table"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "subtitle": { "type": "string", "maxLength": 280 },
+        "status": { "type": "string", "enum": ["open", "locked"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerEmail": { "type": "string", "maxLength": 254 },
+        "ownerEmailHash": { "type": "string", "maxLength": 64 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "workspaceDomain": { "type": "string", "maxLength": 120 },
+        "allowOrgAccess": { "type": "boolean" },
+        "participantHashes": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 30 },
+        "allowMultiple": { "type": "boolean" },
+        "approvalMode": { "type": "boolean" },
+        "options": { "type": "array", "items": { "type": "object" }, "maxItems": 8 },
+        "items": { "type": "array", "items": { "type": "object" }, "maxItems": 12 },
+        "columns": { "type": "array", "items": { "type": "string", "maxLength": 80 }, "maxItems": 5 },
+        "rows": { "type": "array", "items": { "type": "object" }, "maxItems": 12 },
+        "syncProvider": { "type": "string", "enum": ["none", "tasks", "sheets"] },
+        "syncResourceId": { "type": "string", "maxLength": 200 },
+        "syncSubId": { "type": "string", "maxLength": 200 },
+        "syncTitle": { "type": "string", "maxLength": 200 },
+        "syncUrl": { "type": "string", "maxLength": 500 },
+        "lastSyncedAtMs": { "type": "integer" },
+        "pendingExternalPush": { "type": "boolean" },
+        "lastUpdatedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "subtitle",
+        "status",
+        "ownerUid",
+        "ownerEmail",
+        "ownerEmailHash",
+        "ownerName",
+        "workspaceDomain",
+        "allowOrgAccess",
+        "participantHashes",
+        "allowMultiple",
+        "approvalMode",
+        "options",
+        "items",
+        "columns",
+        "rows",
+        "syncProvider",
+        "syncResourceId",
+        "syncSubId",
+        "syncTitle",
+        "syncUrl",
+        "lastSyncedAtMs",
+        "pendingExternalPush",
+        "lastUpdatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoLiveBlockVote": {
+      "title": "ZenoLiveBlockVote",
+      "description": "Conflict-free per-user poll ballot document keyed by voter SHA-256 email hash.",
+      "type": "object",
+      "properties": {
+        "blockId": { "type": "string", "maxLength": 128 },
+        "voterUid": { "type": "string", "maxLength": 128 },
+        "voterEmail": { "type": "string", "maxLength": 254 },
+        "voterEmailHash": { "type": "string", "maxLength": 64 },
+        "voterName": { "type": "string", "maxLength": 120 },
+        "optionIds": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 8 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "blockId",
+        "voterUid",
+        "voterEmail",
+        "voterEmailHash",
+        "voterName",
+        "optionIds",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -849,6 +1068,36 @@
         "$ref": "#/entities/ZenoLifecycleEvent"
       },
       "description": "Immutable Email Lifecycle timeline audit events bound synchronously to the parent lifecycle owner."
+    },
+    "/zeno_collab_drafts/{draftId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoCollabDraft"
+      },
+      "description": "Collaborative email drafts accessible strictly to their owner and invited colleagues in collaboratorHashes within the same Workspace organization."
+    },
+    "/zeno_collab_drafts/{draftId}/cursors/{emailHash}": {
+      "schema": {
+        "$ref": "#/entities/ZenoCollabCursor"
+      },
+      "description": "Real-time collaborator cursor positions scoped to the parent collaborative draft."
+    },
+    "/zeno_collab_drafts/{draftId}/comments/{commentId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoCollabComment"
+      },
+      "description": "Margin comments scoped to the parent collaborative draft."
+    },
+    "/zeno_live_blocks/{blockId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoLiveBlock"
+      },
+      "description": "Interactive embedded email blocks (polls, checklists/approvals, progress tables) accessible to their owner, explicit recipients in participantHashes, or verified colleagues in the same Workspace organization when allowOrgAccess is true."
+    },
+    "/zeno_live_blocks/{blockId}/votes/{voterEmailHash}": {
+      "schema": {
+        "$ref": "#/entities/ZenoLiveBlockVote"
+      },
+      "description": "Per-user poll ballot documents scoped to the parent live block."
     }
   }
 }

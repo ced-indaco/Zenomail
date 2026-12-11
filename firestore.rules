@@ -1539,5 +1539,701 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
     }
+
+    // =========================================================
+    // COLLABORATIVE EMAIL DRAFTS & SYNCHRONIZED LIVE BLOCKS
+    // =========================================================
+
+    function isInternalWorkspaceGroupDomain(domain) {
+      return domain in [
+        'indaco-servizi.eu',
+        'ks-servizi.eu',
+        'spmitalia.it',
+        'mcpitalia.it',
+        'itco-italia.it',
+        'whybrid.it',
+        'am-italia.it',
+        'am-italia.eu',
+        'esa-italia.it',
+        'esa-italia.eu',
+        'giorgi-italia.it',
+        'gf-italia.it',
+        'cams.srl',
+        'ergata.it',
+        'gruppoks.it',
+        'klimec.it',
+        'masrl.it',
+        'mcautomationsrl.it'
+      ];
+    }
+
+    function canCollaborateInWorkspace(ownerDomain, callerDomain) {
+      return ownerDomain is string
+        && callerDomain is string
+        && ownerDomain.size() > 0
+        && callerDomain.size() > 0
+        && !isPublicMailDomain(ownerDomain)
+        && !isPublicMailDomain(callerDomain)
+        && (
+          ownerDomain == callerDomain
+          || (isInternalWorkspaceGroupDomain(ownerDomain) && isInternalWorkspaceGroupDomain(callerDomain))
+        );
+    }
+
+    function isValidCollabDraft(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'collaboratorHashes',
+          'collaborators',
+          'to',
+          'cc',
+          'bcc',
+          'subject',
+          'bodyHtml',
+          'liveBlockIds',
+          'status',
+          'reviewStatus',
+          'sentThreadId',
+          'gmailDraftId',
+          'revision',
+          'commentCount',
+          'unresolvedCommentCount',
+          'lastEditorUid',
+          'lastEditorEmail',
+          'lastEditorName',
+          'lastEditorSessionId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'collaboratorHashes',
+          'collaborators',
+          'to',
+          'cc',
+          'bcc',
+          'subject',
+          'bodyHtml',
+          'liveBlockIds',
+          'status',
+          'reviewStatus',
+          'sentThreadId',
+          'gmailDraftId',
+          'revision',
+          'commentCount',
+          'unresolvedCommentCount',
+          'lastEditorUid',
+          'lastEditorEmail',
+          'lastEditorName',
+          'lastEditorSessionId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.workspaceDomain is string && data.workspaceDomain.size() >= 3 && data.workspaceDomain.size() <= 120
+        && !isPublicMailDomain(data.workspaceDomain)
+        && data.collaboratorHashes is list && data.collaboratorHashes.size() <= 15
+        && data.collaborators is list && data.collaborators.size() <= 15
+        && data.collaboratorHashes.size() == data.collaborators.size()
+        && data.to is string && data.to.size() <= 4000
+        && data.cc is string && data.cc.size() <= 4000
+        && data.bcc is string && data.bcc.size() <= 4000
+        && data.subject is string && data.subject.size() <= 500
+        && data.bodyHtml is string && data.bodyHtml.size() <= 120000
+        && data.liveBlockIds is list && data.liveBlockIds.size() <= 8
+        && data.status in ['draft', 'sent']
+        && data.reviewStatus in ['editing', 'ready']
+        && data.sentThreadId is string && data.sentThreadId.size() <= 128
+        && data.gmailDraftId is string && data.gmailDraftId.size() <= 128
+        && data.revision is int && data.revision >= 0 && data.revision <= 1000000
+        && data.commentCount is int && data.commentCount >= 0 && data.commentCount <= 5000
+        && data.unresolvedCommentCount is int && data.unresolvedCommentCount >= 0 && data.unresolvedCommentCount <= 5000
+        && data.lastEditorUid is string && data.lastEditorUid.size() <= 128
+        && data.lastEditorEmail is string && data.lastEditorEmail.size() <= 254
+        && data.lastEditorName is string && data.lastEditorName.size() <= 120
+        && data.lastEditorSessionId is string && data.lastEditorSessionId.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isCollabDraftMemberData(draftData) {
+      return isVerifiedUser()
+        && (
+          draftData.ownerUid == request.auth.uid
+          || (
+            currentUserEmailHash() in draftData.collaboratorHashes
+            && canCollaborateInWorkspace(draftData.workspaceDomain, userEmailDomain())
+          )
+        );
+    }
+
+    function isCollabDraftMember(draftId) {
+      return exists(/databases/$(database)/documents/zeno_collab_drafts/$(draftId))
+        && isCollabDraftMemberData(get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data);
+    }
+
+    function isValidCollabCursor(data) {
+      return data.keys().hasAll([
+          'emailHash',
+          'ownerUid',
+          'email',
+          'name',
+          'color',
+          'field',
+          'charOffset',
+          'selectionEnd',
+          'caretX',
+          'caretY',
+          'active',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'emailHash',
+          'ownerUid',
+          'email',
+          'name',
+          'color',
+          'field',
+          'charOffset',
+          'selectionEnd',
+          'caretX',
+          'caretY',
+          'active',
+          'updatedAt'
+        ])
+        && isValidSha256(data.emailHash)
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.name is string && data.name.size() <= 120
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 20
+        && data.field in ['to', 'cc', 'bcc', 'subject', 'editor', 'idle']
+        && data.charOffset is int && data.charOffset >= 0 && data.charOffset <= 120000
+        && data.selectionEnd is int && data.selectionEnd >= 0 && data.selectionEnd <= 120000
+        && data.caretX is int && data.caretX >= 0 && data.caretX <= 10000
+        && data.caretY is int && data.caretY >= 0 && data.caretY <= 50000
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCollabComment(data) {
+      return data.keys().hasAll([
+          'id',
+          'draftId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'authorColor',
+          'quote',
+          'body',
+          'resolved',
+          'resolvedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'draftId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'authorColor',
+          'quote',
+          'body',
+          'resolved',
+          'resolvedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.draftId)
+        && data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128
+        && data.authorEmail is string && data.authorEmail.size() >= 3 && data.authorEmail.size() <= 254
+        && isValidSha256(data.authorEmailHash)
+        && data.authorName is string && data.authorName.size() <= 120
+        && data.authorColor is string && data.authorColor.size() >= 4 && data.authorColor.size() <= 20
+        && data.quote is string && data.quote.size() <= 280
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1500
+        && data.resolved is bool
+        && data.resolvedByName is string && data.resolvedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveBlock(data) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'title',
+          'subtitle',
+          'status',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'allowOrgAccess',
+          'participantHashes',
+          'allowMultiple',
+          'approvalMode',
+          'options',
+          'items',
+          'columns',
+          'rows',
+          'syncProvider',
+          'syncResourceId',
+          'syncSubId',
+          'syncTitle',
+          'syncUrl',
+          'lastSyncedAtMs',
+          'pendingExternalPush',
+          'lastUpdatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'kind',
+          'title',
+          'subtitle',
+          'status',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'allowOrgAccess',
+          'participantHashes',
+          'allowMultiple',
+          'approvalMode',
+          'options',
+          'items',
+          'columns',
+          'rows',
+          'syncProvider',
+          'syncResourceId',
+          'syncSubId',
+          'syncTitle',
+          'syncUrl',
+          'lastSyncedAtMs',
+          'pendingExternalPush',
+          'lastUpdatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.kind in ['poll', 'checklist', 'table']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.subtitle is string && data.subtitle.size() <= 280
+        && data.status in ['open', 'locked']
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.workspaceDomain is string && data.workspaceDomain.size() <= 120
+        && data.allowOrgAccess is bool
+        && data.participantHashes is list && data.participantHashes.size() <= 30
+        && data.allowMultiple is bool
+        && data.approvalMode is bool
+        && data.options is list && data.options.size() <= 8
+        && data.items is list && data.items.size() <= 12
+        && data.columns is list && data.columns.size() <= 5
+        && data.rows is list && data.rows.size() <= 12
+        && data.syncProvider in ['none', 'tasks', 'sheets']
+        && data.syncResourceId is string && data.syncResourceId.size() <= 200
+        && data.syncSubId is string && data.syncSubId.size() <= 200
+        && data.syncTitle is string && data.syncTitle.size() <= 200
+        && data.syncUrl is string && data.syncUrl.size() <= 500
+        && (data.syncUrl == '' || data.syncUrl.matches('^https://.*'))
+        && data.lastSyncedAtMs is int && data.lastSyncedAtMs >= 0 && data.lastSyncedAtMs <= 9999999999999
+        && data.pendingExternalPush is bool
+        && data.lastUpdatedByName is string && data.lastUpdatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canAccessLiveBlockData(blockData) {
+      return isVerifiedUser()
+        && (
+          blockData.ownerUid == request.auth.uid
+          || currentUserEmailHash() in blockData.participantHashes
+          || (
+            blockData.allowOrgAccess == true
+            && canCollaborateInWorkspace(blockData.workspaceDomain, userEmailDomain())
+          )
+        );
+    }
+
+    function isValidLiveBlockVote(data) {
+      return data.keys().hasAll([
+          'blockId',
+          'voterUid',
+          'voterEmail',
+          'voterEmailHash',
+          'voterName',
+          'optionIds',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'blockId',
+          'voterUid',
+          'voterEmail',
+          'voterEmailHash',
+          'voterName',
+          'optionIds',
+          'updatedAt'
+        ])
+        && isValidDocId(data.blockId)
+        && data.voterUid is string && data.voterUid.size() >= 1 && data.voterUid.size() <= 128
+        && data.voterEmail is string && data.voterEmail.size() >= 3 && data.voterEmail.size() <= 254
+        && isValidSha256(data.voterEmailHash)
+        && data.voterName is string && data.voterName.size() <= 120
+        && data.optionIds is list && data.optionIds.size() <= 8
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_collab_drafts/{draftId} {
+      allow get: if isValidDocId(draftId)
+        && isCollabDraftMemberData(existing());
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || (
+            currentUserEmailHash() in existing().collaboratorHashes
+            && !isPublicMailDomain(userEmailDomain())
+          )
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(draftId)
+        && isValidCollabDraft(incoming())
+        && incoming().id == draftId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().workspaceDomain == userEmailDomain()
+        && incoming().status == 'draft'
+        && incoming().reviewStatus == 'editing'
+        && incoming().sentThreadId == ''
+        && incoming().revision == 1
+        && incoming().commentCount == 0
+        && incoming().unresolvedCommentCount == 0
+        && incoming().lastEditorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidDocId(draftId)
+        && isValidCollabDraft(incoming())
+        && isCollabDraftMemberData(existing())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().workspaceDomain == existing().workspaceDomain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Collaborative content edit while draft is open
+          (
+            existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().lastEditorUid == request.auth.uid
+            && incoming().revision >= existing().revision
+            && incoming().revision <= existing().revision + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'to',
+              'cc',
+              'bcc',
+              'subject',
+              'bodyHtml',
+              'liveBlockIds',
+              'gmailDraftId',
+              'revision',
+              'lastEditorUid',
+              'lastEditorEmail',
+              'lastEditorName',
+              'lastEditorSessionId',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Toggle collaborator readiness state while draft is open
+          (
+            existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reviewStatus',
+              'lastEditorUid',
+              'lastEditorEmail',
+              'lastEditorName',
+              'updatedAt'
+            ])
+            && incoming().lastEditorUid == request.auth.uid
+          )
+          ||
+          // Action: Update comment counters synchronously with margin comment changes
+          (
+            incoming().commentCount >= 0
+            && incoming().unresolvedCommentCount >= 0
+            && incoming().unresolvedCommentCount <= incoming().commentCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'commentCount',
+              'unresolvedCommentCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner manages invited same-domain collaborators while draft is open
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'collaboratorHashes',
+              'collaborators',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner marks draft as sent (terminal lock)
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'draft'
+            && incoming().status == 'sent'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'sentThreadId',
+              'liveBlockIds',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(draftId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /cursors/{emailHash} {
+        allow get: if isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && isCollabDraftMember(draftId);
+
+        allow list: if isValidDocId(draftId)
+          && isCollabDraftMember(draftId);
+
+        allow create, update: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && emailHash == currentUserEmailHash()
+          && isCollabDraftMember(draftId)
+          && isValidCollabCursor(incoming())
+          && incoming().emailHash == emailHash
+          && incoming().ownerUid == request.auth.uid
+          && incoming().email.lower() == currentUserEmailLower()
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && (
+            emailHash == currentUserEmailHash()
+            || get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data.ownerUid == request.auth.uid
+          );
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId);
+
+        allow list: if isValidDocId(draftId)
+          && isCollabDraftMember(draftId);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && isValidCollabComment(incoming())
+          && incoming().id == commentId
+          && incoming().draftId == draftId
+          && incoming().authorUid == request.auth.uid
+          && incoming().authorEmail.lower() == currentUserEmailLower()
+          && incoming().authorEmailHash == currentUserEmailHash()
+          && incoming().resolved == false
+          && incoming().resolvedByName == ''
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && isValidCollabComment(incoming())
+          && incoming().id == existing().id
+          && incoming().draftId == existing().draftId
+          && incoming().authorUid == existing().authorUid
+          && incoming().authorEmail == existing().authorEmail
+          && incoming().authorEmailHash == existing().authorEmailHash
+          && incoming().authorName == existing().authorName
+          && incoming().authorColor == existing().authorColor
+          && incoming().quote == existing().quote
+          && incoming().body == existing().body
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'resolved',
+            'resolvedByName',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && (
+            existing().authorUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data.ownerUid == request.auth.uid
+          );
+      }
+    }
+
+    match /zeno_live_blocks/{blockId} {
+      allow get: if isValidDocId(blockId)
+        && canAccessLiveBlockData(existing());
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(blockId)
+        && isValidLiveBlock(incoming())
+        && incoming().id == blockId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().workspaceDomain == userEmailDomain()
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidDocId(blockId)
+        && isValidLiveBlock(incoming())
+        && canAccessLiveBlockData(existing())
+        && incoming().id == existing().id
+        && incoming().kind == existing().kind
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().workspaceDomain == existing().workspaceDomain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Participant updates interactive checklist items while block is open
+          (
+            existing().kind == 'checklist'
+            && existing().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'items',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Participant updates interactive progress table rows while block is open
+          (
+            existing().kind == 'table'
+            && existing().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'rows',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner grants recipient hashes or toggles access / lock status / external sync metadata
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'participantHashes',
+              'allowOrgAccess',
+              'status',
+              'syncProvider',
+              'syncResourceId',
+              'syncSubId',
+              'syncTitle',
+              'syncUrl',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'items',
+              'columns',
+              'rows',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(blockId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /votes/{voterEmailHash} {
+        allow get: if isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data);
+
+        allow list: if isValidDocId(blockId)
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data);
+
+        allow create, update: if isVerifiedUser()
+          && isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && voterEmailHash == currentUserEmailHash()
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.kind == 'poll'
+          && get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.status == 'open'
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data)
+          && isValidLiveBlockVote(incoming())
+          && incoming().blockId == blockId
+          && incoming().voterUid == request.auth.uid
+          && incoming().voterEmail.lower() == currentUserEmailLower()
+          && incoming().voterEmailHash == voterEmailHash
+          && (
+            get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.allowMultiple == true
+            || incoming().optionIds.size() <= 1
+          )
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && (
+            voterEmailHash == currentUserEmailHash()
+            || get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.ownerUid == request.auth.uid
+          );
+      }
+    }
   }
 }

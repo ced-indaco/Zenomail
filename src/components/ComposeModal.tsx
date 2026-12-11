@@ -4,12 +4,14 @@ import {
   AlertTriangle,
   Bold,
   Check,
+  CheckCircle2,
   Clock,
   GripHorizontal,
   HardDrive,
   Hourglass,
   ImagePlus,
   Italic,
+  LayoutGrid,
   Link2,
   List,
   ListOrdered,
@@ -27,6 +29,7 @@ import {
   Sparkles,
   Trash2,
   Underline,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -59,7 +62,42 @@ import {
 } from '../lib/zenoDragDrop';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { EmailContactInput } from './EmailContactInput';
-import { isInternalWorkspaceDomain, isPublicMailDomain } from '../lib/presenceService';
+import { CollabDraftPanel } from './CollabDraftPanel';
+import { LiveBlockBuilderModal } from './LiveBlockBuilderModal';
+import { LiveEmailBlockCard } from './LiveEmailBlockCard';
+import { auth } from '../lib/workspaceAuth';
+import {
+  isInternalWorkspaceDomain,
+  isPublicMailDomain,
+  normalizeEmailKey,
+} from '../lib/presenceService';
+import {
+  buildLiveBlockEmailFallbackHtml,
+  clearCollabCursor,
+  COLLAB_CURSOR_IDLE_MS,
+  COLLAB_CURSOR_THROTTLE_MS,
+  COLLAB_DRAFT_SAVE_DEBOUNCE_MS,
+  createCollabDraft,
+  extractEmailsFromHeaderList,
+  generateCollabSessionId,
+  getEditorCharOffsets,
+  getLiveBlockById,
+  grantLiveBlockParticipants,
+  markCollabDraftSent,
+  measureCharOffsetCoords,
+  restoreEditorCharOffsets,
+  setCollabDraftReviewStatus,
+  subscribeCollabComments,
+  subscribeCollabCursors,
+  subscribeCollabDraft,
+  updateCollabDraftContent,
+  upsertCollabCursor,
+  type CollabFieldName,
+  type ZenoCollabComment,
+  type ZenoCollabCursor,
+  type ZenoCollabDraft,
+  type ZenoLiveBlock,
+} from '../lib/liveEmailService';
 import {
   ExternalMonitorPortal,
   openExternalMonitorWindow,
@@ -136,6 +174,8 @@ export interface ComposeInitialState {
   initialAttachments?: OutgoingAttachment[];
   initialFollowUpDays?: number;
   requestReadReceipt?: boolean;
+  collabDraftId?: string;
+  initialLiveBlockIds?: string[];
 }
 
 interface ComposeModalProps {
@@ -143,6 +183,7 @@ interface ComposeModalProps {
   initial: ComposeInitialState | null;
   token: string;
   userEmail?: string;
+  userName?: string;
   signature: string;
   contacts: WorkspaceContact[];
   minimized?: boolean;
@@ -160,6 +201,8 @@ interface ComposeModalProps {
     payload: ComposePayload;
     followUpDays?: number;
     activeDraftId?: string;
+    collabDraftId?: string;
+    liveBlockIds?: string[];
     sessionInitial: ComposeInitialState;
   }) => void;
   onAuthExpired: () => void;
@@ -179,6 +222,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   initial,
   token,
   userEmail,
+  userName = '',
   signature,
   contacts,
   minimized,
@@ -204,6 +248,37 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [subject, setSubject] = useState('');
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
   const [bodyVersion, setBodyVersion] = useState(0);
+
+  // Co-authoring & live interactive email blocks state
+  const [collabDraftId, setCollabDraftId] = useState<string | null>(null);
+  const [collabDraft, setCollabDraft] = useState<ZenoCollabDraft | null>(null);
+  const [collabCursors, setCollabCursors] = useState<ZenoCollabCursor[]>([]);
+  const [collabComments, setCollabComments] = useState<ZenoCollabComment[]>([]);
+  const [collabPanelOpen, setCollabPanelOpen] = useState(false);
+  const [collabCreating, setCollabCreating] = useState(false);
+  const [collabReviewBusy, setCollabReviewBusy] = useState(false);
+  const [collabSyncState, setCollabSyncState] = useState<'idle' | 'saving' | 'synced' | 'error'>('idle');
+  const [collabNowMs, setCollabNowMs] = useState(() => Date.now());
+  const [liveBlockIds, setLiveBlockIds] = useState<string[]>([]);
+  const [liveBlocksCache, setLiveBlocksCache] = useState<Record<string, ZenoLiveBlock>>({});
+  const [liveBlockBuilderOpen, setLiveBlockBuilderOpen] = useState(false);
+  const [liveBlocksExpanded, setLiveBlocksExpanded] = useState(true);
+
+  const collabSessionIdRef = useRef<string>(generateCollabSessionId());
+  const collabRevisionRef = useRef<number>(0);
+  const collabHydratedRef = useRef<boolean>(false);
+  const collabApplyingRemoteRef = useRef<boolean>(false);
+  const collabLastSyncedKeyRef = useRef<string>('');
+  const collabSaveTimerRef = useRef<number | null>(null);
+  const collabLastCursorAtRef = useRef<number>(0);
+  const collabLastCursorSigRef = useRef<string>('');
+  const collabIsNonOwnerRef = useRef<boolean>(false);
+
+  const currentUserUid = auth.currentUser?.uid || '';
+  const effectiveUserName = userName || auth.currentUser?.displayName || (userEmail ? userEmail.split('@')[0] : 'Utente');
+  const isCollabOwner = !collabDraft || !currentUserUid || collabDraft.ownerUid === currentUserUid;
+  const isCollabReadOnly = Boolean(collabDraft && collabDraft.status === 'sent');
+  collabIsNonOwnerRef.current = Boolean(collabDraft && currentUserUid && collabDraft.ownerUid !== currentUserUid);
 
   const userOrgDomain = useMemo(() => {
     if (!userEmail) return null;
@@ -720,6 +795,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setFollowUpDays(initial.initialFollowUpDays || 3);
     setRequestReadReceipt(Boolean(initial.requestReadReceipt));
     setDraftStatus(initial.draftId ? 'saved' : 'idle');
+    setCollabDraftId(initial.collabDraftId || null);
+    setCollabDraft(null);
+    setCollabCursors([]);
+    setCollabComments([]);
+    setCollabPanelOpen(Boolean(initial.collabDraftId));
+    setCollabSyncState('idle');
+    collabHydratedRef.current = false;
+    collabRevisionRef.current = 0;
+    collabLastSyncedKeyRef.current = '';
+    setLiveBlockIds(initial.initialLiveBlockIds ? [...initial.initialLiveBlockIds].slice(0, 8) : []);
+    setLiveBlocksExpanded(true);
 
     // Position bottom-right on first open if not placed yet (cascaded slightly for multi-draft sessions)
     setWindowPos((prev) => {
@@ -820,6 +906,342 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setBodyVersion(0);
   }, [open, initial, signature, clampWindowRect, windowSize.w, windowSize.h]);
 
+  // Expire idle remote collaborator cursors periodically while a shared draft is open
+  useEffect(() => {
+    if (!open || !collabDraftId) return;
+    const timer = window.setInterval(() => setCollabNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, [open, collabDraftId]);
+
+  // Subscribe to collaborative draft document, live cursors, and margin comments
+  useEffect(() => {
+    if (!open || !collabDraftId) return;
+    const activeId = collabDraftId;
+    const actor = effectiveUserName;
+    const unsubDraft = subscribeCollabDraft(
+      activeId,
+      (remote) => {
+        if (!remote) {
+          setCollabDraft(null);
+          return;
+        }
+        setCollabDraft(remote);
+        const isFirstHydration = !collabHydratedRef.current;
+        const isFromOtherSession =
+          remote.lastEditorSessionId !== collabSessionIdRef.current;
+        if (isFirstHydration || (isFromOtherSession && remote.revision >= collabRevisionRef.current)) {
+          collabHydratedRef.current = true;
+          collabRevisionRef.current = remote.revision;
+          const safeRemoteHtml = DOMPurify.sanitize(remote.bodyHtml || '<p><br></p>', {
+            ALLOW_DATA_ATTR: true,
+            ALLOWED_URI_REGEXP:
+              /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+          });
+          collabLastSyncedKeyRef.current = JSON.stringify([
+            remote.to,
+            remote.cc,
+            remote.bcc,
+            remote.subject,
+            safeRemoteHtml,
+            remote.liveBlockIds,
+          ]);
+          collabApplyingRemoteRef.current = true;
+          setTo(remote.to);
+          setCc(remote.cc);
+          setBcc(remote.bcc);
+          if (remote.cc || remote.bcc) setShowCcBcc(true);
+          setSubject(remote.subject);
+          setLiveBlockIds(remote.liveBlockIds);
+          if (editorRef.current && editorRef.current.innerHTML !== safeRemoteHtml) {
+            const editorEl = editorRef.current;
+            const hasFocus = editorEl.ownerDocument.activeElement === editorEl;
+            const savedOffsets = hasFocus ? getEditorCharOffsets(editorEl) : null;
+            editorEl.innerHTML = safeRemoteHtml || '<p><br></p>';
+            if (hasFocus && savedOffsets) {
+              restoreEditorCharOffsets(editorEl, savedOffsets.start, savedOffsets.end);
+            }
+            setBodyVersion((v) => v + 1);
+          }
+          queueMicrotask(() => {
+            collabApplyingRemoteRef.current = false;
+          });
+        } else if (remote.revision > collabRevisionRef.current) {
+          collabRevisionRef.current = remote.revision;
+        }
+      },
+      (msg) => {
+        onNotify(msg, 'error');
+      }
+    );
+    const unsubCursors = subscribeCollabCursors(activeId, setCollabCursors);
+    const unsubComments = subscribeCollabComments(activeId, setCollabComments);
+    return () => {
+      unsubDraft();
+      unsubCursors();
+      unsubComments();
+      void clearCollabCursor(activeId, actor);
+    };
+  }, [open, collabDraftId, effectiveUserName, onNotify]);
+
+  // Debounced sync of collaborative draft edits (minimum 1050ms debounce, skip no-ops)
+  useEffect(() => {
+    if (!open || !collabDraftId || !collabDraft || collabDraft.status !== 'draft') return;
+    if (!collabHydratedRef.current || collabApplyingRemoteRef.current) return;
+    const htmlBody = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
+    const key = JSON.stringify([to, cc, bcc, subject, htmlBody, liveBlockIds]);
+    if (key === collabLastSyncedKeyRef.current) return;
+
+    if (collabSaveTimerRef.current) {
+      window.clearTimeout(collabSaveTimerRef.current);
+    }
+    setCollabSyncState('saving');
+    collabSaveTimerRef.current = window.setTimeout(() => {
+      collabSaveTimerRef.current = null;
+      const latestHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
+      const latestKey = JSON.stringify([to, cc, bcc, subject, latestHtml, liveBlockIds]);
+      if (latestKey === collabLastSyncedKeyRef.current) {
+        setCollabSyncState('synced');
+        return;
+      }
+      void updateCollabDraftContent({
+        draftId: collabDraftId,
+        to,
+        cc,
+        bcc,
+        subject,
+        bodyHtml: latestHtml,
+        liveBlockIds,
+        gmailDraftId: isCollabOwner ? activeDraftIdRef.current || '' : collabDraft.gmailDraftId,
+        currentRevision: collabRevisionRef.current || collabDraft.revision,
+        editorName: effectiveUserName,
+        sessionId: collabSessionIdRef.current,
+      })
+        .then((nextRev) => {
+          collabRevisionRef.current = nextRev;
+          collabLastSyncedKeyRef.current = latestKey;
+          setCollabSyncState('synced');
+        })
+        .catch(() => {
+          setCollabSyncState('error');
+        });
+    }, COLLAB_DRAFT_SAVE_DEBOUNCE_MS);
+
+    return () => {
+      if (collabSaveTimerRef.current) {
+        window.clearTimeout(collabSaveTimerRef.current);
+        collabSaveTimerRef.current = null;
+      }
+    };
+  }, [open, collabDraftId, collabDraft, to, cc, bcc, subject, bodyVersion, liveBlockIds, isCollabOwner, effectiveUserName]);
+
+  const broadcastCollabCursor = useCallback(
+    (field: CollabFieldName, force = false) => {
+      if (!collabDraftId || !collabDraft || collabDraft.status !== 'draft') return;
+      const now = Date.now();
+      let charOffset = 0;
+      let selectionEnd = 0;
+      let caretX = 0;
+      let caretY = 0;
+      if (field === 'editor' && editorRef.current) {
+        const offsets = getEditorCharOffsets(editorRef.current);
+        if (offsets) {
+          charOffset = offsets.start;
+          selectionEnd = offsets.end;
+          const coords = measureCharOffsetCoords(editorRef.current, offsets.start);
+          if (coords) {
+            caretX = coords.x;
+            caretY = coords.y;
+          }
+        }
+      }
+      const sig = `${field}:${charOffset}:${selectionEnd}`;
+      if (!force && sig === collabLastCursorSigRef.current) return;
+      if (!force && now - collabLastCursorAtRef.current < COLLAB_CURSOR_THROTTLE_MS) return;
+      collabLastCursorAtRef.current = now;
+      collabLastCursorSigRef.current = sig;
+      void upsertCollabCursor({
+        draftId: collabDraftId,
+        name: effectiveUserName,
+        field,
+        charOffset,
+        selectionEnd,
+        caretX,
+        caretY,
+        active: field !== 'idle',
+      });
+    },
+    [collabDraftId, collabDraft, effectiveUserName]
+  );
+
+  const remoteActiveCursors = useMemo(() => {
+    const myNorm = normalizeEmailKey(userEmail || '');
+    return collabCursors.filter((c) => {
+      if (!c.active) return false;
+      if (c.ownerUid && currentUserUid && c.ownerUid === currentUserUid) return false;
+      if (myNorm && normalizeEmailKey(c.email) === myNorm) return false;
+      if (c.updatedAtMs && collabNowMs - c.updatedAtMs > COLLAB_CURSOR_IDLE_MS) return false;
+      return true;
+    });
+  }, [collabCursors, userEmail, currentUserUid, collabNowMs]);
+
+  const remoteEditorMarkers = useMemo(() => {
+    void bodyVersion;
+    const editorEl = editorRef.current;
+    return remoteActiveCursors
+      .filter((c) => c.field === 'editor')
+      .map((c) => {
+        const measured = editorEl ? measureCharOffsetCoords(editorEl, c.charOffset) : null;
+        return {
+          cursor: c,
+          x: measured ? measured.x : Math.max(12, c.caretX),
+          y: measured ? measured.y : Math.max(12, c.caretY),
+          height: measured ? measured.height : 18,
+        };
+      });
+  }, [remoteActiveCursors, bodyVersion]);
+
+  const renderFieldPresenceBadges = (field: 'to' | 'cc' | 'bcc' | 'subject') => {
+    const matches = remoteActiveCursors.filter((c) => c.field === field);
+    if (matches.length === 0) return null;
+    return (
+      <div className="flex items-center gap-1 shrink-0">
+        {matches.slice(0, 3).map((c) => (
+          <span
+            key={c.emailHash}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-white"
+            style={{ backgroundColor: c.color }}
+            title={`${c.name} sta modificando questo campo`}
+          >
+            {c.name.split(' ')[0]}
+          </span>
+        ))}
+      </div>
+    );
+  };
+
+  const handleStartCollabSharing = useCallback(
+    async (initialCollaborator?: { email: string; name?: string }) => {
+      setCollabCreating(true);
+      try {
+        const htmlBody = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
+        const created = await createCollabDraft({
+          ownerName: effectiveUserName,
+          to,
+          cc,
+          bcc,
+          subject,
+          bodyHtml: htmlBody,
+          liveBlockIds,
+          gmailDraftId: activeDraftIdRef.current || '',
+          sessionId: collabSessionIdRef.current,
+          initialCollaborators: initialCollaborator ? [initialCollaborator] : [],
+        });
+        collabHydratedRef.current = true;
+        collabRevisionRef.current = created.revision;
+        collabLastSyncedKeyRef.current = JSON.stringify([
+          created.to,
+          created.cc,
+          created.bcc,
+          created.subject,
+          created.bodyHtml,
+          created.liveBlockIds,
+        ]);
+        setCollabDraft(created);
+        setCollabDraftId(created.id);
+        setCollabSyncState('synced');
+        onNotify(
+          initialCollaborator
+            ? `Bozza condivisa con ${initialCollaborator.name || initialCollaborator.email}.`
+            : 'Co-authoring attivato: la bozza è ora in "Bozze condivise".',
+          'success'
+        );
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile attivare la bozza condivisa.',
+          'error'
+        );
+        throw err;
+      } finally {
+        setCollabCreating(false);
+      }
+    },
+    [effectiveUserName, to, cc, bcc, subject, liveBlockIds, onNotify]
+  );
+
+  const handleCaptureSelectionQuote = useCallback((): string => {
+    const editorEl = editorRef.current;
+    if (!editorEl) return '';
+    const sel = editorEl.ownerDocument.getSelection();
+    if (!sel || sel.rangeCount === 0) return '';
+    const range = sel.getRangeAt(0);
+    if (!editorEl.contains(range.commonAncestorContainer)) return '';
+    return sel.toString().trim();
+  }, []);
+
+  const handleToggleCollabReadyQuick = useCallback(async () => {
+    if (!collabDraft || collabDraft.status !== 'draft' || collabReviewBusy) return;
+    setCollabReviewBusy(true);
+    try {
+      const next = collabDraft.reviewStatus === 'ready' ? 'editing' : 'ready';
+      await setCollabDraftReviewStatus(collabDraft.id, next, effectiveUserName);
+      onNotify(
+        next === 'ready'
+          ? 'Bozza segnata pronta per l’invio.'
+          : 'Bozza riaperta in modifica.',
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Errore stato bozza.', 'error');
+    } finally {
+      setCollabReviewBusy(false);
+    }
+  }, [collabDraft, collabReviewBusy, effectiveUserName, onNotify]);
+
+  const handleCreatedLiveBlock = useCallback((block: ZenoLiveBlock) => {
+    setLiveBlocksCache((prev) => ({ ...prev, [block.id]: block }));
+    setLiveBlockIds((prev) => (prev.includes(block.id) ? prev : [...prev, block.id].slice(0, 8)));
+    setLiveBlocksExpanded(true);
+  }, []);
+
+  const handleRemoveLiveBlock = useCallback((blockId: string) => {
+    setLiveBlockIds((prev) => prev.filter((id) => id !== blockId));
+  }, []);
+
+  const preparePayloadWithLiveBlocks = useCallback(
+    async (basePayload: ComposePayload): Promise<ComposePayload> => {
+      if (liveBlockIds.length === 0) return basePayload;
+      const recipientEmails = extractEmailsFromHeaderList(
+        basePayload.to,
+        basePayload.cc,
+        basePayload.bcc,
+        ...(collabDraft ? [collabDraft.ownerEmail, ...collabDraft.collaborators.map((c) => c.email)] : [])
+      );
+      const chunks: string[] = [];
+      for (const id of liveBlockIds) {
+        if (basePayload.htmlBody.includes(`[zeno-live:${id}]`)) {
+          await grantLiveBlockParticipants(id, recipientEmails).catch(() => {});
+          continue;
+        }
+        const granted = await grantLiveBlockParticipants(id, recipientEmails).catch(() => null);
+        const block = granted || liveBlocksCache[id] || (await getLiveBlockById(id).catch(() => null));
+        if (block) {
+          chunks.push(buildLiveBlockEmailFallbackHtml(block));
+        }
+      }
+      if (chunks.length === 0) return basePayload;
+      return {
+        ...basePayload,
+        htmlBody: `${basePayload.htmlBody}${chunks.join('')}`,
+      };
+    },
+    [liveBlockIds, collabDraft, liveBlocksCache]
+  );
+
+  const unresolvedCollabComments = useMemo(
+    () => collabComments.filter((c) => !c.resolved).length,
+    [collabComments]
+  );
+
   const buildCurrentPayload = useCallback((): ComposePayload => {
     const cur = latestRef.current;
     const rawHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
@@ -851,6 +1273,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         if (closedOrSentRef.current) return false;
         const cur = latestRef.current;
         if (!cur.initial || !cur.token) return false;
+        if (collabIsNonOwnerRef.current) return false;
 
         const htmlBody = editorRef.current?.innerHTML || '';
         const snap = computeSnapshot(
@@ -1523,6 +1946,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const handleSendNow = async (skipAttachmentCheck = false) => {
     if (!to.trim() || submitting) return;
+    if (collabDraft && !isCollabOwner) {
+      onNotify(
+        `Solo ${collabDraft.ownerName} può inviare questa bozza condivisa. Usa "Segna pronta" per confermare la revisione.`,
+        'error'
+      );
+      return;
+    }
+    if (isCollabReadOnly) {
+      onNotify('Questa bozza condivisa è già stata inviata.', 'error');
+      return;
+    }
 
     if (!skipAttachmentCheck) {
       const check = detectForgottenAttachment(
@@ -1544,27 +1978,35 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
-    const payload = buildCurrentPayload();
+    const rawPayload = buildCurrentPayload();
 
     if (onQueueSend) {
       setSubmitting(true);
       try {
         await draftSaveChainRef.current;
+        const payload = await preparePayloadWithLiveBlocks(rawPayload);
+        if (collabDraftId) {
+          void clearCollabCursor(collabDraftId, effectiveUserName);
+        }
         closedOrSentRef.current = true;
         onQueueSend({
           payload,
           followUpDays: followUpEnabled ? followUpDays : undefined,
           activeDraftId: activeDraftIdRef.current,
+          collabDraftId: collabDraftId || undefined,
+          liveBlockIds: liveBlockIds.length > 0 ? [...liveBlockIds] : undefined,
           sessionInitial: {
             ...initial,
             mode: 'draft',
-            to: payload.to,
-            cc: payload.cc,
-            bcc: payload.bcc,
-            subject: payload.subject,
-            initialBodyHtml: payload.htmlBody,
-            initialAttachments: payload.attachments,
+            to: rawPayload.to,
+            cc: rawPayload.cc,
+            bcc: rawPayload.bcc,
+            subject: rawPayload.subject,
+            initialBodyHtml: rawPayload.htmlBody,
+            initialAttachments: rawPayload.attachments,
             draftId: activeDraftIdRef.current,
+            collabDraftId: collabDraftId || undefined,
+            initialLiveBlockIds: liveBlockIds.length > 0 ? [...liveBlockIds] : undefined,
             initialFollowUpDays: followUpEnabled ? followUpDays : undefined,
             requestReadReceipt,
           },
@@ -1580,8 +2022,14 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     try {
       // Wait for any in-flight auto-save before sending so draftId is up-to-date
       await draftSaveChainRef.current;
+      const payload = await preparePayloadWithLiveBlocks(rawPayload);
       const sentRes = await sendEmail(token, payload);
       closedOrSentRef.current = true;
+      if (collabDraftId) {
+        await markCollabDraftSent(collabDraftId, sentRes?.threadId || '', liveBlockIds).catch(
+          () => {}
+        );
+      }
       const draftToDelete = activeDraftIdRef.current;
       if (draftToDelete) {
         await deleteDraft(token, draftToDelete).catch(() => {});
@@ -1696,7 +2144,31 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       currentSnap !== lastSavedSnapshotRef.current &&
       (Boolean(activeDraftIdRef.current) || hasMeaningfulUserContent());
 
-    if (shouldSave) {
+    if (collabSaveTimerRef.current) {
+      window.clearTimeout(collabSaveTimerRef.current);
+      collabSaveTimerRef.current = null;
+    }
+    if (collabDraftId && collabDraft && collabDraft.status === 'draft') {
+      const latestHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
+      const latestKey = JSON.stringify([to, cc, bcc, subject, latestHtml, liveBlockIds]);
+      if (latestKey !== collabLastSyncedKeyRef.current) {
+        await updateCollabDraftContent({
+          draftId: collabDraftId,
+          to,
+          cc,
+          bcc,
+          subject,
+          bodyHtml: latestHtml,
+          liveBlockIds,
+          gmailDraftId: isCollabOwner ? activeDraftIdRef.current || '' : collabDraft.gmailDraftId,
+          currentRevision: collabRevisionRef.current || collabDraft.revision,
+          editorName: effectiveUserName,
+          sessionId: collabSessionIdRef.current,
+        }).catch(() => {});
+      }
+      void clearCollabCursor(collabDraftId, effectiveUserName);
+    }
+    if (shouldSave && isCollabOwner) {
       await performAutoSave(true);
     }
     closedOrSentRef.current = true;
@@ -1941,24 +2413,30 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         zIndex,
       }
     : windowPos
-    ? {
-        left: windowPos.x,
-        top: windowPos.y,
-        width: Math.min(
-          windowSize.w,
-          typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w
-        ),
-        height: Math.min(
-          windowSize.h,
-          typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h
-        ),
-        zIndex,
-      }
+    ? (() => {
+        const desiredW = windowSize.w + (collabPanelOpen ? 320 : 0);
+        const maxW = typeof window !== 'undefined' ? window.innerWidth - 16 : desiredW;
+        const clampedW = Math.min(desiredW, maxW);
+        const clampedLeft =
+          typeof window !== 'undefined'
+            ? Math.max(8, Math.min(windowPos.x, window.innerWidth - clampedW - 8))
+            : windowPos.x;
+        return {
+          left: clampedLeft,
+          top: windowPos.y,
+          width: clampedW,
+          height: Math.min(
+            windowSize.h,
+            typeof window !== 'undefined' ? window.innerHeight - 16 : windowSize.h
+          ),
+          zIndex,
+        };
+      })()
     : {
         right: 20,
         bottom: 16,
         width: Math.min(
-          windowSize.w,
+          windowSize.w + (collabPanelOpen ? 320 : 0),
           typeof window !== 'undefined' ? window.innerWidth - 16 : windowSize.w
         ),
         height: Math.min(
@@ -2287,19 +2765,39 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         {/* Action Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 dark:border-slate-800 dark:bg-slate-950">
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={!to.trim() || submitting}
-              onClick={() => void handleSendNow()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {submitting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
-              )}
-              Invia
-            </button>
+            {collabDraft && !isCollabOwner ? (
+              <button
+                type="button"
+                disabled={isCollabReadOnly || collabReviewBusy}
+                onClick={() => void handleToggleCollabReadyQuick()}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-50 ${
+                  collabDraft.reviewStatus === 'ready'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-orange-600 hover:bg-orange-700'
+                }`}
+              >
+                {collabReviewBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                {collabDraft.reviewStatus === 'ready' ? 'Pronta ✓' : 'Segna pronta'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!to.trim() || submitting || isCollabReadOnly}
+                onClick={() => void handleSendNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {isCollabReadOnly ? 'Inviata' : 'Invia'}
+              </button>
+            )}
             <button
               type="button"
               disabled={!to.trim()}
@@ -2409,6 +2907,56 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <span className="hidden md:inline">
                 {requestReadReceipt ? 'Notifica lettura: Sì' : 'Notifica lettura'}
               </span>
+            </button>
+            <button
+              type="button"
+              disabled={isCollabReadOnly || liveBlockIds.length >= 8}
+              onClick={() => setLiveBlockBuilderOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                liveBlockIds.length > 0
+                  ? 'border-orange-500 bg-orange-50 text-orange-800 dark:border-orange-500/70 dark:bg-orange-950/50 dark:text-orange-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title="Inserisci un blocco vivo sincronizzato (mini-sondaggio, checklist/approvazione Google Tasks o tabella Google Fogli)"
+            >
+              <LayoutGrid
+                className={`h-3.5 w-3.5 ${
+                  liveBlockIds.length > 0
+                    ? 'text-orange-600 dark:text-orange-400'
+                    : 'text-slate-500 dark:text-slate-300'
+                }`}
+              />
+              <span className="hidden sm:inline">Blocco vivo</span>
+              {liveBlockIds.length > 0 && (
+                <span className="ml-0.5 rounded bg-orange-600 px-1 text-[10px] font-bold text-white tabular-nums">
+                  {liveBlockIds.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCollabPanelOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                collabPanelOpen || collabDraft
+                  ? 'border-orange-500 bg-orange-50 text-orange-800 dark:border-orange-500/70 dark:bg-orange-950/50 dark:text-orange-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title="Scrivi questa bozza in tempo reale con colleghi del tuo dominio Workspace (cursori live e commenti a margine)"
+            >
+              <Users
+                className={`h-3.5 w-3.5 ${
+                  collabPanelOpen || collabDraft
+                    ? 'text-orange-600 dark:text-orange-400'
+                    : 'text-slate-500 dark:text-slate-300'
+                }`}
+              />
+              <span className="hidden sm:inline">Co-author</span>
+              {collabDraft && (collabDraft.collaborators.length > 0 || unresolvedCollabComments > 0) && (
+                <span className="ml-0.5 rounded bg-orange-600 px-1 text-[10px] font-bold text-white tabular-nums">
+                  {collabDraft.collaborators.length + 1}
+                  {unresolvedCollabComments > 0 ? ` · ${unresolvedCollabComments}` : ''}
+                </span>
+              )}
             </button>
             <input
               ref={fileInputRef}
@@ -3026,6 +3574,40 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           </div>
         )}
 
+        {/* Body row: Compose canvas + optional Co-authoring side drawer */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {collabDraft && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-orange-200 bg-orange-50/75 px-4 py-1.5 text-[11px] text-orange-900 dark:border-orange-900/50 dark:bg-orange-950/35 dark:text-orange-200">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Users className="h-3.5 w-3.5 shrink-0 text-orange-600" />
+                  <span className="truncate font-medium">
+                    {isCollabOwner
+                      ? `Bozza condivisa con ${collabDraft.collaborators.length} ${
+                          collabDraft.collaborators.length === 1 ? 'collega' : 'colleghi'
+                        }`
+                      : `Bozza condivisa da ${collabDraft.ownerName}`}
+                    {collabDraft.reviewStatus === 'ready' && collabDraft.status === 'draft'
+                      ? ' · Pronta per l’invio'
+                      : ''}
+                    {isCollabReadOnly ? ' · Inviata (sola lettura)' : ''}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 text-[10px] text-orange-700 dark:text-orange-300">
+                  {collabSyncState === 'saving' && <span>Sincronizzazione…</span>}
+                  {collabSyncState === 'synced' && <span>Sincronizzata</span>}
+                  {collabSyncState === 'error' && (
+                    <span className="text-red-600 dark:text-red-400">Errore sync</span>
+                  )}
+                  {remoteActiveCursors.length > 0 && (
+                    <span className="font-semibold">
+                      {remoteActiveCursors.map((c) => c.name.split(' ')[0]).join(', ')} online
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
         {/* Recipient Headers */}
         <div className="divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800">
           <div className="flex items-center gap-3 px-4 py-2">
@@ -3034,17 +3616,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </span>
             <EmailContactInput
               multiple
+              disabled={isCollabReadOnly}
               formatSelected="name-email"
               appendTrailingComma
               openOnFocus={false}
               value={to}
               onChange={setTo}
+              onFocus={() => broadcastCollabCursor('to', true)}
               contacts={contacts}
               ariaLabel="Destinatari A"
               placeholder="destinatario@azienda.it (separati da virgola)"
               className="flex-1"
               inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
+            {renderFieldPresenceBadges('to')}
             {!showCcBcc && (
               <button
                 type="button"
@@ -3064,17 +3649,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 </span>
                 <EmailContactInput
                   multiple
+                  disabled={isCollabReadOnly}
                   formatSelected="name-email"
                   appendTrailingComma
                   openOnFocus={false}
                   value={cc}
                   onChange={setCc}
+                  onFocus={() => broadcastCollabCursor('cc', true)}
                   contacts={contacts}
                   ariaLabel="Destinatari Cc"
                   placeholder="Copia conoscenza"
                   className="flex-1"
                   inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
                 />
+                {renderFieldPresenceBadges('cc')}
               </div>
               <div className="flex items-center gap-3 px-4 py-2">
                 <span className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -3082,17 +3670,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 </span>
                 <EmailContactInput
                   multiple
+                  disabled={isCollabReadOnly}
                   formatSelected="name-email"
                   appendTrailingComma
                   openOnFocus={false}
                   value={bcc}
                   onChange={setBcc}
+                  onFocus={() => broadcastCollabCursor('bcc', true)}
                   contacts={contacts}
                   ariaLabel="Destinatari Ccn"
                   placeholder="Copia conoscenza nascosta"
                   className="flex-1"
                   inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
                 />
+                {renderFieldPresenceBadges('bcc')}
               </div>
             </>
           )}
@@ -3104,14 +3695,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             <input
               ref={subjectInputRef}
               type="text"
+              disabled={isCollabReadOnly}
               value={subject}
               onFocus={() => {
                 lastFocusedFieldRef.current = 'subject';
+                broadcastCollabCursor('subject', true);
               }}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="Aggiungi un oggetto"
               className="w-full bg-transparent text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
+            {renderFieldPresenceBadges('subject')}
           </div>
 
           {/* External Recipient Warning (enterprise safety badge) */}
@@ -3278,29 +3872,130 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           </div>
         )}
 
+        {/* Attached live interactive email blocks strip */}
+        {liveBlockIds.length > 0 && (
+          <div className="border-b border-orange-200/80 bg-orange-50/40 px-4 py-2 dark:border-orange-900/40 dark:bg-orange-950/15">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setLiveBlocksExpanded((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-bold text-orange-800 dark:text-orange-300"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span>
+                  {liveBlockIds.length}{' '}
+                  {liveBlockIds.length === 1
+                    ? 'blocco vivo allegato'
+                    : 'blocchi vivi allegati'}
+                </span>
+                <span className="font-normal text-orange-600/80 dark:text-orange-400">
+                  ({liveBlocksExpanded ? 'nascondi' : 'mostra'})
+                </span>
+              </button>
+              {!isCollabReadOnly && liveBlockIds.length < 8 && (
+                <button
+                  type="button"
+                  onClick={() => setLiveBlockBuilderOpen(true)}
+                  className="text-[11px] font-semibold text-orange-600 hover:underline dark:text-orange-400"
+                >
+                  + Aggiungi blocco
+                </button>
+              )}
+            </div>
+            {liveBlocksExpanded && (
+              <div className="mt-2 max-h-48 space-y-2 overflow-y-auto pr-0.5">
+                {liveBlockIds.map((bid) => (
+                  <LiveEmailBlockCard
+                    key={bid}
+                    blockId={bid}
+                    googleToken={token}
+                    userEmail={userEmail || ''}
+                    userName={effectiveUserName}
+                    compact
+                    onRemove={!isCollabReadOnly ? handleRemoveLiveBlock : undefined}
+                    onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Editor Area */}
         <div className="zeno-scroll relative flex-1 overflow-y-auto bg-white p-5 dark:bg-slate-900">
-          <div
-            ref={editorRef}
-            contentEditable
-            onFocus={() => {
-              lastFocusedFieldRef.current = 'editor';
-            }}
-            onKeyDown={handleEditorKeyDown}
-            onKeyUp={saveEditorSelection}
-            onMouseUp={saveEditorSelection}
-            onBlur={saveEditorSelection}
-            onInput={() => {
-              saveEditorSelection();
-              setBodyVersion((v) => v + 1);
-            }}
-            onPaste={handleEditorPaste}
-            className="zeno-compose-editor min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
-          />
+          <div className="relative">
+            <div
+              ref={editorRef}
+              contentEditable={!isCollabReadOnly}
+              onFocus={() => {
+                lastFocusedFieldRef.current = 'editor';
+                broadcastCollabCursor('editor', true);
+              }}
+              onKeyDown={handleEditorKeyDown}
+              onKeyUp={() => {
+                saveEditorSelection();
+                broadcastCollabCursor('editor');
+              }}
+              onMouseUp={() => {
+                saveEditorSelection();
+                broadcastCollabCursor('editor');
+              }}
+              onBlur={() => {
+                saveEditorSelection();
+                broadcastCollabCursor('idle');
+              }}
+              onInput={() => {
+                saveEditorSelection();
+                setBodyVersion((v) => v + 1);
+                broadcastCollabCursor('editor');
+              }}
+              onPaste={handleEditorPaste}
+              className="zeno-compose-editor min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
+            />
+            {/* Real-time collaborator caret flags */}
+            {remoteEditorMarkers.map(({ cursor, x, y, height }) => (
+              <div
+                key={cursor.emailHash}
+                className="pointer-events-none absolute top-0 left-0 z-20 transition-transform duration-150"
+                style={{ transform: `translate(${x}px, ${y}px)` }}
+              >
+                <div
+                  className="w-[2px] rounded-full"
+                  style={{ height: `${height}px`, backgroundColor: cursor.color }}
+                />
+                <div
+                  className="absolute -top-4 left-0 whitespace-nowrap rounded px-1.5 py-[1px] text-[9px] font-bold text-white shadow-sm"
+                  style={{ backgroundColor: cursor.color }}
+                >
+                  {cursor.name.split(' ')[0]}
+                </div>
+              </div>
+            ))}
+          </div>
           {attachments.length === 0 && (
             <p className="pointer-events-none mt-4 text-[11px] text-slate-400">
-              Suggerimento: puoi incollare screenshot (Ctrl/Cmd+V), trascinare immagini nel testo, allegare file o trascinarli direttamente da Drive.
+              Suggerimento: puoi incollare screenshot (Ctrl/Cmd+V), trascinare immagini nel testo, allegare file, trascinarli da Drive o inserire blocchi vivi.
             </p>
+          )}
+        </div>
+          </div>
+
+          {collabPanelOpen && (
+            <CollabDraftPanel
+              draft={collabDraft}
+              cursors={collabCursors}
+              comments={collabComments}
+              contacts={contacts}
+              currentUserUid={currentUserUid}
+              currentUserEmail={userEmail || ''}
+              currentUserName={effectiveUserName}
+              creating={collabCreating}
+              nowMs={collabNowMs}
+              onStartSharing={handleStartCollabSharing}
+              onCaptureSelectionQuote={handleCaptureSelectionQuote}
+              onClose={() => setCollabPanelOpen(false)}
+              onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
+            />
           )}
         </div>
 
@@ -3317,6 +4012,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           />
         )}
       </div>
+      <LiveBlockBuilderModal
+        open={liveBlockBuilderOpen}
+        onClose={() => setLiveBlockBuilderOpen(false)}
+        onCreated={handleCreatedLiveBlock}
+        token={token}
+        userName={effectiveUserName}
+        userEmail={userEmail || ''}
+        recipientHeaders={{ to, cc, bcc }}
+        extraAllowedEmails={
+          collabDraft ? [collabDraft.ownerEmail, ...collabDraft.collaborators.map((c) => c.email)] : []
+        }
+        onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
+      />
     </div>
     </ExternalMonitorPortal>
   );

@@ -842,6 +842,21 @@ export async function listTaskLists(token: string): Promise<WorkspaceTaskList[]>
   return res.items || [];
 }
 
+export async function createTaskList(
+  token: string,
+  title: string
+): Promise<WorkspaceTaskList> {
+  const cleanTitle = title.trim() || 'Checklist Zeno Mail';
+  return googleApiFetch<WorkspaceTaskList>(
+    token,
+    'https://tasks.googleapis.com/tasks/v1/users/@me/lists',
+    {
+      method: 'POST',
+      body: JSON.stringify({ title: cleanTitle }),
+    }
+  );
+}
+
 export async function listTasks(token: string, taskListId: string): Promise<WorkspaceTask[]> {
   const res = await googleApiFetch<{ items?: WorkspaceTask[] }>(
     token,
@@ -1978,6 +1993,52 @@ export async function getGoogleSpreadsheetValues(
   return {
     range: res.range || safeSheet,
     values: (res.values || []).map((row) => row.map((cell) => String(cell ?? ''))),
+  };
+}
+
+function columnIndexToLetter(index: number): string {
+  let n = Math.max(1, index);
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+export async function updateGoogleSpreadsheetValues(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string | undefined,
+  values: string[][]
+): Promise<{ updatedRange: string; updatedRows: number }> {
+  const rowCount = Math.max(1, values.length);
+  const colCount = Math.max(
+    1,
+    values.reduce((max, row) => Math.max(max, row.length), 1)
+  );
+  const endCol = columnIndexToLetter(colCount);
+  const a1Range = sheetTitle
+    ? `'${sheetTitle.replace(/'/g, "''")}'!A1:${endCol}${rowCount}`
+    : `A1:${endCol}${rowCount}`;
+  const res = await googleApiFetch<{ updatedRange?: string; updatedRows?: number }>(
+    token,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${encodeURIComponent(a1Range)}?valueInputOption=USER_ENTERED`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        range: a1Range,
+        majorDimension: 'ROWS',
+        values,
+      }),
+    }
+  );
+  return {
+    updatedRange: res.updatedRange || a1Range,
+    updatedRows: Number(res.updatedRows ?? rowCount),
   };
 }
 
