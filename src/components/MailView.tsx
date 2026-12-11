@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  ArrowRight,
   ArrowUpDown,
   BellOff,
   CalendarPlus,
@@ -70,6 +71,7 @@ import {
   UserPlus,
   Users,
   Video,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -205,6 +207,16 @@ import { OsmMapModal } from './OsmMapModal';
 import { IcsInviteCard } from './IcsInviteCard';
 import { MailMergeModal } from './MailMergeModal';
 import { ShareThreadModal } from './ShareThreadModal';
+import { LifecycleStartModal } from './LifecycleStartModal';
+import {
+  classifyEmailForLifecycle,
+  DEFAULT_LIFECYCLE_TEMPLATES,
+  LIFECYCLE_COLOR_STYLES,
+  linkLifecycleTask,
+  transitionLifecycleStage,
+  type ZenoEmailLifecycle,
+  type ZenoLifecycleTemplate,
+} from '../lib/lifecycleService';
 import {
   ExtractedAddress,
   extractAddressesFromEmailContent,
@@ -264,6 +276,10 @@ interface MailViewProps {
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onOpenRulesModule?: () => void;
   onOpenSharedThread?: (sharedThreadId: string) => void;
+  lifecycles?: ZenoEmailLifecycle[];
+  lifecycleTemplates?: ZenoLifecycleTemplate[];
+  onOpenLifecycleCase?: (caseId: string) => void;
+  onOpenLifecycleTemplateStudio?: (initialTemplateId?: string) => void;
   onWorkspaceMutated?: () => void;
 }
 
@@ -416,6 +432,10 @@ export const MailView: React.FC<MailViewProps> = ({
   presenceByEmail,
   onOpenRulesModule,
   onOpenSharedThread,
+  lifecycles = [],
+  lifecycleTemplates = DEFAULT_LIFECYCLE_TEMPLATES,
+  onOpenLifecycleCase,
+  onOpenLifecycleTemplateStudio,
   onWorkspaceMutated,
 }) => {
   const [labels, setLabels] = useState<GmailLabel[]>([]);
@@ -581,6 +601,60 @@ export const MailView: React.FC<MailViewProps> = ({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [swipeState, setSwipeState] = useState<{ id: string; dx: number } | null>(null);
   const [shareThreadTarget, setShareThreadTarget] = useState<ThreadSummary | null>(null);
+  const [lifecycleStartTarget, setLifecycleStartTarget] = useState<ThreadSummary | null>(null);
+  const [dismissedLifecycleSuggestions, setDismissedLifecycleSuggestions] = useState<
+    Record<string, boolean>
+  >({});
+  const [lifecycleInlineBusy, setLifecycleInlineBusy] = useState(false);
+
+  const lifecycleByThreadId = useMemo(() => {
+    const map = new Map<string, ZenoEmailLifecycle>();
+    for (const item of lifecycles) {
+      map.set(item.gmailThreadId, item);
+    }
+    return map;
+  }, [lifecycles]);
+
+  const lifecycleTemplateMap = useMemo(() => {
+    const map = new Map<string, ZenoLifecycleTemplate>();
+    const pool = lifecycleTemplates.length > 0 ? lifecycleTemplates : DEFAULT_LIFECYCLE_TEMPLATES;
+    for (const tpl of pool) {
+      map.set(tpl.id, tpl);
+    }
+    return map;
+  }, [lifecycleTemplates]);
+
+  const handleInlineLifecycleTask = useCallback(
+    async (item: ZenoEmailLifecycle) => {
+      if (!token || lifecycleInlineBusy || item.isClosed) return;
+      setLifecycleInlineBusy(true);
+      try {
+        const lists = await listTaskLists(token);
+        const listId = lists[0]?.id || '@default';
+        const title = item.suggestedAction || `${item.templateName}: ${item.subject}`;
+        const created = await createTask(token, listId, {
+          title,
+          notes: `Email Lifecycle (${item.templateName} · ${item.stageLabel})\nContatto: ${
+            item.counterpartyName || item.counterpartyEmail
+          }\nOggetto: ${item.subject}`,
+          ...(item.dueAtMs > 0 ? { due: new Date(item.dueAtMs).toISOString() } : {}),
+        });
+        await linkLifecycleTask(item, {
+          id: created.id || `task-${Date.now()}`,
+          title: created.title || title,
+        });
+        onNotify(`Attività "${created.title || title}" collegata in Google Tasks.`, 'success');
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile creare l’attività in Google Tasks.',
+          'error'
+        );
+      } finally {
+        setLifecycleInlineBusy(false);
+      }
+    },
+    [token, lifecycleInlineBusy, onNotify]
+  );
 
   // Live draggable pane widths state synced with user preferences
   const [foldersW, setFoldersW] = useState(paneWidths.mailFoldersWidthPx);
@@ -4878,6 +4952,35 @@ export const MailView: React.FC<MailViewProps> = ({
                 <MessagesSquare className="h-3.5 w-3.5" />
                 Condividi in Threads
               </button>
+              {(() => {
+                const activeLc = lifecycleByThreadId.get(thread.id);
+                if (activeLc) {
+                  const stStyle =
+                    LIFECYCLE_COLOR_STYLES[activeLc.stageColor] || LIFECYCLE_COLOR_STYLES.blue;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => onOpenLifecycleCase?.(activeLc.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors hover:opacity-90 ${stStyle.softBg} ${stStyle.softText} ${stStyle.softBorder}`}
+                      title={`Apri in Email Lifecycle: ${activeLc.templateName} (${activeLc.stageLabel})`}
+                    >
+                      <span className={`h-2 w-2 rounded-full ${stStyle.dot}`} />
+                      <span className="max-w-[140px] truncate">{activeLc.stageLabel}</span>
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setLifecycleStartTarget(liveThread)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                    title="Avvia un ciclo di vita operativo (offerta, assistenza, fattura, consegna, candidatura)"
+                  >
+                    <Workflow className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    Avvia Lifecycle
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() =>
@@ -4893,6 +4996,204 @@ export const MailView: React.FC<MailViewProps> = ({
               </button>
             </div>
           </div>
+
+          {(() => {
+            const activeLc = lifecycleByThreadId.get(thread.id);
+            const tplPool =
+              lifecycleTemplates.length > 0 ? lifecycleTemplates : DEFAULT_LIFECYCLE_TEMPLATES;
+            if (activeLc) {
+              const tpl =
+                lifecycleTemplateMap.get(activeLc.templateId) ||
+                DEFAULT_LIFECYCLE_TEMPLATES.find((t) => t.id === activeLc.templateId) ||
+                tplPool[0];
+              const isOverdue =
+                !activeLc.isClosed &&
+                activeLc.dueAtMs > 0 &&
+                activeLc.dueAtMs < Date.now() &&
+                activeLc.replyStatus !== 'replied';
+              return (
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/80">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Workflow className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {activeLc.templateName}
+                      </span>
+                      {activeLc.projectRef && (
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {activeLc.projectRef}
+                        </span>
+                      )}
+                      {activeLc.estimatedValue && (
+                        <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums dark:text-slate-200">
+                          {activeLc.estimatedValue}
+                        </span>
+                      )}
+                      {activeLc.isClosed && activeLc.outcome && (
+                        <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          · Esito: {activeLc.outcome}
+                        </span>
+                      )}
+                      {!activeLc.isClosed && activeLc.replyStatus === 'replied' && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          <MailCheck className="h-3 w-3" />
+                          Risposta ricevuta
+                        </span>
+                      )}
+                      {isOverdue && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                          <Clock className="h-3 w-3" />
+                          In ritardo
+                        </span>
+                      )}
+                      {!activeLc.isClosed &&
+                        !isOverdue &&
+                        activeLc.monitorsReply &&
+                        activeLc.replyStatus === 'waiting' && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                            <Eye className="h-3 w-3" />
+                            In attesa di risposta
+                          </span>
+                        )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!activeLc.isClosed && !activeLc.linkedTaskId && (
+                        <button
+                          type="button"
+                          disabled={lifecycleInlineBusy}
+                          onClick={() => void handleInlineLifecycleTask(activeLc)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          title={activeLc.suggestedAction || 'Crea attività collegata in Google Tasks'}
+                        >
+                          <CheckSquare className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Crea attività
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onOpenLifecycleCase?.(activeLc.id)}
+                        className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 text-[11px] font-semibold text-[#0F6CBD] ring-1 ring-slate-200 hover:bg-sky-50 dark:bg-slate-800 dark:text-[#479EF5] dark:ring-slate-700 dark:hover:bg-slate-700"
+                      >
+                        Apri scheda
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5">
+                    {tpl.stages.map((st, idx) => {
+                      const isCurrent = activeLc.stageId === st.id;
+                      const isPast = idx < activeLc.stageIndex && !isCurrent;
+                      const style = LIFECYCLE_COLOR_STYLES[st.color] || LIFECYCLE_COLOR_STYLES.blue;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          disabled={lifecycleInlineBusy || isCurrent}
+                          onClick={() => {
+                            if (st.isTerminal) {
+                              onOpenLifecycleCase?.(activeLc.id);
+                              return;
+                            }
+                            setLifecycleInlineBusy(true);
+                            void transitionLifecycleStage({
+                              item: activeLc,
+                              template: tpl,
+                              targetStageId: st.id,
+                            })
+                              .then(() => {
+                                onNotify(`Fase aggiornata → ${st.label}`, 'success');
+                              })
+                              .catch((err) => {
+                                onNotify(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Impossibile aggiornare la fase.',
+                                  'error'
+                                );
+                              })
+                              .finally(() => setLifecycleInlineBusy(false));
+                          }}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                            isCurrent
+                              ? `${style.softBg} ${style.softText} ${style.softBorder} font-semibold`
+                              : isPast
+                              ? 'border-slate-200/80 bg-white/70 font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300'
+                              : 'border-transparent bg-transparent font-normal text-slate-500 hover:border-slate-200 hover:bg-white hover:text-slate-800 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-800'
+                          }`}
+                          title={
+                            st.isTerminal
+                              ? `Apri la scheda per chiudere con esito (${st.label})`
+                              : `Sposta in "${st.label}"`
+                          }
+                        >
+                          {isPast ? (
+                            <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isCurrent ? style.dot : 'bg-slate-300 dark:bg-slate-600'
+                              }`}
+                            />
+                          )}
+                          <span>
+                            {idx + 1}. {st.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            }
+
+            if (dismissedLifecycleSuggestions[thread.id]) return null;
+            const suggestion = classifyEmailForLifecycle(
+              {
+                subject: thread.lastMessage.subject || '',
+                snippet: thread.lastMessage.snippet || thread.snippet || '',
+                bodyText: thread.lastMessage.textBody || '',
+                attachmentNames: (thread.lastMessage.attachments || []).map((a) => a.filename),
+                counterpartyName: thread.lastMessage.fromName || '',
+              },
+              tplPool
+            );
+            if (suggestion.confidence === 'bassa') return null;
+
+            return (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900/60">
+                <div className="flex min-w-0 items-center gap-2 text-slate-700 dark:text-slate-200">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span className="truncate">
+                    Rilevato ciclo <strong>“{suggestion.template.name}”</strong>
+                    {suggestion.suggestedAction ? ` · ${suggestion.suggestedAction}` : ''}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLifecycleStartTarget(liveThread)}
+                    className="rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                  >
+                    Avvia
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDismissedLifecycleSuggestions((prev) => ({
+                        ...prev,
+                        [thread.id]: true,
+                      }))
+                    }
+                    className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    title="Ignora suggerimento per questa email"
+                    aria-label="Ignora suggerimento"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {exportedDocBanner && exportedDocBanner.threadId === thread.id && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-3 py-2 text-xs dark:border-sky-900/60 dark:bg-sky-950/40">
@@ -7630,22 +7931,55 @@ export const MailView: React.FC<MailViewProps> = ({
                             <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
                               {t.snippet}
                             </p>
-                            {rowTags.length > 0 && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1">
-                                {rowTags.map((lbl) => (
-                                  <span
-                                    key={lbl.id}
-                                    style={{
-                                      backgroundColor: lbl.color?.backgroundColor || '#4986e7',
-                                      color: lbl.color?.textColor || '#ffffff',
-                                    }}
-                                    className="rounded px-1.5 py-0.25 text-[10px] font-semibold"
-                                  >
-                                    {getTagDisplayName(lbl.name)}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
+                            {(() => {
+                              const rowLc = lifecycleByThreadId.get(t.id);
+                              if (!rowLc && rowTags.length === 0) return null;
+                              const lcStyle = rowLc
+                                ? LIFECYCLE_COLOR_STYLES[rowLc.stageColor] ||
+                                  LIFECYCLE_COLOR_STYLES.blue
+                                : null;
+                              const lcOverdue =
+                                rowLc &&
+                                !rowLc.isClosed &&
+                                rowLc.dueAtMs > 0 &&
+                                rowLc.dueAtMs < Date.now() &&
+                                rowLc.replyStatus !== 'replied';
+                              return (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                  {rowLc && lcStyle && (
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-semibold ${lcStyle.softBg} ${lcStyle.softText} ${lcStyle.softBorder}`}
+                                      title={`Lifecycle: ${rowLc.templateName} · ${rowLc.stageLabel}`}
+                                    >
+                                      <span
+                                        className={`h-1.5 w-1.5 rounded-full ${
+                                          !rowLc.isClosed && rowLc.replyStatus === 'replied'
+                                            ? 'bg-emerald-500'
+                                            : lcOverdue
+                                            ? 'bg-rose-500'
+                                            : lcStyle.dot
+                                        }`}
+                                      />
+                                      <span className="max-w-[116px] truncate">
+                                        {rowLc.stageLabel}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {rowTags.map((lbl) => (
+                                    <span
+                                      key={lbl.id}
+                                      style={{
+                                        backgroundColor: lbl.color?.backgroundColor || '#4986e7',
+                                        color: lbl.color?.textColor || '#ffffff',
+                                      }}
+                                      className="rounded px-1.5 py-0.25 text-[10px] font-semibold"
+                                    >
+                                      {getTagDisplayName(lbl.name)}
+                                    </span>
+                                  ))}
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           <div className="flex shrink-0 flex-col items-center gap-1">
@@ -8392,6 +8726,35 @@ export const MailView: React.FC<MailViewProps> = ({
             <MessagesSquare className="h-3.5 w-3.5" />
             <span>Condividi in Threads</span>
           </button>
+
+          {(() => {
+            const existingLc = lifecycleByThreadId.get(contextMenu.thread.id);
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  const th = contextMenu.thread;
+                  setContextMenu(null);
+                  if (existingLc) {
+                    onOpenLifecycleCase?.(existingLc.id);
+                    return;
+                  }
+                  void (async () => {
+                    const full = await resolveFullThreadItem(th).catch(() => th);
+                    setLifecycleStartTarget(full);
+                  })();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-slate-700 hover:bg-sky-50 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+              >
+                <Workflow className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span>
+                  {existingLc
+                    ? `Apri in Lifecycle (${existingLc.stageLabel})`
+                    : 'Avvia Email Lifecycle'}
+                </span>
+              </button>
+            );
+          })()}
 
           <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
 
@@ -9306,6 +9669,36 @@ export const MailView: React.FC<MailViewProps> = ({
             'success'
           );
           onOpenSharedThread?.(sharedThreadId);
+        }}
+        onNotify={onNotify}
+      />
+
+      <LifecycleStartModal
+        open={Boolean(lifecycleStartTarget)}
+        thread={lifecycleStartTarget}
+        token={token}
+        userEmail={userEmail}
+        templates={
+          lifecycleTemplates.length > 0 ? lifecycleTemplates : DEFAULT_LIFECYCLE_TEMPLATES
+        }
+        onClose={() => setLifecycleStartTarget(null)}
+        onCreated={(caseId, alreadyExisted, taskCreated) => {
+          setLifecycleStartTarget(null);
+          if (alreadyExisted) {
+            onNotify('Questa email ha già un ciclo di vita attivo.', 'success');
+            onOpenLifecycleCase?.(caseId);
+          } else {
+            onNotify(
+              taskCreated
+                ? 'Email Lifecycle avviato e attività creata in Google Tasks.'
+                : 'Email Lifecycle avviato con successo.',
+              'success'
+            );
+          }
+        }}
+        onOpenTemplateStudio={() => {
+          setLifecycleStartTarget(null);
+          onOpenLifecycleTemplateStudio?.();
         }}
         onNotify={onNotify}
       />

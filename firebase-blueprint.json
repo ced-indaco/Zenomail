@@ -626,6 +626,167 @@
         "mentionHashes",
         "createdAt"
       ]
+    },
+    "ZenoLifecycleTemplate": {
+      "title": "ZenoLifecycleTemplate",
+      "description": "User-customized or custom-created Email Lifecycle workflow definition with ordered stages, auto-detection keywords, and reply-monitoring flags.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "iconKey": {
+          "type": "string",
+          "enum": ["briefcase", "headset", "receipt", "truck", "user_check", "layers", "file_text", "wrench", "shield"],
+          "maxLength": 16
+        },
+        "accentColor": {
+          "type": "string",
+          "enum": ["slate", "blue", "indigo", "violet", "amber", "emerald", "rose", "teal"],
+          "maxLength": 10
+        },
+        "keywords": { "type": "array", "description": "Bounded list (0 to 25) of trigger keywords (1-48 chars each)." },
+        "defaultTaskPrefix": { "type": "string", "maxLength": 80 },
+        "defaultFollowUpDays": { "type": "number", "description": "Integer days (1 to 60) before waiting stage is overdue." },
+        "outcomeOptions": { "type": "array", "description": "Bounded list (1 to 8) of outcome labels (1-40 chars each)." },
+        "stages": { "type": "array", "description": "Bounded ordered list (2 to 10) of lifecycle stage maps." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerEmailHash",
+        "name",
+        "description",
+        "iconKey",
+        "accentColor",
+        "keywords",
+        "defaultTaskPrefix",
+        "defaultFollowUpDays",
+        "outcomeOptions",
+        "stages",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoEmailLifecycle": {
+      "title": "ZenoEmailLifecycle",
+      "description": "Operational lifecycle instance linked to a Gmail thread, tracking workflow stage, linked project/Drive doc/Google Task, and counterparty reply monitoring.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmailThreadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "counterpartyName": { "type": "string", "maxLength": 120 },
+        "counterpartyEmail": { "type": "string", "maxLength": 254 },
+        "snippet": { "type": "string", "maxLength": 300 },
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "templateName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "stageId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "stageLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "stageIndex": { "type": "number", "description": "Zero-based index (0 to 9)." },
+        "stageColor": {
+          "type": "string",
+          "enum": ["slate", "blue", "indigo", "violet", "amber", "emerald", "rose", "teal"],
+          "maxLength": 10
+        },
+        "isClosed": { "type": "boolean" },
+        "outcome": { "type": "string", "maxLength": 60 },
+        "priority": { "type": "string", "enum": ["bassa", "normale", "alta", "urgente"], "maxLength": 16 },
+        "projectRef": { "type": "string", "maxLength": 120 },
+        "estimatedValue": { "type": "string", "maxLength": 40 },
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "driveFileName": { "type": "string", "maxLength": 200 },
+        "driveFileUrl": { "type": "string", "maxLength": 512 },
+        "linkedTaskId": { "type": "string", "maxLength": 128 },
+        "linkedTaskTitle": { "type": "string", "maxLength": 200 },
+        "suggestedAction": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 4000 },
+        "dueAtMs": { "type": "number" },
+        "monitorsReply": { "type": "boolean" },
+        "replyStatus": { "type": "string", "enum": ["none", "waiting", "replied", "overdue"], "maxLength": 12 },
+        "lastOutboundAtMs": { "type": "number" },
+        "lastInboundAtMs": { "type": "number" },
+        "stageEnteredAtMs": { "type": "number" },
+        "historyCount": { "type": "number" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "ownerEmailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "gmailThreadId",
+        "subject",
+        "counterpartyName",
+        "counterpartyEmail",
+        "snippet",
+        "templateId",
+        "templateName",
+        "stageId",
+        "stageLabel",
+        "stageIndex",
+        "stageColor",
+        "isClosed",
+        "outcome",
+        "priority",
+        "projectRef",
+        "estimatedValue",
+        "driveFileId",
+        "driveFileName",
+        "driveFileUrl",
+        "linkedTaskId",
+        "linkedTaskTitle",
+        "suggestedAction",
+        "notes",
+        "dueAtMs",
+        "monitorsReply",
+        "replyStatus",
+        "lastOutboundAtMs",
+        "lastInboundAtMs",
+        "stageEnteredAtMs",
+        "historyCount",
+        "ownerUid",
+        "ownerEmail",
+        "ownerEmailHash",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZenoLifecycleEvent": {
+      "title": "ZenoLifecycleEvent",
+      "description": "Immutable timeline audit event within an Email Lifecycle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": {
+          "type": "string",
+          "enum": ["created", "stage_change", "task_created", "drive_linked", "outbound_sent", "reply_received", "note", "closed", "reopened"],
+          "maxLength": 20
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "detail": { "type": "string", "maxLength": 1000 },
+        "fromStageLabel": { "type": "string", "maxLength": 40 },
+        "toStageLabel": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "caseId",
+        "ownerUid",
+        "kind",
+        "title",
+        "detail",
+        "fromStageLabel",
+        "toStageLabel",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -670,6 +831,24 @@
         "$ref": "#/entities/ZenoSharedThreadComment"
       },
       "description": "Private internal team comments bound to parent shared thread membership."
+    },
+    "/zeno_lifecycle_templates/{templateId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoLifecycleTemplate"
+      },
+      "description": "Private user-defined and customized Email Lifecycle workflow templates restricted strictly to their verified owner."
+    },
+    "/zeno_lifecycles/{caseId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoEmailLifecycle"
+      },
+      "description": "Private Email Lifecycle tracking instances bound to Gmail threads and restricted strictly to their verified owner."
+    },
+    "/zeno_lifecycles/{caseId}/events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoLifecycleEvent"
+      },
+      "description": "Immutable Email Lifecycle timeline audit events bound synchronously to the parent lifecycle owner."
     }
   }
 }

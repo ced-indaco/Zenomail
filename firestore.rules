@@ -959,5 +959,585 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid;
       }
     }
+
+    function isValidLifecycleColor(c) {
+      return c is string
+        && c.size() >= 4
+        && c.size() <= 10
+        && c in ['slate', 'blue', 'indigo', 'violet', 'amber', 'emerald', 'rose', 'teal'];
+    }
+
+    function isValidLifecycleIcon(icon) {
+      return icon is string
+        && icon.size() >= 5
+        && icon.size() <= 16
+        && icon in [
+          'briefcase',
+          'headset',
+          'receipt',
+          'truck',
+          'user_check',
+          'layers',
+          'file_text',
+          'wrench',
+          'shield'
+        ];
+    }
+
+    function isValidLifecycleStageId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 40
+        && id.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidLifecycleStageItem(item) {
+      return item is map
+        && item.keys().hasAll([
+          'id',
+          'label',
+          'description',
+          'color',
+          'monitorsReply',
+          'autoOnOutbound',
+          'isTerminal'
+        ])
+        && item.keys().hasOnly([
+          'id',
+          'label',
+          'description',
+          'color',
+          'monitorsReply',
+          'autoOnOutbound',
+          'isTerminal'
+        ])
+        && isValidLifecycleStageId(item.id)
+        && item.label is string
+        && item.label.size() >= 1
+        && item.label.size() <= 40
+        && item.description is string
+        && item.description.size() <= 140
+        && isValidLifecycleColor(item.color)
+        && item.monitorsReply is bool
+        && item.autoOnOutbound is bool
+        && item.isTerminal is bool;
+    }
+
+    function isValidLifecycleTemplate(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() <= 240
+        && isValidLifecycleIcon(data.iconKey)
+        && isValidLifecycleColor(data.accentColor)
+        && data.keywords is list
+        && data.keywords.size() <= 25
+        && (
+          data.keywords.size() == 0
+          || (data.keywords[0] is string && data.keywords[0].size() >= 1 && data.keywords[0].size() <= 48)
+        )
+        && data.defaultTaskPrefix is string
+        && data.defaultTaskPrefix.size() <= 80
+        && data.defaultFollowUpDays is int
+        && data.defaultFollowUpDays >= 1
+        && data.defaultFollowUpDays <= 60
+        && data.outcomeOptions is list
+        && data.outcomeOptions.size() >= 1
+        && data.outcomeOptions.size() <= 8
+        && data.outcomeOptions[0] is string
+        && data.outcomeOptions[0].size() >= 1
+        && data.outcomeOptions[0].size() <= 40
+        && data.stages is list
+        && data.stages.size() >= 2
+        && data.stages.size() <= 10
+        && isValidLifecycleStageItem(data.stages[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailLifecycle(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.gmailThreadId is string
+        && data.gmailThreadId.size() >= 1
+        && data.gmailThreadId.size() <= 128
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 240
+        && data.counterpartyName is string
+        && data.counterpartyName.size() <= 120
+        && data.counterpartyEmail is string
+        && data.counterpartyEmail.size() <= 254
+        && data.snippet is string
+        && data.snippet.size() <= 300
+        && data.templateId is string
+        && data.templateId.size() >= 1
+        && data.templateId.size() <= 128
+        && data.templateName is string
+        && data.templateName.size() >= 1
+        && data.templateName.size() <= 80
+        && isValidLifecycleStageId(data.stageId)
+        && data.stageLabel is string
+        && data.stageLabel.size() >= 1
+        && data.stageLabel.size() <= 40
+        && data.stageIndex is int
+        && data.stageIndex >= 0
+        && data.stageIndex <= 9
+        && isValidLifecycleColor(data.stageColor)
+        && data.isClosed is bool
+        && data.outcome is string
+        && data.outcome.size() <= 60
+        && data.priority is string
+        && data.priority.size() >= 4
+        && data.priority.size() <= 16
+        && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.projectRef is string
+        && data.projectRef.size() <= 120
+        && data.estimatedValue is string
+        && data.estimatedValue.size() <= 40
+        && data.driveFileId is string
+        && data.driveFileId.size() <= 128
+        && data.driveFileName is string
+        && data.driveFileName.size() <= 200
+        && data.driveFileUrl is string
+        && data.driveFileUrl.size() <= 512
+        && data.linkedTaskId is string
+        && data.linkedTaskId.size() <= 128
+        && data.linkedTaskTitle is string
+        && data.linkedTaskTitle.size() <= 200
+        && data.suggestedAction is string
+        && data.suggestedAction.size() <= 240
+        && data.notes is string
+        && data.notes.size() <= 4000
+        && data.dueAtMs is int
+        && data.dueAtMs >= 0
+        && data.monitorsReply is bool
+        && data.replyStatus is string
+        && data.replyStatus.size() >= 4
+        && data.replyStatus.size() <= 12
+        && data.replyStatus in ['none', 'waiting', 'replied', 'overdue']
+        && data.lastOutboundAtMs is int
+        && data.lastOutboundAtMs >= 0
+        && data.lastInboundAtMs is int
+        && data.lastInboundAtMs >= 0
+        && data.stageEnteredAtMs is int
+        && data.stageEnteredAtMs >= 0
+        && data.historyCount is int
+        && data.historyCount >= 0
+        && data.historyCount <= 2000
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 3
+        && data.ownerEmail.size() <= 254
+        && data.ownerEmail == currentUserEmailLower()
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLifecycleEvent(data) {
+      return data.keys().hasAll([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'detail',
+          'fromStageLabel',
+          'toStageLabel',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'detail',
+          'fromStageLabel',
+          'toStageLabel',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.caseId)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 20
+        && data.kind in [
+          'created',
+          'stage_change',
+          'task_created',
+          'drive_linked',
+          'outbound_sent',
+          'reply_received',
+          'note',
+          'closed',
+          'reopened'
+        ]
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.detail is string
+        && data.detail.size() <= 1000
+        && data.fromStageLabel is string
+        && data.fromStageLabel.size() <= 40
+        && data.toStageLabel is string
+        && data.toStageLabel.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    match /zeno_lifecycle_templates/{templateId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+        );
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && isValidLifecycleTemplate(incoming())
+        && incoming().id == templateId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && isValidLifecycleTemplate(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /zeno_lifecycles/{caseId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+        );
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && isValidEmailLifecycle(incoming())
+        && incoming().id == caseId
+        && incoming().historyCount <= 2
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && isValidEmailLifecycle(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().historyCount >= existing().historyCount
+        && (
+          // Action: Move open lifecycle between stages or switch workflow template
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'templateId',
+              'templateName',
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'dueAtMs',
+              'stageEnteredAtMs',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or clear Google Task or Google Drive document reference on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Record outbound email reply or inbound Gmail monitoring sync on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'snippet',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Conclude lifecycle into a terminal stage with an outcome
+          (
+            existing().isClosed == false
+            && incoming().isClosed == true
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Explicitly reopen a concluded lifecycle
+          (
+            existing().isClosed == true
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /events/{eventId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && isValidLifecycleEvent(incoming())
+          && incoming().id == eventId
+          && incoming().caseId == caseId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.updatedAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+      }
+    }
   }
 }

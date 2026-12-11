@@ -38,6 +38,7 @@ import {
   UserPlus,
   Users,
   Video,
+  Workflow,
   X,
 } from 'lucide-react';
 import { DeviceModePreference, useDeviceMode } from './lib/deviceMode';
@@ -169,6 +170,18 @@ import {
   UserHelpdeskRole,
 } from './lib/helpdeskService';
 import { subscribeSharedThreads } from './lib/sharedThreadsService';
+import {
+  classifyEmailForLifecycle,
+  createOrReplaceEmailLifecycle,
+  DEFAULT_LIFECYCLE_TEMPLATES,
+  recordLifecycleOutboundReply,
+  subscribeEmailLifecycles,
+  subscribeLifecycleTemplates,
+  type ZenoEmailLifecycle,
+  type ZenoLifecycleTemplate,
+} from './lib/lifecycleService';
+import { LifecycleView } from './components/LifecycleView';
+import { LifecycleTemplateModal } from './components/LifecycleTemplateModal';
 
 type ActiveModule =
   | 'mail'
@@ -184,6 +197,7 @@ type ActiveModule =
   | 'meet'
   | 'rules'
   | 'threads'
+  | 'lifecycle'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -217,6 +231,20 @@ export default function App() {
     threadId: string;
     nonce: number;
   } | null>(null);
+  const [lifecycles, setLifecycles] = useState<ZenoEmailLifecycle[]>([]);
+  const lifecyclesRef = useRef<ZenoEmailLifecycle[]>([]);
+  const [lifecycleTemplates, setLifecycleTemplates] = useState<ZenoLifecycleTemplate[]>(
+    DEFAULT_LIFECYCLE_TEMPLATES
+  );
+  const lifecycleTemplatesRef = useRef<ZenoLifecycleTemplate[]>(DEFAULT_LIFECYCLE_TEMPLATES);
+  const [openLifecycleCaseRequest, setOpenLifecycleCaseRequest] = useState<{
+    caseId: string;
+    nonce: number;
+  } | null>(null);
+  const [lifecycleStudioState, setLifecycleStudioState] = useState<{
+    open: boolean;
+    initialTemplateId?: string;
+  }>({ open: false });
 
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
     loadLocalUserPreferences(getLastSignedInEmail())
@@ -554,6 +582,51 @@ export default function App() {
   }, [token, needsAuth, user?.email, user?.uid]);
 
   useEffect(() => {
+    lifecyclesRef.current = lifecycles;
+  }, [lifecycles]);
+
+  useEffect(() => {
+    lifecycleTemplatesRef.current = lifecycleTemplates;
+  }, [lifecycleTemplates]);
+
+  useEffect(() => {
+    const email = user?.email || '';
+    const uid = user?.uid || '';
+    if (!token || needsAuth || !email || !uid || !user?.emailVerified) {
+      setLifecycles([]);
+      setLifecycleTemplates(DEFAULT_LIFECYCLE_TEMPLATES);
+      return;
+    }
+
+    const unsubCases = subscribeEmailLifecycles({
+      onUpdate: (items) => {
+        setLifecycles(items);
+      },
+      onError: () => {
+        // Keep last consistent list on transient listener interruption
+      },
+    });
+    const unsubTemplates = subscribeLifecycleTemplates({
+      onUpdate: (templates) => {
+        setLifecycleTemplates(templates.length > 0 ? templates : DEFAULT_LIFECYCLE_TEMPLATES);
+      },
+      onError: () => {
+        // Fallback to currently loaded or default templates
+      },
+    });
+
+    return () => {
+      unsubCases();
+      unsubTemplates();
+    };
+  }, [token, needsAuth, user?.email, user?.uid, user?.emailVerified]);
+
+  const openLifecyclesCount = useMemo(
+    () => lifecycles.filter((item) => !item.isClosed).length,
+    [lifecycles]
+  );
+
+  useEffect(() => {
     sessionTimeoutMinutesRef.current = preferences.sessionTimeoutMinutes;
   }, [preferences.sessionTimeoutMinutes]);
 
@@ -656,6 +729,38 @@ export default function App() {
         );
       } else {
         notify('Email inviata tramite Google Workspace.', 'success');
+      }
+      if (res?.threadId) {
+        const matchedCase = lifecyclesRef.current.find(
+          (item) => item.gmailThreadId === res.threadId && !item.isClosed
+        );
+        if (matchedCase) {
+          const tpl =
+            lifecycleTemplatesRef.current.find((t) => t.id === matchedCase.templateId) ||
+            DEFAULT_LIFECYCLE_TEMPLATES.find((t) => t.id === matchedCase.templateId) ||
+            lifecycleTemplatesRef.current[0] ||
+            DEFAULT_LIFECYCLE_TEMPLATES[0];
+          const plainSnippet = current.payload.htmlBody
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 180);
+          void recordLifecycleOutboundReply({
+            item: matchedCase,
+            template: tpl,
+            sentAtMs: Date.now(),
+            snippet: plainSnippet,
+          })
+            .then((outcome) => {
+              if (outcome.advancedToLabel) {
+                notify(
+                  `Lifecycle aggiornato automaticamente → ${outcome.advancedToLabel}`,
+                  'success'
+                );
+              }
+            })
+            .catch(() => {});
+        }
       }
       setRefreshTrigger((n) => n + 1);
     } catch (err) {
@@ -1799,6 +1904,11 @@ export default function App() {
     { id: 'docs', label: 'Docs', title: 'Google Docs (Editor)' },
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
     { id: 'threads', label: 'Threads', title: 'Condivisione thread e commenti interni del team' },
+    {
+      id: 'lifecycle',
+      label: 'Lifecycle',
+      title: 'Email Lifecycle: gestisci offerte, pratiche, fatture e risposte',
+    },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
@@ -1849,6 +1959,8 @@ export default function App() {
         return <StickyNote className={cls} />;
       case 'threads':
         return <MessagesSquare className={cls} />;
+      case 'lifecycle':
+        return <Workflow className={cls} />;
       case 'chat':
         return <MessageSquare className={cls} />;
       case 'meet':
@@ -2492,10 +2604,13 @@ export default function App() {
                   ? chatUnreadCount
                   : item.id === 'threads'
                   ? openThreadsCount
+                  : item.id === 'lifecycle'
+                  ? openLifecyclesCount
                   : item.id === 'support'
                   ? supportNewCount
                   : 0;
-              const isDropModule = item.id === 'tasks' || item.id === 'calendar';
+              const isDropModule =
+                item.id === 'tasks' || item.id === 'calendar' || item.id === 'lifecycle';
               const isDropHover = navDropHoverId === item.id;
               return (
                 <button
@@ -2550,6 +2665,69 @@ export default function App() {
                             } catch (err) {
                               if (err instanceof WorkspaceAuthError) handleAuthExpired();
                               else notify('Impossibile creare attività in Google Tasks.', 'error');
+                            }
+                          } else if (item.id === 'lifecycle') {
+                            const existing = lifecyclesRef.current.find(
+                              (c) => c.gmailThreadId === mail.threadId
+                            );
+                            if (existing) {
+                              setOpenLifecycleCaseRequest({
+                                caseId: existing.id,
+                                nonce: Date.now(),
+                              });
+                              setActiveModule('lifecycle');
+                              notify(
+                                `Email già tracciata in Lifecycle (${existing.stageLabel}).`,
+                                'success'
+                              );
+                              return;
+                            }
+                            try {
+                              const tplPool =
+                                lifecycleTemplatesRef.current.length > 0
+                                  ? lifecycleTemplatesRef.current
+                                  : DEFAULT_LIFECYCLE_TEMPLATES;
+                              const cls = classifyEmailForLifecycle(
+                                {
+                                  subject: mail.subject,
+                                  snippet: mail.snippet,
+                                  counterpartyName: mail.fromName,
+                                },
+                                tplPool
+                              );
+                              const created = await createOrReplaceEmailLifecycle({
+                                gmailThreadId: mail.threadId,
+                                subject: mail.subject || '(senza oggetto)',
+                                snippet: mail.snippet || '',
+                                fromName: mail.fromName,
+                                fromEmail: mail.fromEmail,
+                                template: cls.template,
+                                stageIndex: cls.suggestedStageIndex,
+                                priority: cls.suggestedPriority,
+                                projectRef: cls.detectedRef,
+                                estimatedValue: cls.detectedValue,
+                                suggestedAction: cls.suggestedAction,
+                                dueAtMs: cls.suggestedDueAtMs,
+                                selfEmail: user?.email || '',
+                              });
+                              setOpenLifecycleCaseRequest({
+                                caseId: created.caseId,
+                                nonce: Date.now(),
+                              });
+                              setActiveModule('lifecycle');
+                              notify(
+                                created.alreadyExisted
+                                  ? 'Scheda Email Lifecycle aperta.'
+                                  : `Lifecycle avviato: ${cls.template.name}.`,
+                                'success'
+                              );
+                            } catch (err) {
+                              notify(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Impossibile avviare il ciclo di vita.',
+                                'error'
+                              );
                             }
                           }
                         }
@@ -2893,6 +3071,15 @@ export default function App() {
                 setOpenSharedThreadRequest({ threadDocId: sharedThreadId, nonce: Date.now() });
                 setActiveModule('threads');
               }}
+              lifecycles={lifecycles}
+              lifecycleTemplates={lifecycleTemplates}
+              onOpenLifecycleCase={(caseId) => {
+                setOpenLifecycleCaseRequest({ caseId, nonce: Date.now() });
+                setActiveModule('lifecycle');
+              }}
+              onOpenLifecycleTemplateStudio={(initialTemplateId) => {
+                setLifecycleStudioState({ open: true, initialTemplateId });
+              }}
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
             />
           </div>
@@ -3058,6 +3245,30 @@ export default function App() {
                 setOpenThreadRequest({ threadId: gmailThreadId, nonce: Date.now() });
               }}
               onReplyToCustomer={(initial) => handleOpenCompose(initial)}
+              onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'lifecycle' && token && (
+            <LifecycleView
+              key={userEmail || 'anon'}
+              token={token}
+              userEmail={userEmail}
+              isMobile={isMobile}
+              items={lifecycles}
+              templates={lifecycleTemplates}
+              openCaseRequest={openLifecycleCaseRequest}
+              onClearOpenCaseRequest={() => setOpenLifecycleCaseRequest(null)}
+              onOpenTemplateStudio={(initialTemplateId) => {
+                setLifecycleStudioState({ open: true, initialTemplateId });
+              }}
+              onOpenThreadInMail={(gmailThreadId) => {
+                setActiveModule('mail');
+                setOpenThreadRequest({ threadId: gmailThreadId, nonce: Date.now() });
+              }}
+              onGoToMail={() => setActiveModule('mail')}
+              onComposeReply={(initial) => handleOpenCompose(initial)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -3518,6 +3729,8 @@ export default function App() {
                       ? supportNewCount
                       : item.id === 'threads'
                       ? openThreadsCount
+                      : item.id === 'lifecycle'
+                      ? openLifecyclesCount
                       : 0;
                   return (
                     <button
@@ -3790,6 +4003,17 @@ export default function App() {
         }}
         onSelectTheme={(themeId) => updatePreferences({ themeId })}
         onAuthExpired={handleAuthExpired}
+      />
+
+      <LifecycleTemplateModal
+        open={lifecycleStudioState.open}
+        templates={lifecycleTemplates}
+        initialTemplateId={lifecycleStudioState.initialTemplateId}
+        onClose={() => setLifecycleStudioState({ open: false })}
+        onSaved={() => {
+          setLifecycleStudioState({ open: false });
+        }}
+        onNotify={notify}
       />
 
       {/* Toast Notification */}
