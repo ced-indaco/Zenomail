@@ -22,6 +22,7 @@ import {
   updateDrivePermissionRole,
   WorkspaceContact,
 } from '../lib/workspaceApis';
+import { EmailContactInput } from './EmailContactInput';
 
 export interface DriveShareModalProps {
   open: boolean;
@@ -213,20 +214,10 @@ export const DriveShareModal: React.FC<DriveShareModalProps> = ({
     }
   };
 
-  const suggestedShareContacts = useMemo(() => {
-    const q = shareEmail.trim().toLowerCase();
-    const existingEmails = new Set(
-      permissions.map((p) => (p.emailAddress || '').toLowerCase()).filter(Boolean)
-    );
-    return contacts
-      .filter((c) => {
-        const em = (c.email || '').trim().toLowerCase();
-        if (!em || existingEmails.has(em)) return false;
-        if (!q) return true;
-        return em.includes(q) || c.name.toLowerCase().includes(q);
-      })
-      .slice(0, 6);
-  }, [contacts, permissions, shareEmail]);
+  const existingPermissionEmails = useMemo(
+    () => permissions.map((p) => (p.emailAddress || '').toLowerCase()).filter(Boolean),
+    [permissions]
+  );
 
   if (!open) return null;
 
@@ -277,12 +268,16 @@ export const DriveShareModal: React.FC<DriveShareModalProps> = ({
               Aggiungi persone o gruppi
             </label>
             <div className="flex flex-col gap-2 sm:flex-row">
-              <input
+              <EmailContactInput
                 type="email"
                 value={shareEmail}
-                onChange={(e) => setShareEmail(e.target.value)}
+                onChange={setShareEmail}
+                contacts={contacts}
+                excludeEmails={existingPermissionEmails}
+                accentVariant={isEmerald ? 'emerald' : 'blue'}
                 placeholder="collega@azienda.it"
-                className={`min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 ${
+                className="min-w-0 flex-1"
+                inputClassName={`rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 ${
                   isEmerald ? 'focus:border-emerald-600' : 'focus:border-[#0F6CBD]'
                 }`}
               />
@@ -317,24 +312,6 @@ export const DriveShareModal: React.FC<DriveShareModalProps> = ({
               </button>
             </div>
 
-            {shareEmail.trim().length > 0 && suggestedShareContacts.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {suggestedShareContacts.map((c) => (
-                  <button
-                    key={c.resourceName + c.email}
-                    type="button"
-                    onClick={() => setShareEmail(c.email)}
-                    className={`rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 ${
-                      isEmerald
-                        ? 'hover:border-emerald-400 hover:bg-emerald-50'
-                        : 'hover:border-[#0F6CBD] hover:bg-sky-50'
-                    }`}
-                  >
-                    {c.name !== c.email ? `${c.name} (${c.email})` : c.email}
-                  </button>
-                ))}
-              </div>
-            )}
 
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <input

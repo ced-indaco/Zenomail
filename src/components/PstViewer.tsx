@@ -53,6 +53,7 @@ import {
 } from './AttachmentPreviewModal';
 import { ComposeInitialState } from './ComposeModal';
 import { UserAvatar } from './UserAvatar';
+import { EmailContactInput } from './EmailContactInput';
 
 interface PstViewerProps {
   token: string;
@@ -1171,12 +1172,13 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     </div>
                   </div>
 
-                  <input
-                    type="text"
+                  <EmailContactInput
+                    openOnFocus={false}
                     value={filterSender}
-                    onChange={(e) => setFilterSender(e.target.value)}
+                    onChange={setFilterSender}
+                    contacts={contacts}
                     placeholder="Mittente o destinatario (nome / email)..."
-                    className="w-full rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    inputClassName="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
 
                   <div className="grid grid-cols-2 gap-2">

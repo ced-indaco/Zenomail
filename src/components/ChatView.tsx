@@ -44,6 +44,8 @@ import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/pre
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
 
+import { EmailContactInput } from './EmailContactInput';
+
 interface ChatViewProps {
   token: string;
   isMobile?: boolean;
@@ -1188,12 +1190,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     placeholder="Nome spazio (es. Team Commerciale)"
                     className="w-full rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
-                  <input
-                    type="text"
+                  <EmailContactInput
+                    multiple
                     value={newSpaceMembers}
-                    onChange={(e) => setNewSpaceMembers(e.target.value)}
+                    onChange={setNewSpaceMembers}
+                    contacts={contacts}
                     placeholder="Email colleghi (separate da virgola)"
-                    className="w-full rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    inputClassName="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
                   <button
                     type="button"

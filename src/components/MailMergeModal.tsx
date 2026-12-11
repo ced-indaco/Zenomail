@@ -25,7 +25,9 @@ import {
   getGoogleSpreadsheetValues,
   GoogleSpreadsheetSummary,
   listGoogleSpreadsheets,
+  WorkspaceContact,
 } from '../lib/workspaceApis';
+import { EmailContactInput } from './EmailContactInput';
 
 interface MailMergeModalProps {
   open: boolean;
@@ -33,6 +35,7 @@ interface MailMergeModalProps {
   token: string;
   userEmail: string;
   signature?: string;
+  contacts?: WorkspaceContact[];
   initialSpreadsheet?: GoogleSpreadsheetSummary | null;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -95,6 +98,7 @@ export const MailMergeModal: React.FC<MailMergeModalProps> = ({
   onClose,
   token,
   signature = '',
+  contacts = [],
   initialSpreadsheet = null,
   onAuthExpired,
   onNotify,
@@ -845,21 +849,23 @@ export const MailMergeModal: React.FC<MailMergeModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
-                    type="text"
+                  <EmailContactInput
                     disabled={sending}
+                    multiple
                     value={ccField}
-                    onChange={(e) => setCcField(e.target.value)}
+                    onChange={setCcField}
+                    contacts={contacts}
                     placeholder="CC fisso opzionale (es. amministrazione@azienda.it)"
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    inputClassName="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
-                  <input
-                    type="text"
+                  <EmailContactInput
                     disabled={sending}
+                    multiple
                     value={bccField}
-                    onChange={(e) => setBccField(e.target.value)}
+                    onChange={setBccField}
+                    contacts={contacts}
                     placeholder="CCN / BCC fisso opzionale"
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    inputClassName="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
 

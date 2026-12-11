@@ -207,6 +207,7 @@ import { OsmMapModal } from './OsmMapModal';
 import { IcsInviteCard } from './IcsInviteCard';
 import { MailMergeModal } from './MailMergeModal';
 import { ShareThreadModal } from './ShareThreadModal';
+import { EmailContactInput } from './EmailContactInput';
 import { LifecycleStartModal } from './LifecycleStartModal';
 import {
   classifyEmailForLifecycle,
@@ -476,8 +477,14 @@ export const MailView: React.FC<MailViewProps> = ({
   } | null>(null);
   const [readerModalThread, setReaderModalThread] = useState<ThreadSummary | null>(null);
   const [readerModalLoading, setReaderModalLoading] = useState(false);
+  const readerModalThreadRef = useRef<ThreadSummary | null>(null);
+  const readerModalReqSeqRef = useRef(0);
   const [detachedPopupThread, setDetachedPopupThread] = useState<ThreadSummary | null>(null);
   const [detachedPopupLoading, setDetachedPopupLoading] = useState(false);
+  const detachedPopupThreadRef = useRef<ThreadSummary | null>(null);
+  const detachedPopupReqSeqRef = useRef(0);
+  const detachedDockingBackRef = useRef(false);
+  const lastHandledOpenThreadNonceRef = useRef<number | null>(null);
   const [detachedPos, setDetachedPos] = useState<{ x: number; y: number } | null>(null);
   const [detachedMaximized, setDetachedMaximized] = useState(false);
   const [isDraggingDetached, setIsDraggingDetached] = useState(false);
@@ -1031,8 +1038,16 @@ export const MailView: React.FC<MailViewProps> = ({
 
       setThreads((prev) => prev.map(apply));
       setActiveThread((prev) => (prev ? apply(prev) : prev));
-      setReaderModalThread((prev) => (prev ? apply(prev) : prev));
-      setDetachedPopupThread((prev) => (prev ? apply(prev) : prev));
+      setReaderModalThread((prev) => {
+        const next = prev ? apply(prev) : prev;
+        readerModalThreadRef.current = next;
+        return next;
+      });
+      setDetachedPopupThread((prev) => {
+        const next = prev ? apply(prev) : prev;
+        detachedPopupThreadRef.current = next;
+        return next;
+      });
 
       for (const [key, entry] of folderCacheRef.current.entries()) {
         folderCacheRef.current.set(key, {
@@ -1501,15 +1516,19 @@ export const MailView: React.FC<MailViewProps> = ({
           }
 
           // Refresh currently open thread / reader modal / detached popup if it received a new message
+          const currentModal = readerModalThreadRef.current;
+          const currentModalSeq = readerModalReqSeqRef.current;
+          const currentPopup = detachedPopupThreadRef.current;
+          const currentPopupSeq = detachedPopupReqSeqRef.current;
           const openTargets = new Map<string, ThreadSummary>();
           if (selectedThreadIdRef.current && activeThreadRef.current?.id === selectedThreadIdRef.current) {
             openTargets.set(selectedThreadIdRef.current, activeThreadRef.current);
           }
-          if (readerModalThread?.id) {
-            openTargets.set(readerModalThread.id, readerModalThread);
+          if (currentModal?.id) {
+            openTargets.set(currentModal.id, currentModal);
           }
-          if (detachedPopupThread?.id) {
-            openTargets.set(detachedPopupThread.id, detachedPopupThread);
+          if (currentPopup?.id) {
+            openTargets.set(currentPopup.id, currentPopup);
           }
 
           for (const [openId, currentOpen] of openTargets.entries()) {
@@ -1540,11 +1559,19 @@ export const MailView: React.FC<MailViewProps> = ({
                     setHighlightedUnreadMsgIds(unreadIds);
                   }
                 }
-                if (readerModalThread?.id === openId) {
-                  setReaderModalThread(full);
+                if (
+                  readerModalReqSeqRef.current === currentModalSeq &&
+                  readerModalThreadRef.current?.id === openId
+                ) {
+                  readerModalThreadRef.current = full;
+                  setReaderModalThread((prev) => (prev && prev.id === openId ? full : prev));
                 }
-                if (detachedPopupThread?.id === openId) {
-                  setDetachedPopupThread(full);
+                if (
+                  detachedPopupReqSeqRef.current === currentPopupSeq &&
+                  detachedPopupThreadRef.current?.id === openId
+                ) {
+                  detachedPopupThreadRef.current = full;
+                  setDetachedPopupThread((prev) => (prev && prev.id === openId ? full : prev));
                 }
               } catch {
                 // ignore background active thread refresh failure
@@ -1578,7 +1605,7 @@ export const MailView: React.FC<MailViewProps> = ({
         if (pendingForcedSilentSyncRef.current) {
           pendingForcedSilentSyncRef.current = false;
           window.setTimeout(() => {
-            void syncActiveFolderSilently(true);
+            void syncActiveFolderSilentlyRef.current(true);
           }, 0);
         }
       }
@@ -1596,8 +1623,6 @@ export const MailView: React.FC<MailViewProps> = ({
       loadingMore,
       nextPageToken,
       pinnedGroupEmails,
-      readerModalThread,
-      detachedPopupThread,
       pruneStaleThreadCache,
       buildFolderQueryParams,
       itemCacheKey,
@@ -1606,6 +1631,9 @@ export const MailView: React.FC<MailViewProps> = ({
       onAuthExpired,
     ]
   );
+
+  const syncActiveFolderSilentlyRef = useRef(syncActiveFolderSilently);
+  syncActiveFolderSilentlyRef.current = syncActiveFolderSilently;
 
   useEffect(() => {
     loadLabelsAndFolders();
@@ -1626,22 +1654,22 @@ export const MailView: React.FC<MailViewProps> = ({
   // Automatic background refresh triggered by App unread/history monitor, fast 5s history check, or tab focus
   useEffect(() => {
     if (autoMailSyncTick > 0) {
-      void syncActiveFolderSilently(true);
+      void syncActiveFolderSilentlyRef.current(true);
     }
-  }, [autoMailSyncTick, syncActiveFolderSilently]);
+  }, [autoMailSyncTick]);
 
   useEffect(() => {
     if (!token) return;
     const pollMs = isActive ? 5_000 : 20_000;
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void syncActiveFolderSilently(false);
+        void syncActiveFolderSilentlyRef.current(false);
       }
     }, pollMs);
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
-        void syncActiveFolderSilently(false);
+        void syncActiveFolderSilentlyRef.current(false);
       }
     };
     document.addEventListener('visibilitychange', handleResume);
@@ -1652,7 +1680,7 @@ export const MailView: React.FC<MailViewProps> = ({
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('focus', handleResume);
     };
-  }, [token, isActive, syncActiveFolderSilently]);
+  }, [token, isActive]);
 
   // Invalidate Bozze cache whenever Compose auto-saves or discards a draft
   useEffect(() => {
@@ -2016,9 +2044,36 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   }, []);
 
+  const closeReaderModal = useCallback(() => {
+    readerModalReqSeqRef.current += 1;
+    readerModalThreadRef.current = null;
+    setReaderModalThread(null);
+    setReaderModalLoading(false);
+  }, []);
+
+  const closeDetachedPopup = useCallback(() => {
+    detachedPopupReqSeqRef.current += 1;
+    detachedPopupThreadRef.current = null;
+    detachedDockingBackRef.current = false;
+    setIsDraggingDetached(false);
+    if (detachedPipRef.current && !detachedPipRef.current.closed) {
+      try {
+        detachedPipRef.current.close();
+      } catch {
+        // ignore
+      }
+    }
+    setDetachedPipWindow(null);
+    setDetachedPopupThread(null);
+    setDetachedPopupLoading(false);
+    window.requestAnimationFrame(() => resetHorizontalScrollLeak());
+  }, [resetHorizontalScrollLeak]);
+
   const handleOpenThreadInModal = async (summary: ThreadSummary) => {
+    const reqSeq = ++readerModalReqSeqRef.current;
     setOpenedMsgEmail(null);
     resetHorizontalScrollLeak();
+    readerModalThreadRef.current = summary;
     setReaderModalThread(summary);
     setReaderModalLoading(summary.messages.length === 0);
     if (selectedThreadIdRef.current !== summary.id) {
@@ -2026,16 +2081,24 @@ export const MailView: React.FC<MailViewProps> = ({
     }
     try {
       const full = await resolveFullThreadItem(summary);
-      setReaderModalThread(full);
+      if (readerModalReqSeqRef.current !== reqSeq || readerModalThreadRef.current?.id !== summary.id) {
+        return;
+      }
+      readerModalThreadRef.current = full;
+      setReaderModalThread((prev) => (prev && prev.id === summary.id ? full : prev));
       setExpandedMessages((prev) => ({ ...prev, ...buildInitialExpandedMap(full) }));
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
     } finally {
-      setReaderModalLoading(false);
+      if (readerModalReqSeqRef.current === reqSeq) {
+        setReaderModalLoading(false);
+      }
     }
   };
 
   const handleOpenThreadInPopup = async (summary: ThreadSummary) => {
+    const reqSeq = ++detachedPopupReqSeqRef.current;
+    detachedDockingBackRef.current = false;
     setOpenedMsgEmail(null);
     setDetachedMaximized(false);
     resetHorizontalScrollLeak();
@@ -2057,6 +2120,7 @@ export const MailView: React.FC<MailViewProps> = ({
         };
       });
     }
+    detachedPopupThreadRef.current = summary;
     setDetachedPopupThread(summary);
     setDetachedPopupLoading(summary.messages.length === 0);
     if (selectedThreadIdRef.current !== summary.id) {
@@ -2065,12 +2129,21 @@ export const MailView: React.FC<MailViewProps> = ({
     window.requestAnimationFrame(() => resetHorizontalScrollLeak());
     try {
       const full = await resolveFullThreadItem(summary);
-      setDetachedPopupThread(full);
+      if (
+        detachedPopupReqSeqRef.current !== reqSeq ||
+        detachedPopupThreadRef.current?.id !== summary.id
+      ) {
+        return;
+      }
+      detachedPopupThreadRef.current = full;
+      setDetachedPopupThread((prev) => (prev && prev.id === summary.id ? full : prev));
       setExpandedMessages((prev) => ({ ...prev, ...buildInitialExpandedMap(full) }));
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
     } finally {
-      setDetachedPopupLoading(false);
+      if (detachedPopupReqSeqRef.current === reqSeq) {
+        setDetachedPopupLoading(false);
+      }
     }
   };
 
@@ -2088,6 +2161,8 @@ export const MailView: React.FC<MailViewProps> = ({
 
   useEffect(() => {
     if (!openThreadRequest?.threadId || !token) return;
+    if (lastHandledOpenThreadNonceRef.current === openThreadRequest.nonce) return;
+    lastHandledOpenThreadNonceRef.current = openThreadRequest.nonce;
     const tid = openThreadRequest.threadId;
     let active = true;
 
@@ -2148,6 +2223,7 @@ export const MailView: React.FC<MailViewProps> = ({
     try {
       const parsed = isEml ? await parseEmlFile(file) : await parseMsgFile(file);
       setSelectedThreadId(null);
+      selectedThreadIdRef.current = null;
       setActiveThread(null);
       setOpenedMsgEmail(parsed);
       onNotify(`File "${file.name}" aperto.`, 'success');
@@ -3951,10 +4027,16 @@ export const MailView: React.FC<MailViewProps> = ({
         }
         upsertThreadSummaryInList(updated);
         if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
-        if (readerModalThread?.id === updated.id) setReaderModalThread(updated);
-        if (detachedPopupThread?.id === updated.id) setDetachedPopupThread(updated);
+        if (readerModalThreadRef.current?.id === updated.id) {
+          readerModalThreadRef.current = updated;
+          setReaderModalThread((prev) => (prev && prev.id === updated.id ? updated : prev));
+        }
+        if (detachedPopupThreadRef.current?.id === updated.id) {
+          detachedPopupThreadRef.current = updated;
+          setDetachedPopupThread((prev) => (prev && prev.id === updated.id ? updated : prev));
+        }
       }
-      void syncActiveFolderSilently(true);
+      void syncActiveFolderSilentlyRef.current(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
       else onNotify(err instanceof Error ? err.message : 'Invio risposta non riuscito.', 'error');
@@ -4375,12 +4457,12 @@ export const MailView: React.FC<MailViewProps> = ({
       if (contextMenu) {
         e.preventDefault();
         setContextMenu(null);
-      } else if (readerModalThread) {
+      } else if (readerModalThreadRef.current) {
         e.preventDefault();
-        setReaderModalThread(null);
-      } else if (detachedPopupThread) {
+        closeReaderModal();
+      } else if (detachedPopupThreadRef.current) {
         e.preventDefault();
-        setDetachedPopupThread(null);
+        closeDetachedPopup();
       } else if (shortcutsHelpOpen) {
         e.preventDefault();
         setShortcutsHelpOpen(false);
@@ -6718,18 +6800,20 @@ export const MailView: React.FC<MailViewProps> = ({
 
             {showAddGroupInput && (
               <div className="mb-2 mt-1 flex items-center gap-1 px-1">
-                <input
+                <EmailContactInput
                   type="email"
                   value={newGroupEmail}
-                  onChange={(e) => setNewGroupEmail(e.target.value)}
+                  onChange={setNewGroupEmail}
+                  contacts={contacts}
+                  placeholder="gruppo@azienda.it"
+                  className="w-full"
+                  inputClassName="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       handleAddPinnedGroup();
                     }
                   }}
-                  placeholder="gruppo@azienda.it"
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <button
                   type="button"
@@ -8431,7 +8515,7 @@ export const MailView: React.FC<MailViewProps> = ({
             aria-label={readerModalThread.lastMessage.subject || 'Lettura messaggio'}
             className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-6"
             onClick={(e) => {
-              if (e.target === e.currentTarget) setReaderModalThread(null);
+              if (e.target === e.currentTarget) closeReaderModal();
             }}
           >
             <div className="flex max-h-[92vh] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-[#F5F7FA] shadow-2xl dark:border-slate-800 dark:bg-[#0B1120]">
@@ -8447,7 +8531,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     type="button"
                     onClick={() => {
                       const target = readerModalThread;
-                      setReaderModalThread(null);
+                      closeReaderModal();
                       void handleOpenThreadInPopup(target);
                     }}
                     className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -8458,7 +8542,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setReaderModalThread(null)}
+                    onClick={closeReaderModal}
                     className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                     title="Chiudi (Esc)"
                   >
@@ -8545,6 +8629,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     type="button"
                     onClick={async () => {
                       if (detachedPipWindow && !detachedPipWindow.closed) {
+                        detachedDockingBackRef.current = true;
                         detachedPipWindow.close();
                         setDetachedPipWindow(null);
                         return;
@@ -8590,19 +8675,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsDraggingDetached(false);
-                      if (detachedPipWindow && !detachedPipWindow.closed) {
-                        try {
-                          detachedPipWindow.close();
-                        } catch {
-                          // ignore
-                        }
-                      }
-                      setDetachedPipWindow(null);
-                      setDetachedPopupThread(null);
-                      window.requestAnimationFrame(() => resetHorizontalScrollLeak());
-                    }}
+                    onClick={closeDetachedPopup}
                     className="rounded p-1 text-slate-300 hover:bg-red-600 hover:text-white"
                     title="Chiudi popup"
                   >
@@ -8621,7 +8694,14 @@ export const MailView: React.FC<MailViewProps> = ({
               <ExternalMonitorPortal
                 pipWindow={detachedPipWindow}
                 title={`${detachedPopupThread.lastMessage.subject || 'Email'} — Zeno Mail`}
-                onClosed={() => setDetachedPipWindow(null)}
+                onClosed={() => {
+                  if (detachedDockingBackRef.current) {
+                    detachedDockingBackRef.current = false;
+                    setDetachedPipWindow(null);
+                  } else {
+                    closeDetachedPopup();
+                  }
+                }}
               >
                 {popupInner}
               </ExternalMonitorPortal>
@@ -9644,6 +9724,7 @@ export const MailView: React.FC<MailViewProps> = ({
         token={token}
         userEmail={userEmail}
         signature={signature}
+        contacts={contacts}
         onAuthExpired={onAuthExpired}
         onNotify={onNotify}
         onSentBatch={() => {

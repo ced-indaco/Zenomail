@@ -40,9 +40,12 @@ import {
   ZENO_TAG_LABEL_PREFIX,
   ZENO_TAG_PALETTE,
 } from '../lib/gmailApi';
+import type { WorkspaceContact } from '../lib/workspaceApis';
+import { EmailContactInput } from './EmailContactInput';
 
 interface RulesViewProps {
   token: string;
+  contacts?: WorkspaceContact[];
   searchQuery?: string;
   refreshTrigger?: number;
   onSearchInMail: (query: string) => void;
@@ -118,6 +121,7 @@ function buildMailQueryFromCriteria(c: GmailFilterCriteria): string {
 
 export const RulesView: React.FC<RulesViewProps> = ({
   token,
+  contacts = [],
   searchQuery = '',
   refreshTrigger = 0,
   onSearchInMail,
@@ -1146,24 +1150,26 @@ export const RulesView: React.FC<RulesViewProps> = ({
                     <label className="mb-1 block font-medium text-slate-700 dark:text-slate-200">
                       Da (mittente o @dominio)
                     </label>
-                    <input
-                      type="text"
+                    <EmailContactInput
                       value={ruleForm.from}
-                      onChange={(e) => setRuleForm((p) => ({ ...p, from: e.target.value }))}
+                      onChange={(next) => setRuleForm((p) => ({ ...p, from: next }))}
+                      contacts={contacts}
+                      showDomainOption
                       placeholder="es. billing@fornitore.it o @amazon.it"
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      inputClassName="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block font-medium text-slate-700 dark:text-slate-200">
                       A (destinatario / alias)
                     </label>
-                    <input
-                      type="text"
+                    <EmailContactInput
                       value={ruleForm.to}
-                      onChange={(e) => setRuleForm((p) => ({ ...p, to: e.target.value }))}
+                      onChange={(next) => setRuleForm((p) => ({ ...p, to: next }))}
+                      contacts={contacts}
+                      showDomainOption
                       placeholder="es. amministrazione@azienda.it"
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      inputClassName="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
                 </div>
@@ -1363,13 +1369,14 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   <label className="mb-1 block font-medium text-slate-700 dark:text-slate-200">
                     Inoltra a indirizzo verificato (opzionale)
                   </label>
-                  <input
+                  <EmailContactInput
                     type="email"
                     disabled={ruleForm.moveToTrash}
                     value={ruleForm.forward}
-                    onChange={(e) => setRuleForm((p) => ({ ...p, forward: e.target.value }))}
+                    onChange={(next) => setRuleForm((p) => ({ ...p, forward: next }))}
+                    contacts={contacts}
                     placeholder="es. contabilita@azienda.it"
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    inputClassName="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
               </div>

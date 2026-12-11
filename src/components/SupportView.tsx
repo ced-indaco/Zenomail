@@ -50,6 +50,7 @@ import {
 } from '../lib/helpdeskService';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
+import { EmailContactInput } from './EmailContactInput';
 
 interface SupportViewProps {
   token: string;
@@ -1575,14 +1576,19 @@ export const SupportView: React.FC<SupportViewProps> = ({
                   Aggiungi membro di {HELPDESK_GROUP_EMAIL}
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <EmailContactInput
                     type="email"
                     required
-                    list="zeno-helpdesk-contact-suggestions"
                     value={opEmailInput}
-                    onChange={(e) => setOpEmailInput(e.target.value)}
+                    onChange={setOpEmailInput}
+                    contacts={contacts}
+                    onSelectContact={(c) => {
+                      if (!opNameInput.trim() && c.name?.trim() && c.name.trim().toLowerCase() !== c.email.trim().toLowerCase()) {
+                        setOpNameInput(c.name.trim());
+                      }
+                    }}
                     placeholder="email@indaco-servizi.eu"
-                    className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    inputClassName="h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <input
                     type="text"
@@ -1591,15 +1597,6 @@ export const SupportView: React.FC<SupportViewProps> = ({
                     placeholder="Nome operatore (opzionale)"
                     className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
-                  <datalist id="zeno-helpdesk-contact-suggestions">
-                    {contacts
-                      .filter((c) => c.email)
-                      .map((c) => (
-                        <option key={c.email} value={c.email}>
-                          {c.name}
-                        </option>
-                      ))}
-                  </datalist>
                 </div>
                 <div className="flex justify-end">
                   <button

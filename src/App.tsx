@@ -3335,6 +3335,7 @@ export default function App() {
             <RulesView
               key={userEmail || 'anon'}
               token={token}
+              contacts={contacts}
               searchQuery={searchQuery}
               refreshTrigger={refreshTrigger}
               onSearchInMail={(query) => {

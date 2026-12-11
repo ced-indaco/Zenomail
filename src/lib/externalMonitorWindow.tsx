@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 interface DocumentPictureInPictureApi {
@@ -121,6 +121,8 @@ export const ExternalMonitorPortal: React.FC<ExternalMonitorPortalProps> = ({
   children,
 }) => {
   const [mountNode, setMountNode] = useState<HTMLElement | null>(null);
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
 
   useEffect(() => {
     if (!pipWindow || pipWindow.closed) {
@@ -157,7 +159,7 @@ export const ExternalMonitorPortal: React.FC<ExternalMonitorPortalProps> = ({
     });
 
     const handlePageHide = () => {
-      onClosed();
+      onClosedRef.current();
     };
     pipWindow.addEventListener('pagehide', handlePageHide);
 
@@ -169,7 +171,7 @@ export const ExternalMonitorPortal: React.FC<ExternalMonitorPortalProps> = ({
       }
       setMountNode(null);
     };
-  }, [pipWindow, onClosed, title]);
+  }, [pipWindow]);
 
   useEffect(() => {
     if (pipWindow && !pipWindow.closed && title) {

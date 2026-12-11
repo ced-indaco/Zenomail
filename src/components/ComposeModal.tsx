@@ -58,7 +58,7 @@ import {
   ZenoDraggedDriveFile,
 } from '../lib/zenoDragDrop';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
-import { UserAvatar } from './UserAvatar';
+import { EmailContactInput } from './EmailContactInput';
 import { isInternalWorkspaceDomain, isPublicMailDomain } from '../lib/presenceService';
 import {
   ExternalMonitorPortal,
@@ -259,7 +259,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [dragOverType, setDragOverType] = useState<'none' | 'files' | 'drive'>('none');
   const [dragHoverZone, setDragHoverZone] = useState<'primary' | 'secondary'>('primary');
 
-  const [activeField, setActiveField] = useState<'to' | 'cc' | 'bcc' | null>(null);
   const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
   const [draftStatus, setDraftStatus] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>(
     'idle'
@@ -940,39 +939,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     performAutoSave,
   ]);
 
-  const activeQuery = useMemo(() => {
-    const raw =
-      activeField === 'to' ? to : activeField === 'cc' ? cc : activeField === 'bcc' ? bcc : '';
-    const parts = raw.split(',');
-    return (parts[parts.length - 1] || '').trim().toLowerCase();
-  }, [activeField, to, cc, bcc]);
-
-  const suggestions = useMemo(() => {
-    if (!activeField || activeQuery.length < 1) return [];
-    return contacts
-      .filter(
-        (c) =>
-          c.email &&
-          (c.name.toLowerCase().includes(activeQuery) || c.email.toLowerCase().includes(activeQuery))
-      )
-      .slice(0, 6);
-  }, [activeField, activeQuery, contacts]);
-
   if (!open || !initial) return null;
-
-  const applySuggestion = (contact: WorkspaceContact) => {
-    const setter = activeField === 'to' ? setTo : activeField === 'cc' ? setCc : setBcc;
-    const current = activeField === 'to' ? to : activeField === 'cc' ? cc : bcc;
-    const parts = current.split(',');
-    parts[parts.length - 1] = ` ${contact.name ? `${contact.name} <${contact.email}>` : contact.email}`;
-    const updated =
-      parts
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .join(', ') + ', ';
-    setter(updated);
-    setActiveField(null);
-  };
 
   const restoreOrCreateEditorRange = (): {
     editor: HTMLDivElement;
@@ -3060,18 +3027,23 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         )}
 
         {/* Recipient Headers */}
-        <div className="relative divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800">
+        <div className="divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800">
           <div className="flex items-center gap-3 px-4 py-2">
             <span className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400">
               A
             </span>
-            <input
-              type="text"
+            <EmailContactInput
+              multiple
+              formatSelected="name-email"
+              appendTrailingComma
+              openOnFocus={false}
               value={to}
-              onFocus={() => setActiveField('to')}
-              onChange={(e) => setTo(e.target.value)}
+              onChange={setTo}
+              contacts={contacts}
+              ariaLabel="Destinatari A"
               placeholder="destinatario@azienda.it (separati da virgola)"
-              className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+              className="flex-1"
+              inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
             {!showCcBcc && (
               <button
@@ -3090,26 +3062,36 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 <span className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400">
                   Cc
                 </span>
-                <input
-                  type="text"
+                <EmailContactInput
+                  multiple
+                  formatSelected="name-email"
+                  appendTrailingComma
+                  openOnFocus={false}
                   value={cc}
-                  onFocus={() => setActiveField('cc')}
-                  onChange={(e) => setCc(e.target.value)}
+                  onChange={setCc}
+                  contacts={contacts}
+                  ariaLabel="Destinatari Cc"
                   placeholder="Copia conoscenza"
-                  className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                  className="flex-1"
+                  inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
                 />
               </div>
               <div className="flex items-center gap-3 px-4 py-2">
                 <span className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400">
                   Ccn
                 </span>
-                <input
-                  type="text"
+                <EmailContactInput
+                  multiple
+                  formatSelected="name-email"
+                  appendTrailingComma
+                  openOnFocus={false}
                   value={bcc}
-                  onFocus={() => setActiveField('bcc')}
-                  onChange={(e) => setBcc(e.target.value)}
+                  onChange={setBcc}
+                  contacts={contacts}
+                  ariaLabel="Destinatari Ccn"
                   placeholder="Copia conoscenza nascosta"
-                  className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                  className="flex-1"
+                  inputClassName="bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
                 />
               </div>
             </>
@@ -3124,7 +3106,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               type="text"
               value={subject}
               onFocus={() => {
-                setActiveField(null);
                 lastFocusedFieldRef.current = 'subject';
               }}
               onChange={(e) => setSubject(e.target.value)}
@@ -3150,42 +3131,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <span className="shrink-0 text-[10px] text-amber-700/80 dark:text-amber-400/80">
                 Verifica prima di inviare dati riservati
               </span>
-            </div>
-          )}
-
-          {/* Contacts & Directory Autocomplete Dropdown */}
-          {suggestions.length > 0 && (
-            <div className="absolute left-16 right-4 top-10 z-20 rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
-              {suggestions.map((c) => (
-                <button
-                  key={`${c.source}-${c.resourceName}-${c.email}`}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(c);
-                  }}
-                  className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-sky-50 dark:hover:bg-slate-700"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <UserAvatar
-                      name={c.name}
-                      email={c.email}
-                      photoUrl={c.photoUrl}
-                      contacts={contacts}
-                      size="sm"
-                    />
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                        {c.name}
-                      </p>
-                      <p className="truncate text-slate-500 dark:text-slate-400">{c.email}</p>
-                    </div>
-                  </div>
-                  <span className="ml-3 shrink-0 text-[11px] text-slate-400">
-                    {c.source === 'directory' ? 'Directory aziendale' : 'Contatti'}
-                  </span>
-                </button>
-              ))}
             </div>
           )}
         </div>
@@ -3339,7 +3284,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             ref={editorRef}
             contentEditable
             onFocus={() => {
-              setActiveField(null);
               lastFocusedFieldRef.current = 'editor';
             }}
             onKeyDown={handleEditorKeyDown}

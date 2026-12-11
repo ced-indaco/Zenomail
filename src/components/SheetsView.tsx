@@ -494,6 +494,7 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
         token={token}
         userEmail={userEmail}
         signature={signature}
+        contacts={contacts}
         initialSpreadsheet={selectedSheet}
         onAuthExpired={onAuthExpired}
         onNotify={onNotify}

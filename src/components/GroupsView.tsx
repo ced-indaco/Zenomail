@@ -51,6 +51,7 @@ import {
 } from '../lib/workspaceApis';
 import { ComposeInitialState } from './ComposeModal';
 import { UserAvatar } from './UserAvatar';
+import { EmailContactInput } from './EmailContactInput';
 
 interface GroupsViewProps {
   token: string;
@@ -566,15 +567,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
               <p className="mb-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                 Email gruppo Workspace
               </p>
-              <input
+              <EmailContactInput
                 type="email"
                 value={newGroupEmail}
-                onChange={(e) => setNewGroupEmail(e.target.value)}
+                onChange={setNewGroupEmail}
+                contacts={contacts}
+                placeholder="es. vendite@azienda.it"
+                inputClassName="rounded border border-slate-200 px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleAddPinnedGroup();
                 }}
-                placeholder="es. vendite@azienda.it"
-                className="w-full rounded border border-slate-200 px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <div className="mt-2 flex justify-end gap-1.5">
                 <button
