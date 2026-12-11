@@ -415,6 +415,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     document.execCommand(cmd, false, value);
   };
 
+  const handleSigEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const hasMod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    if (!hasMod || e.shiftKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 'b') {
+      e.preventDefault();
+      e.stopPropagation();
+      execSigFormat('bold');
+    } else if (key === 'i') {
+      e.preventDefault();
+      e.stopPropagation();
+      execSigFormat('italic');
+    } else if (key === 'u') {
+      e.preventDefault();
+      e.stopPropagation();
+      execSigFormat('underline');
+    }
+  };
+
   const insertImageIntoSignature = (src: string, alt = 'Logo firma') => {
     if (!sigEditorRef.current) return;
     sigEditorRef.current.focus();
@@ -1392,7 +1411,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="button"
                   onClick={() => execSigFormat('bold')}
                   className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  title="Grassetto"
+                  title="Grassetto (Ctrl+B / ⌘B)"
                 >
                   <Bold className="h-3.5 w-3.5" />
                 </button>
@@ -1400,7 +1419,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="button"
                   onClick={() => execSigFormat('italic')}
                   className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  title="Corsivo"
+                  title="Corsivo (Ctrl+I / ⌘I)"
                 >
                   <Italic className="h-3.5 w-3.5" />
                 </button>
@@ -1408,10 +1427,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="button"
                   onClick={() => execSigFormat('underline')}
                   className="rounded p-1.5 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  title="Sottolineato"
+                  title="Sottolineato (Ctrl+U / ⌘U)"
                 >
                   <Underline className="h-3.5 w-3.5" />
                 </button>
+                <label
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Colore testo"
+                >
+                  <span className="text-[11px] font-bold leading-none">A</span>
+                  <input
+                    type="color"
+                    defaultValue="#0F172A"
+                    onChange={(e) => {
+                      document.execCommand('styleWithCSS', false, 'true');
+                      execSigFormat('foreColor', e.target.value);
+                    }}
+                    className="h-4 w-4 cursor-pointer rounded border border-slate-300 bg-transparent p-0 dark:border-slate-600"
+                    aria-label="Colore testo firma"
+                  />
+                </label>
                 <button
                   type="button"
                   onClick={() => execSigFormat('insertUnorderedList')}
@@ -1525,6 +1560,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div
                 ref={sigEditorRef}
                 contentEditable
+                onKeyDown={handleSigEditorKeyDown}
                 data-email-paper="1"
                 className="zeno-scroll min-h-[120px] max-h-[240px] overflow-y-auto bg-white p-3 text-sm text-slate-900 focus:outline-none"
               />

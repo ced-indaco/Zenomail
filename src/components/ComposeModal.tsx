@@ -79,6 +79,47 @@ const COMPOSE_FONT_OPTIONS = [
 
 const COMPOSE_FONT_SIZES = ['12px', '14px', '16px', '18px', '22px', '26px'];
 
+const COMPOSE_TEXT_COLORS: { name: string; hex: string }[] = [
+  { name: 'Nero inchiostro', hex: '#0F172A' },
+  { name: 'Ardesia scuro', hex: '#334155' },
+  { name: 'Grigio medio', hex: '#64748B' },
+  { name: 'Grigio chiaro', hex: '#94A3B8' },
+  { name: 'Marrone scuro', hex: '#78350F' },
+  { name: 'Rosso scuro', hex: '#991B1B' },
+  { name: 'Rosso', hex: '#DC2626' },
+  { name: 'Corallo', hex: '#E11D48' },
+  { name: 'Arancione scuro', hex: '#C2410C' },
+  { name: 'Arancione', hex: '#EA580C' },
+  { name: 'Ambra', hex: '#D97706' },
+  { name: 'Ocra', hex: '#CA8A04' },
+  { name: 'Verde bosco', hex: '#166534' },
+  { name: 'Verde', hex: '#16A34A' },
+  { name: 'Smeraldo', hex: '#059669' },
+  { name: 'Ottanio', hex: '#0D9488' },
+  { name: 'Ciano', hex: '#0891B2' },
+  { name: 'Azzurro', hex: '#0284C7' },
+  { name: 'Blu Zeno', hex: '#0F6CBD' },
+  { name: 'Blu navy', hex: '#1E3A8A' },
+  { name: 'Indaco', hex: '#4F46E5' },
+  { name: 'Viola', hex: '#7C3AED' },
+  { name: 'Porpora', hex: '#9333EA' },
+  { name: 'Magenta', hex: '#C026D3' },
+];
+
+function cssColorToHex(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toUpperCase();
+  if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  const match = trimmed.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+  if (!match) return '';
+  const toHex = (n: string) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+  return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`.toUpperCase();
+}
+
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
   draftId?: string;
@@ -251,6 +292,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [followUpDays, setFollowUpDays] = useState<number>(3);
   const [requestReadReceipt, setRequestReadReceipt] = useState(false);
   const [externalPipWindow, setExternalPipWindow] = useState<Window | null>(null);
+  const [textColorPickerOpen, setTextColorPickerOpen] = useState(false);
+  const [textColorPopoverPos, setTextColorPopoverPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
+  const [customTextColor, setCustomTextColor] = useState('#0F6CBD');
   const [activeFormats, setActiveFormats] = useState<{
     bold: boolean;
     italic: boolean;
@@ -259,6 +307,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     ol: boolean;
     fontFamily: string;
     fontSize: string;
+    textColor: string;
   }>({
     bold: false,
     italic: false,
@@ -267,6 +316,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     ol: false,
     fontFamily: '',
     fontSize: '14px',
+    textColor: '',
   });
   const [missingAttachmentWarning, setMissingAttachmentWarning] = useState<{
     phrase: string;
@@ -276,6 +326,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const mainContentRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const subjectInputRef = useRef<HTMLInputElement>(null);
+  const textColorBtnRef = useRef<HTMLButtonElement>(null);
+  const textColorPopoverRef = useRef<HTMLDivElement>(null);
   const emojiBtnRef = useRef<HTMLButtonElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const savedEditorRangeRef = useRef<Range | null>(null);
@@ -355,11 +407,56 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setEmojiPopoverPos({ top, left, width, maxHeight });
   }, []);
 
+  const updateTextColorPopoverPosition = useCallback(() => {
+    const container = mainContentRef.current;
+    const btn = textColorBtnRef.current;
+    if (!container || !btn) return;
+    const cRect = container.getBoundingClientRect();
+    const bRect = btn.getBoundingClientRect();
+    if (cRect.width <= 0 || cRect.height <= 0) return;
+    const width = Math.min(256, Math.max(216, cRect.width - 16));
+    const idealLeft = bRect.left - cRect.left;
+    const left = Math.max(8, Math.min(idealLeft, Math.max(8, cRect.width - width - 8)));
+    const top = Math.max(8, bRect.bottom - cRect.top + 6);
+    setTextColorPopoverPos({ top, left, width });
+  }, []);
+
   useEffect(() => {
     if (isMinimized && emojiPickerOpen) {
       setEmojiPickerOpen(false);
     }
-  }, [isMinimized, emojiPickerOpen]);
+    if (isMinimized && textColorPickerOpen) {
+      setTextColorPickerOpen(false);
+    }
+  }, [isMinimized, emojiPickerOpen, textColorPickerOpen]);
+
+  useEffect(() => {
+    if (!textColorPickerOpen) return;
+    updateTextColorPopoverPosition();
+    const ownerDoc = mainContentRef.current?.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
+    const handleOutsideClick = (e: MouseEvent) => {
+      const target = e.target as Node;
+      const inPopover = textColorPopoverRef.current?.contains(target);
+      const inButton = textColorBtnRef.current?.contains(target);
+      if (!inPopover && !inButton) {
+        setTextColorPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTextColorPickerOpen(false);
+      }
+    };
+    ownerWin.addEventListener('resize', updateTextColorPopoverPosition);
+    ownerDoc.addEventListener('mousedown', handleOutsideClick);
+    ownerDoc.addEventListener('keydown', handleKeyDown);
+    return () => {
+      ownerWin.removeEventListener('resize', updateTextColorPopoverPosition);
+      ownerDoc.removeEventListener('mousedown', handleOutsideClick);
+      ownerDoc.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [textColorPickerOpen, windowSize.w, windowSize.h, isExpanded, externalPipWindow, updateTextColorPopoverPosition]);
 
   useEffect(() => {
     if (!emojiPickerOpen) return;
@@ -397,6 +494,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     const sel = win.getSelection();
     let detectedFont = '';
     let detectedSize = '14px';
+    let detectedColor = '';
 
     if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
       const node = sel.anchorNode;
@@ -421,6 +519,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           );
           detectedSize = closest;
         }
+        // Walk up to editor root for an explicitly applied inline text color
+        let colorWalk: HTMLElement | null = el;
+        while (colorWalk && colorWalk !== editor) {
+          const explicitColor =
+            colorWalk.style.color ||
+            (colorWalk.tagName === 'FONT' ? colorWalk.getAttribute('color') : '');
+          if (explicitColor && explicitColor !== 'inherit' && explicitColor !== 'initial') {
+            detectedColor = cssColorToHex(explicitColor);
+            break;
+          }
+          colorWalk = colorWalk.parentElement;
+        }
       }
     }
 
@@ -433,7 +543,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         ol: doc.queryCommandState('insertOrderedList'),
         fontFamily: detectedFont,
         fontSize: detectedSize,
+        textColor: detectedColor,
       });
+      if (detectedColor) {
+        setCustomTextColor(detectedColor);
+      }
     } catch {
       // ignore in case command state query is unsupported
     }
@@ -1034,6 +1148,150 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
     setActiveFormats((prev) => ({ ...prev, fontSize: sizePx }));
     setBodyVersion((v) => v + 1);
+  };
+
+  const applyTextColor = (colorHex: string, closePopover = true) => {
+    const normalized = colorHex ? cssColorToHex(colorHex) || colorHex : '';
+    const ctx = restoreOrCreateEditorRange();
+    if (!ctx) return;
+
+    if (ctx.range.collapsed) {
+      if (normalized) {
+        const span = ctx.doc.createElement('span');
+        span.style.color = normalized;
+        const zwsp = ctx.doc.createTextNode('\u200B');
+        span.appendChild(zwsp);
+        ctx.range.insertNode(span);
+        const nextRange = ctx.doc.createRange();
+        nextRange.setStart(zwsp, 1);
+        nextRange.collapse(true);
+        ctx.sel.removeAllRanges();
+        ctx.sel.addRange(nextRange);
+        savedEditorRangeRef.current = nextRange.cloneRange();
+      } else {
+        // Exit any enclosing colored inline element cleanly for subsequent typing
+        let topColored: HTMLElement | null = null;
+        let walk: Node | null = ctx.range.startContainer;
+        while (walk && walk !== ctx.editor) {
+          if (walk.nodeType === Node.ELEMENT_NODE) {
+            const el = walk as HTMLElement;
+            const hasColor = Boolean(
+              el.style.color || (el.tagName === 'FONT' && el.getAttribute('color'))
+            );
+            if (hasColor && (el.tagName === 'SPAN' || el.tagName === 'FONT')) {
+              topColored = el;
+            }
+          }
+          walk = walk.parentNode;
+        }
+        const zwsp = ctx.doc.createTextNode('\u200B');
+        if (topColored && topColored.parentNode) {
+          const afterRange = ctx.doc.createRange();
+          afterRange.setStart(ctx.range.endContainer, ctx.range.endOffset);
+          afterRange.setEndAfter(topColored);
+          const trailing = afterRange.extractContents();
+          topColored.parentNode.insertBefore(zwsp, topColored.nextSibling);
+          if (trailing.textContent && trailing.textContent.replace(/\u200B/g, '').length > 0) {
+            topColored.parentNode.insertBefore(trailing, zwsp.nextSibling);
+          }
+          if (!topColored.textContent || topColored.textContent === '\u200B') {
+            topColored.remove();
+          }
+        } else {
+          ctx.range.insertNode(zwsp);
+        }
+        const nextRange = ctx.doc.createRange();
+        nextRange.setStart(zwsp, 1);
+        nextRange.collapse(true);
+        ctx.sel.removeAllRanges();
+        ctx.sel.addRange(nextRange);
+        savedEditorRangeRef.current = nextRange.cloneRange();
+      }
+    } else {
+      const sentinelHex = '#010203';
+      ctx.doc.execCommand('styleWithCSS', false, 'false');
+      ctx.doc.execCommand('foreColor', false, sentinelHex);
+      const touched: HTMLElement[] = [];
+
+      ctx.editor.querySelectorAll('font[color]').forEach((fontEl) => {
+        const attrHex = cssColorToHex(fontEl.getAttribute('color'));
+        if (attrHex !== sentinelHex) return;
+        if (normalized) {
+          const span = ctx.doc.createElement('span');
+          span.style.color = normalized;
+          while (fontEl.firstChild) {
+            span.appendChild(fontEl.firstChild);
+          }
+          span.querySelectorAll<HTMLElement>('[style*="color"]').forEach((child) => {
+            child.style.color = '';
+          });
+          span.querySelectorAll('font[color]').forEach((child) => {
+            child.removeAttribute('color');
+          });
+          fontEl.replaceWith(span);
+          touched.push(span);
+        } else {
+          const span = ctx.doc.createElement('span');
+          while (fontEl.firstChild) {
+            span.appendChild(fontEl.firstChild);
+          }
+          span.querySelectorAll<HTMLElement>('[style*="color"]').forEach((child) => {
+            child.style.color = '';
+          });
+          span.querySelectorAll('font[color]').forEach((child) => {
+            child.removeAttribute('color');
+          });
+          fontEl.replaceWith(span);
+          touched.push(span);
+        }
+      });
+
+      ctx.editor.querySelectorAll<HTMLElement>('[style*="color"]').forEach((styledEl) => {
+        if (cssColorToHex(styledEl.style.color) === sentinelHex) {
+          styledEl.style.color = normalized;
+          touched.push(styledEl);
+        }
+      });
+
+      if (touched.length > 0) {
+        const nextRange = ctx.doc.createRange();
+        nextRange.setStartBefore(touched[0]);
+        nextRange.setEndAfter(touched[touched.length - 1]);
+        ctx.sel.removeAllRanges();
+        ctx.sel.addRange(nextRange);
+        savedEditorRangeRef.current = nextRange.cloneRange();
+      } else if (ctx.sel.rangeCount > 0) {
+        savedEditorRangeRef.current = ctx.sel.getRangeAt(0).cloneRange();
+      }
+    }
+
+    if (normalized) {
+      setCustomTextColor(normalized);
+    }
+    setActiveFormats((prev) => ({ ...prev, textColor: normalized }));
+    setBodyVersion((v) => v + 1);
+    if (closePopover) {
+      setTextColorPickerOpen(false);
+    }
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const hasMod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    if (!hasMod || e.shiftKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 'b') {
+      e.preventDefault();
+      e.stopPropagation();
+      execFormat('bold');
+    } else if (key === 'i') {
+      e.preventDefault();
+      e.stopPropagation();
+      execFormat('italic');
+    } else if (key === 'u') {
+      e.preventDefault();
+      e.stopPropagation();
+      execFormat('underline');
+    }
   };
 
   const handleInsertLink = () => {
@@ -2261,7 +2519,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
                   : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
               }`}
-              title="Grassetto"
+              title="Grassetto (Ctrl+B / ⌘B)"
             >
               <Bold className="h-3.5 w-3.5" />
             </button>
@@ -2277,7 +2535,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
                   : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
               }`}
-              title="Corsivo"
+              title="Corsivo (Ctrl+I / ⌘I)"
             >
               <Italic className="h-3.5 w-3.5" />
             </button>
@@ -2293,9 +2551,39 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
                   : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800'
               }`}
-              title="Sottolineato"
+              title="Sottolineato (Ctrl+U / ⌘U)"
             >
               <Underline className="h-3.5 w-3.5" />
+            </button>
+            <button
+              ref={textColorBtnRef}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
+              onClick={() => {
+                setEmojiPickerOpen(false);
+                if (!textColorPickerOpen) {
+                  updateTextColorPopoverPosition();
+                  setTextColorPickerOpen(true);
+                } else {
+                  setTextColorPickerOpen(false);
+                }
+              }}
+              className={`flex h-7 w-7 flex-col items-center justify-center rounded transition-colors ${
+                textColorPickerOpen
+                  ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                  : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+              title="Colore testo"
+              aria-label="Colore testo"
+            >
+              <span className="text-[12px] font-bold leading-none">A</span>
+              <span
+                className="mt-0.5 h-[3px] w-3.5 rounded-xs border border-slate-300/70 dark:border-slate-600/70"
+                style={{ backgroundColor: activeFormats.textColor || '#0F172A' }}
+              />
             </button>
             <button
               type="button"
@@ -2349,6 +2637,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 saveEditorSelection();
               }}
               onClick={() => {
+                setTextColorPickerOpen(false);
                 if (!emojiPickerOpen) {
                   updateEmojiPopoverPosition();
                   setEmojiPickerOpen(true);
@@ -2376,6 +2665,78 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Clamped Text Color Picker Popover */}
+        {textColorPickerOpen && textColorPopoverPos && (
+          <div
+            ref={textColorPopoverRef}
+            style={{
+              top: textColorPopoverPos.top,
+              left: textColorPopoverPos.left,
+              width: textColorPopoverPos.width,
+            }}
+            className="absolute z-40 rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Colore testo
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => applyTextColor('')}
+                className="text-[11px] font-medium text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+              >
+                Predefinito
+              </button>
+            </div>
+            <div className="grid grid-cols-8 gap-1.5">
+              {COMPOSE_TEXT_COLORS.map((c) => {
+                const isSelected = activeFormats.textColor === c.hex.toUpperCase();
+                return (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => applyTextColor(c.hex)}
+                    title={c.name}
+                    aria-label={`Colore testo ${c.name}`}
+                    style={{ backgroundColor: c.hex }}
+                    className={`flex h-6 w-6 items-center justify-center rounded-md border transition-transform hover:scale-110 ${
+                      isSelected
+                        ? 'border-slate-900 ring-2 ring-[#0F6CBD] dark:border-white'
+                        : 'border-black/15 dark:border-white/20'
+                    }`}
+                  >
+                    {isSelected && <Check className="h-3 w-3 text-white drop-shadow-xs" />}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                <input
+                  type="color"
+                  value={customTextColor}
+                  onMouseDown={() => saveEditorSelection()}
+                  onInput={(e) => setCustomTextColor((e.target as HTMLInputElement).value.toUpperCase())}
+                  onChange={(e) => applyTextColor(e.target.value)}
+                  className="h-6 w-7 cursor-pointer rounded border border-slate-200 bg-transparent p-0 dark:border-slate-700"
+                  aria-label="Scegli colore personalizzato"
+                />
+                <span>Personalizzato</span>
+              </label>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => applyTextColor(customTextColor)}
+                className="rounded-md bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+              >
+                Applica
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Clamped Emoji Picker Popover (always stays inside Compose popup bounds) */}
         {emojiPickerOpen && emojiPopoverPos && (
@@ -2981,6 +3342,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               setActiveField(null);
               lastFocusedFieldRef.current = 'editor';
             }}
+            onKeyDown={handleEditorKeyDown}
             onKeyUp={saveEditorSelection}
             onMouseUp={saveEditorSelection}
             onBlur={saveEditorSelection}

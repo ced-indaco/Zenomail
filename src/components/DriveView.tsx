@@ -1270,30 +1270,51 @@ export const DriveView: React.FC<DriveViewProps> = ({
                   <div className="flex items-center gap-1 border-b border-slate-200 bg-slate-50 px-3 py-2">
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => document.execCommand('bold')}
                       className="rounded p-1.5 text-slate-700 hover:bg-slate-200"
-                      title="Grassetto"
+                      title="Grassetto (Ctrl+B / ⌘B)"
                     >
                       <Bold className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => document.execCommand('italic')}
                       className="rounded p-1.5 text-slate-700 hover:bg-slate-200"
-                      title="Corsivo"
+                      title="Corsivo (Ctrl+I / ⌘I)"
                     >
                       <Italic className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => document.execCommand('underline')}
                       className="rounded p-1.5 text-slate-700 hover:bg-slate-200"
-                      title="Sottolineato"
+                      title="Sottolineato (Ctrl+U / ⌘U)"
                     >
                       <Underline className="h-3.5 w-3.5" />
                     </button>
+                    <label
+                      className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-slate-700 hover:bg-slate-200"
+                      title="Colore testo"
+                    >
+                      <span className="text-[11px] font-bold leading-none">A</span>
+                      <input
+                        type="color"
+                        defaultValue="#0F172A"
+                        onChange={(e) => {
+                          htmlEditorRef.current?.focus();
+                          document.execCommand('styleWithCSS', false, 'true');
+                          document.execCommand('foreColor', false, e.target.value);
+                        }}
+                        className="h-4 w-4 cursor-pointer rounded border border-slate-300 bg-transparent p-0"
+                        aria-label="Colore testo documento"
+                      />
+                    </label>
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => document.execCommand('insertUnorderedList')}
                       className="rounded p-1.5 text-slate-700 hover:bg-slate-200"
                       title="Elenco puntato"
@@ -1304,6 +1325,15 @@ export const DriveView: React.FC<DriveViewProps> = ({
                   <div
                     ref={htmlEditorRef}
                     contentEditable
+                    onKeyDown={(e) => {
+                      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+                      const k = e.key.toLowerCase();
+                      if (k === 'b' || k === 'i' || k === 'u') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        document.execCommand(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'underline');
+                      }
+                    }}
                     className="email-html-body min-h-[55vh] bg-white p-8 text-slate-900 focus:outline-none"
                   />
                 </div>

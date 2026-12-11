@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar as CalendarIcon,
   Check,
@@ -26,6 +26,7 @@ import {
   updateEvent,
   updateEventColor,
   WorkspaceCalendar,
+  WorkspaceContact,
   WorkspaceEvent,
   ZENO_EVENT_COLORS,
 } from '../lib/workspaceApis';
@@ -33,12 +34,14 @@ import { WorkspaceAuthError } from '../lib/gmailApi';
 import { isLikelyPhysicalLocation } from '../lib/addressExtractor';
 import { ConfirmDialog } from './ConfirmDialog';
 import { OsmMapModal } from './OsmMapModal';
+import { UserAvatar } from './UserAvatar';
 
 type CalendarViewMode = 'day' | 'workweek' | 'week' | 'month' | 'agenda';
 
 interface CalendarViewProps {
   token: string;
   isMobile?: boolean;
+  contacts?: WorkspaceContact[];
   refreshTrigger?: number;
   initialDraftEvent?: {
     summary: string;
@@ -51,6 +54,32 @@ interface CalendarViewProps {
   onClearInitialDraftEvent: () => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function normalizeSearchText(value: string): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function extractAttendeeEmails(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const angleMatch = trimmed.match(/<\s*([^\s<>]+@[^\s<>]+)\s*>/);
+    const candidate = (angleMatch ? angleMatch[1] : trimmed).trim();
+    const key = candidate.toLowerCase();
+    if (candidate && candidate.includes('@') && !seen.has(key)) {
+      seen.add(key);
+      out.push(candidate);
+    }
+  }
+  return out;
 }
 
 function startOfDay(date: Date): Date {
@@ -107,6 +136,7 @@ function subtractOneDayIsoDate(ymd: string): string {
 export const CalendarView: React.FC<CalendarViewProps> = ({
   token,
   isMobile = false,
+  contacts = [],
   refreshTrigger = 0,
   initialDraftEvent,
   onClearInitialDraftEvent,
@@ -161,7 +191,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [summary, setSummary] = useState('');
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
-  const [attendees, setAttendees] = useState('');
+  const [attendeeEmails, setAttendeeEmails] = useState<string[]>([]);
+  const [attendeeInput, setAttendeeInput] = useState('');
+  const [attendeeDropdownOpen, setAttendeeDropdownOpen] = useState(false);
+  const [attendeeHighlightIdx, setAttendeeHighlightIdx] = useState(0);
+  const attendeeInputRef = useRef<HTMLInputElement>(null);
   const [isAllDay, setIsAllDay] = useState(false);
   const [startDt, setStartDt] = useState(() => {
     const d = new Date();
@@ -194,6 +228,97 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   } | null>(null);
 
   const [mutating, setMutating] = useState(false);
+
+  const contactByEmailMap = useMemo(() => {
+    const map = new Map<string, WorkspaceContact>();
+    for (const c of contacts) {
+      const key = (c.email || '').trim().toLowerCase();
+      if (!key) continue;
+      if (!map.has(key) || (map.get(key)?.source !== 'personal' && c.source === 'personal')) {
+        map.set(key, c);
+      }
+    }
+    return map;
+  }, [contacts]);
+
+  const attendeeSuggestions = useMemo(() => {
+    const query = normalizeSearchText(attendeeInput);
+    if (!attendeeDropdownOpen || query.length < 1) return [];
+    const addedSet = new Set(attendeeEmails.map((e) => e.trim().toLowerCase()));
+    const scored: { contact: WorkspaceContact; score: number }[] = [];
+    for (const c of contacts) {
+      const emailClean = (c.email || '').trim();
+      if (!emailClean || addedSet.has(emailClean.toLowerCase())) continue;
+      const nameNorm = normalizeSearchText(c.name || '');
+      const givenNorm = normalizeSearchText(c.givenName || '');
+      const familyNorm = normalizeSearchText(c.familyName || '');
+      const emailNorm = normalizeSearchText(emailClean);
+      const localNorm = emailNorm.split('@')[0] || '';
+      const orgNorm = normalizeSearchText(c.organization || '');
+
+      let score = 0;
+      if (
+        nameNorm.startsWith(query) ||
+        givenNorm.startsWith(query) ||
+        familyNorm.startsWith(query) ||
+        localNorm.startsWith(query)
+      ) {
+        score = 4;
+      } else if (nameNorm.split(/\s+/).some((w) => w.startsWith(query))) {
+        score = 3;
+      } else if (nameNorm.includes(query) || emailNorm.includes(query)) {
+        score = 2;
+      } else if (orgNorm.includes(query)) {
+        score = 1;
+      }
+      if (score > 0) {
+        scored.push({ contact: c, score });
+      }
+    }
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return (a.contact.name || a.contact.email).localeCompare(b.contact.name || b.contact.email);
+    });
+    return scored.slice(0, 8).map((s) => s.contact);
+  }, [attendeeDropdownOpen, attendeeInput, attendeeEmails, contacts]);
+
+  useEffect(() => {
+    setAttendeeHighlightIdx(0);
+  }, [attendeeInput, attendeeSuggestions.length]);
+
+  const addAttendeeEmail = useCallback((rawEmail: string) => {
+    const extracted = extractAttendeeEmails(rawEmail);
+    if (extracted.length === 0) return false;
+    setAttendeeEmails((prev) => {
+      const seen = new Set(prev.map((e) => e.trim().toLowerCase()));
+      const next = [...prev];
+      for (const em of extracted) {
+        const key = em.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(em);
+        }
+      }
+      return next;
+    });
+    return true;
+  }, []);
+
+  const removeAttendeeEmail = useCallback((emailToRemove: string) => {
+    const key = emailToRemove.trim().toLowerCase();
+    setAttendeeEmails((prev) => prev.filter((e) => e.trim().toLowerCase() !== key));
+  }, []);
+
+  const handleSelectAttendeeContact = useCallback(
+    (contact: WorkspaceContact) => {
+      addAttendeeEmail(contact.email);
+      setAttendeeInput('');
+      setAttendeeDropdownOpen(false);
+      setAttendeeHighlightIdx(0);
+      attendeeInputRef.current?.focus();
+    },
+    [addAttendeeEmail]
+  );
 
   const persistLocalColorOverride = useCallback(
     (calendarId: string, eventId: string, hex: string | null) => {
@@ -380,7 +505,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setIsAllDay(false);
       setSummary(initialDraftEvent.summary);
       setDescription(initialDraftEvent.description);
-      setAttendees(initialDraftEvent.attendees);
+      setAttendeeEmails(extractAttendeeEmails(initialDraftEvent.attendees || ''));
+      setAttendeeInput('');
+      setAttendeeDropdownOpen(false);
       if (initialDraftEvent.location !== undefined) {
         setLocation(initialDraftEvent.location);
       }
@@ -457,16 +584,30 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
   }, [effectiveViewMode, cursorDate, visibleDays, isMobile]);
 
-  const openNewEventModal = () => {
-    const startDefault = new Date();
-    startDefault.setMinutes(0, 0, 0);
-    startDefault.setHours(startDefault.getHours() + 1);
-    const endDefault = new Date(startDefault.getTime() + 60 * 60_000);
+  const openNewEventModal = (targetDay?: Date) => {
+    const now = new Date();
+    const startDefault = targetDay ? new Date(targetDay) : new Date();
+    const isSameAsToday = startDefault.toDateString() === now.toDateString();
+    let endDefault: Date;
+    if (targetDay && !isSameAsToday) {
+      startDefault.setHours(9, 0, 0, 0);
+      endDefault = new Date(startDefault.getTime() + 60 * 60_000);
+    } else if (now.getHours() >= 23) {
+      startDefault.setHours(23, 0, 0, 0);
+      endDefault = new Date(startDefault);
+      endDefault.setHours(23, 59, 0, 0);
+    } else {
+      startDefault.setHours(now.getHours() + 1, 0, 0, 0);
+      endDefault = new Date(startDefault.getTime() + 60 * 60_000);
+    }
     setEditingEvent(null);
     setSummary('');
     setLocation('');
     setDescription('');
-    setAttendees('');
+    setAttendeeEmails([]);
+    setAttendeeInput('');
+    setAttendeeDropdownOpen(false);
+    setAttendeeHighlightIdx(0);
     setIsAllDay(false);
     setStartDt(toLocalDateInput(startDefault));
     setEndDt(toLocalDateInput(endDefault));
@@ -482,12 +623,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     setSummary(ev.summary || '');
     setLocation(ev.location || '');
     setDescription(ev.description || '');
-    setAttendees(
-      (ev.attendees || [])
-        .map((a) => a.email)
-        .filter(Boolean)
-        .join(', ')
+    setAttendeeEmails(
+      extractAttendeeEmails(
+        (ev.attendees || [])
+          .map((a) => a.email)
+          .filter(Boolean)
+          .join(', ')
+      )
     );
+    setAttendeeInput('');
+    setAttendeeDropdownOpen(false);
+    setAttendeeHighlightIdx(0);
     setIsAllDay(allDay);
 
     if (allDay) {
@@ -532,10 +678,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     if (mutating) return;
     setMutating(true);
     try {
-      const attendeeList = attendees
-        .split(',')
-        .map((a) => a.trim())
-        .filter(Boolean);
+      const pendingEmails = extractAttendeeEmails(attendeeInput);
+      const attendeeSeen = new Set<string>();
+      const attendeeList: string[] = [];
+      for (const em of [...attendeeEmails, ...pendingEmails]) {
+        const clean = em.trim();
+        const key = clean.toLowerCase();
+        if (clean && !attendeeSeen.has(key)) {
+          attendeeSeen.add(key);
+          attendeeList.push(clean);
+        }
+      }
 
       if (editingEvent) {
         const calId = editingEvent.calendarId || 'primary';
@@ -574,7 +727,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setSummary('');
       setLocation('');
       setDescription('');
-      setAttendees('');
+      setAttendeeEmails([]);
+      setAttendeeInput('');
+      setAttendeeDropdownOpen(false);
       setNewEventColor(null);
       await loadCalendarData();
     } catch (err) {
@@ -702,7 +857,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={openNewEventModal}
+              onClick={() => openNewEventModal(effectiveViewMode === 'day' ? cursorDate : undefined)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
             >
               <Plus className="h-4 w-4" />
@@ -852,16 +1007,24 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 return (
                   <div
                     key={day.toISOString()}
-                    onClick={
+                    onClick={() => {
+                      if (isMobile) {
+                        setCursorDate(startOfDay(day));
+                        handleChangeMobileViewMode('day');
+                      } else {
+                        openNewEventModal(day);
+                      }
+                    }}
+                    title={
                       isMobile
-                        ? () => {
-                            setCursorDate(startOfDay(day));
-                            handleChangeMobileViewMode('day');
-                          }
-                        : undefined
+                        ? undefined
+                        : `Clicca per creare un evento il ${day.toLocaleDateString('it-IT', {
+                            day: 'numeric',
+                            month: 'long',
+                          })}`
                     }
-                    className={`flex flex-col rounded-xl border ${
-                      isMobile ? 'min-h-[68px] cursor-pointer p-1' : 'min-h-[120px] p-2'
+                    className={`group/day flex cursor-pointer flex-col rounded-xl border transition-colors ${
+                      isMobile ? 'min-h-[68px] p-1' : 'min-h-[120px] p-2 hover:border-[#0F6CBD]/60 hover:bg-sky-50/25 dark:hover:border-[#479EF5]/60 dark:hover:bg-slate-800/60'
                     } ${
                       isToday
                         ? 'border-[#0F6CBD] bg-sky-50/40 dark:border-[#479EF5] dark:bg-sky-950/30'
@@ -870,7 +1033,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         : 'border-slate-200/60 bg-slate-50/60 opacity-65 dark:border-slate-800/60 dark:bg-slate-900/50'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-1">
                       <span
                         className={`text-xs font-bold tabular-nums ${
                           isToday
@@ -880,11 +1043,33 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       >
                         {day.getDate()}
                       </span>
-                      {dayEvents.length > 0 && (
-                        <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                          {dayEvents.length}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-1">
+                        {dayEvents.length > 0 && (
+                          <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                            {dayEvents.length}
+                          </span>
+                        )}
+                        {!isMobile && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openNewEventModal(day);
+                            }}
+                            title={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                              day: 'numeric',
+                              month: 'long',
+                            })}`}
+                            aria-label={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                              day: 'numeric',
+                              month: 'long',
+                            })}`}
+                            className="flex h-5 w-5 items-center justify-center rounded-md text-slate-400 opacity-0 transition-all hover:bg-[#0F6CBD] hover:text-white group-hover/day:opacity-100 focus:opacity-100 dark:hover:bg-[#479EF5] dark:hover:text-slate-950"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className={isMobile ? 'mt-1 space-y-0.5' : 'mt-1.5 space-y-1'}>
                       {dayEvents.slice(0, isMobile ? 2 : 3).map((ev) => {
@@ -939,9 +1124,18 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         );
                       })}
                       {dayEvents.length > (isMobile ? 2 : 3) && (
-                        <p className="px-1 text-[10px] font-medium text-slate-500">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCursorDate(startOfDay(day));
+                            if (isMobile) handleChangeMobileViewMode('day');
+                            else handleChangeViewMode('day');
+                          }}
+                          className="px-1 text-left text-[10px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                        >
                           +{dayEvents.length - (isMobile ? 2 : 3)} altri
-                        </p>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -976,12 +1170,36 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           month: 'long',
                         })}
                       </p>
-                      <span className="font-mono text-xs text-slate-400 tabular-nums">
-                        {dayEvents.length} eventi
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs text-slate-400 tabular-nums">
+                          {dayEvents.length} eventi
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openNewEventModal(day)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                          title={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                            day: 'numeric',
+                            month: 'long',
+                          })}`}
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>Nuovo</span>
+                        </button>
+                      </div>
                     </div>
                     {dayEvents.length === 0 ? (
-                      <p className="pt-2.5 text-xs text-slate-400">Nessun impegno programmato.</p>
+                      <button
+                        type="button"
+                        onClick={() => openNewEventModal(day)}
+                        className="mt-2.5 flex w-full items-center justify-between rounded-lg border border-dashed border-slate-200 px-3 py-2 text-left text-xs text-slate-400 transition-colors hover:border-[#0F6CBD]/60 hover:bg-sky-50/40 hover:text-[#0F6CBD] dark:border-slate-800 dark:hover:border-[#479EF5]/60 dark:hover:bg-slate-800/50 dark:hover:text-[#479EF5]"
+                      >
+                        <span>Nessun impegno programmato.</span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                          <Plus className="h-3 w-3" />
+                          Aggiungi
+                        </span>
+                      </button>
                     ) : (
                       <div className="mt-2.5 space-y-2">
                         {dayEvents.map((ev) => {
@@ -1079,33 +1297,76 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     }`}
                   >
                     <div
-                      className={`border-b px-3 py-2.5 ${
+                      className={`group/dayhdr flex items-center justify-between gap-2 border-b px-3 py-2.5 ${
                         isToday
                           ? 'border-[#0F6CBD]/20 bg-sky-50/70 dark:bg-sky-950/40'
                           : 'border-slate-100 dark:border-slate-800'
                       }`}
                     >
-                      <p className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
-                        {day.toLocaleDateString('it-IT', {
-                          weekday: effectiveViewMode === 'day' ? 'long' : 'short',
-                        })}
-                      </p>
-                      <p
-                        className={`mt-0.5 text-lg font-bold tabular-nums ${
-                          isToday
-                            ? 'text-[#0F6CBD] dark:text-[#479EF5]'
-                            : 'text-slate-900 dark:text-white'
-                        }`}
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
+                          {day.toLocaleDateString('it-IT', {
+                            weekday: effectiveViewMode === 'day' ? 'long' : 'short',
+                          })}
+                        </p>
+                        <p
+                          className={`mt-0.5 text-lg font-bold tabular-nums ${
+                            isToday
+                              ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {day.getDate()}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openNewEventModal(day)}
+                        title={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                          day: 'numeric',
+                          month: 'long',
+                        })}`}
+                        aria-label={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                          day: 'numeric',
+                          month: 'long',
+                        })}`}
+                        className={
+                          effectiveViewMode === 'day'
+                            ? 'inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]'
+                            : 'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 bg-white/90 text-slate-500 transition-colors hover:border-[#0F6CBD] hover:bg-[#0F6CBD] hover:text-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-[#479EF5] dark:hover:bg-[#479EF5] dark:hover:text-slate-950'
+                        }
                       >
-                        {day.getDate()}
-                      </p>
+                        <Plus className="h-3.5 w-3.5" />
+                        {effectiveViewMode === 'day' && <span>Nuovo evento</span>}
+                      </button>
                     </div>
 
-                    <div className="flex-1 space-y-2 p-2">
+                    <div
+                      onClick={(e) => {
+                        if (e.target === e.currentTarget) {
+                          openNewEventModal(day);
+                        }
+                      }}
+                      title={`Clicca per creare un evento il ${day.toLocaleDateString('it-IT', {
+                        day: 'numeric',
+                        month: 'long',
+                      })}`}
+                      className="group/daybody flex-1 cursor-pointer space-y-2 p-2"
+                    >
                       {loading && dayEvents.length === 0 ? (
                         <div className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800" />
                       ) : dayEvents.length === 0 ? (
-                        <p className="py-6 text-center text-[11px] text-slate-400">Nessun evento</p>
+                        <button
+                          type="button"
+                          onClick={() => openNewEventModal(day)}
+                          className="flex w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-transparent py-6 text-center text-[11px] text-slate-400 transition-colors hover:border-[#0F6CBD]/50 hover:bg-sky-50/40 hover:text-[#0F6CBD] dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-800/50 dark:hover:text-[#479EF5]"
+                        >
+                          <span>Nessun evento</span>
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold opacity-75 group-hover/daybody:opacity-100">
+                            <Plus className="h-3 w-3" />
+                            Aggiungi
+                          </span>
+                        </button>
                       ) : (
                         dayEvents.map((ev) => {
                           const startStr = ev.start.dateTime
@@ -1119,7 +1380,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             <button
                               key={`${ev.calendarId}-${ev.id}`}
                               type="button"
-                              onClick={() => setSelectedEvent(ev)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedEvent(ev);
+                              }}
                               style={{ borderLeftColor: evColor, borderLeftWidth: '4px' }}
                               className="group/ev w-full rounded-lg border border-slate-200 bg-slate-50/80 p-2 text-left transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5] dark:hover:bg-slate-800"
                             >
@@ -1183,7 +1447,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       {isMobile && !showNewModal && !selectedEvent && (
         <button
           type="button"
-          onClick={openNewEventModal}
+          onClick={() => openNewEventModal(effectiveViewMode === 'day' ? cursorDate : undefined)}
           className="fixed bottom-20 right-4 z-20 inline-flex h-12 items-center gap-2 rounded-full bg-[#0F6CBD] px-4 text-xs font-semibold text-white shadow-lg transition-transform active:scale-95"
         >
           <Plus className="h-4 w-4" />
@@ -1621,18 +1885,179 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
+              <div className="space-y-3">
+                <div className="relative">
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Partecipanti (email separate da virgola)
+                    Partecipanti
                   </label>
-                  <input
-                    type="text"
-                    value={attendees}
-                    onChange={(e) => setAttendees(e.target.value)}
-                    placeholder="collega@azienda.it, direzione@azienda.it"
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
+                  <div
+                    onClick={() => attendeeInputRef.current?.focus()}
+                    className="mt-1 flex min-h-[36px] flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus-within:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {attendeeEmails.map((em) => {
+                      const matched = contactByEmailMap.get(em.trim().toLowerCase());
+                      const editMatch = editingEvent?.attendees?.find(
+                        (a) => a.email?.toLowerCase() === em.trim().toLowerCase()
+                      );
+                      const label = matched?.name || editMatch?.displayName || em;
+                      return (
+                        <span
+                          key={em.toLowerCase()}
+                          title={em}
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-slate-100"
+                        >
+                          <span className="truncate">{label}</span>
+                          {label.toLowerCase() !== em.toLowerCase() && (
+                            <span className="hidden truncate text-[10px] text-slate-500 sm:inline dark:text-slate-400">
+                              &lt;{em}&gt;
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeAttendeeEmail(em);
+                            }}
+                            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-sky-100 hover:text-red-600 dark:hover:bg-slate-800"
+                            aria-label={`Rimuovi ${em}`}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                    <input
+                      ref={attendeeInputRef}
+                      type="text"
+                      value={attendeeInput}
+                      onFocus={() => setAttendeeDropdownOpen(true)}
+                      onBlur={() => {
+                        if (attendeeInput.includes('@')) {
+                          if (addAttendeeEmail(attendeeInput)) {
+                            setAttendeeInput('');
+                          }
+                        }
+                        setAttendeeDropdownOpen(false);
+                      }}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (/[,;\n]/.test(val)) {
+                          const segments = val.split(/[,;\n]/);
+                          const trailing = segments.pop() ?? '';
+                          const toCommit = segments.join(',');
+                          if (toCommit.trim()) {
+                            addAttendeeEmail(toCommit);
+                          }
+                          setAttendeeInput(trailing.trimStart());
+                        } else {
+                          setAttendeeInput(val);
+                        }
+                        setAttendeeDropdownOpen(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowDown' && attendeeSuggestions.length > 0) {
+                          e.preventDefault();
+                          setAttendeeDropdownOpen(true);
+                          setAttendeeHighlightIdx((prev) => (prev + 1) % attendeeSuggestions.length);
+                        } else if (e.key === 'ArrowUp' && attendeeSuggestions.length > 0) {
+                          e.preventDefault();
+                          setAttendeeDropdownOpen(true);
+                          setAttendeeHighlightIdx((prev) =>
+                            prev <= 0 ? attendeeSuggestions.length - 1 : prev - 1
+                          );
+                        } else if (e.key === 'Enter' || (e.key === 'Tab' && attendeeInput.trim() && attendeeSuggestions.length > 0)) {
+                          if (attendeeDropdownOpen && attendeeSuggestions.length > 0) {
+                            e.preventDefault();
+                            const picked =
+                              attendeeSuggestions[attendeeHighlightIdx] || attendeeSuggestions[0];
+                            if (picked) handleSelectAttendeeContact(picked);
+                          } else if (e.key === 'Enter' && attendeeInput.trim()) {
+                            e.preventDefault();
+                            if (addAttendeeEmail(attendeeInput)) {
+                              setAttendeeInput('');
+                              setAttendeeDropdownOpen(false);
+                            }
+                          }
+                        } else if (e.key === 'Backspace' && !attendeeInput && attendeeEmails.length > 0) {
+                          removeAttendeeEmail(attendeeEmails[attendeeEmails.length - 1]);
+                        } else if (e.key === 'Escape' && attendeeDropdownOpen) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setAttendeeDropdownOpen(false);
+                        }
+                      }}
+                      placeholder={
+                        attendeeEmails.length === 0
+                          ? 'Cerca per nome o email nei Contatti...'
+                          : 'Aggiungi partecipante...'
+                      }
+                      className="min-w-[160px] flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                    />
+                  </div>
+
+                  {attendeeDropdownOpen && attendeeInput.trim().length > 0 && (
+                    <div className="zeno-scroll absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                      {attendeeSuggestions.length > 0 ? (
+                        attendeeSuggestions.map((c, idx) => (
+                          <button
+                            key={`${c.source}-${c.resourceName}-${c.email}`}
+                            type="button"
+                            onMouseEnter={() => setAttendeeHighlightIdx(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectAttendeeContact(c);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
+                              idx === attendeeHighlightIdx
+                                ? 'bg-sky-50 dark:bg-slate-700'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-700/70'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <UserAvatar
+                                name={c.name}
+                                email={c.email}
+                                photoUrl={c.photoUrl}
+                                contacts={contacts}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                                  {c.name || c.email}
+                                </p>
+                                <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                  {c.email}
+                                  {c.organization ? ` · ${c.organization}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="shrink-0 text-[10px] font-medium text-slate-400">
+                              {c.source === 'directory' ? 'Directory' : 'Contatti'}
+                            </span>
+                          </button>
+                        ))
+                      ) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(attendeeInput.trim()) ? (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            if (addAttendeeEmail(attendeeInput)) {
+                              setAttendeeInput('');
+                              setAttendeeDropdownOpen(false);
+                            }
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                        >
+                          <Plus className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Invita {attendeeInput.trim()}</span>
+                        </button>
+                      ) : (
+                        <p className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          Nessun contatto trovato per «{attendeeInput.trim()}». Inserisci l’indirizzo email completo.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>

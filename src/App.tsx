@@ -2902,6 +2902,7 @@ export default function App() {
               key={userEmail || 'anon'}
               token={token}
               isMobile={isMobile}
+              contacts={contacts}
               initialDraftEvent={draftEventFromMail}
               onClearInitialDraftEvent={() => setDraftEventFromMail(null)}
               refreshTrigger={refreshTrigger}
