@@ -715,12 +715,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
   );
 
   const onlineContactsCount = useMemo(() => {
-    return contacts.filter((c) => {
-      if (!c.email || c.email.toLowerCase() === userEmail.toLowerCase()) return false;
-      const st = resolvePresence(c.email);
-      return st === 'online' || st === 'busy';
-    }).length;
-  }, [contacts, userEmail, resolvePresence]);
+    const selfKey = normalizeEmailKey(userEmail);
+    const activeEmails = new Set<string>();
+    for (const c of contacts) {
+      const key = normalizeEmailKey(c.email || '');
+      if (!key || key === selfKey) continue;
+      const st = resolvePresence(key);
+      if (st === 'online' || st === 'busy') {
+        activeEmails.add(key);
+      }
+    }
+    for (const sp of spaces) {
+      if (sp.spaceType !== 'DIRECT_MESSAGE' || sp.singleUserBotDm) continue;
+      const key = normalizeEmailKey(getSpaceEmail(sp));
+      if (!key || key === selfKey) continue;
+      const st = resolvePresence(key);
+      if (st === 'online' || st === 'busy') {
+        activeEmails.add(key);
+      }
+    }
+    return activeEmails.size;
+  }, [contacts, spaces, getSpaceEmail, userEmail, resolvePresence]);
 
   const filteredContacts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

@@ -11,6 +11,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth, db } from './workspaceAuth';
 import {
   commitRestWrites,
@@ -157,9 +158,10 @@ export const PRESENCE_META: Record<
 };
 
 const COLLECTION_NAME = 'zeno_presence';
-const STALE_HEARTBEAT_MS = 300_000; // 5 minutes without heartbeat => offline unless on Ferie/Malattia
-const HEARTBEAT_MIN_WRITE_MS = 120_000; // avoid redundant writes when status hasn't changed
-const PRESENCE_FETCH_CACHE_TTL_MS = 180_000; // cache individual presence lookups for 3 minutes
+const STALE_HEARTBEAT_MS = 480_000; // 8 minutes without heartbeat => offline (tolerates background tab throttling)
+const HEARTBEAT_MIN_WRITE_MS = 105_000; // safely below 150s heartbeat timer to avoid jitter skips
+const PRESENCE_FETCH_CACHE_TTL_MS = 120_000; // cache individual presence lookups for 2 minutes
+const REST_FALLBACK_POLL_MS = 90_000; // refresh REST fallback only while SDK onSnapshot has not delivered
 
 const PUBLIC_MAIL_DOMAINS = new Set([
   'gmail.com',
@@ -224,9 +226,70 @@ export const INTERNAL_WORKSPACE_DOMAINS = new Set<string>([
   'mcautomationsrl.it',
 ]);
 
+export const INTERNAL_WORKSPACE_DOMAINS_LIST = Array.from(INTERNAL_WORKSPACE_DOMAINS);
+
 export function isInternalWorkspaceDomain(domain: string): boolean {
   if (!domain) return false;
   return INTERNAL_WORKSPACE_DOMAINS.has(domain.trim().toLowerCase());
+}
+
+const TAB_REGISTRY_TTL_MS = 10 * 60_000;
+const CURRENT_TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+function getTabRegistryKey(email: string): string {
+  return `zeno_presence_tabs_v1_${normalizeEmailKey(email)}`;
+}
+
+function readActiveTabs(email: string, nowMs = Date.now()): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getTabRegistryKey(email));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const clean: Record<string, number> = {};
+    for (const [id, ts] of Object.entries(parsed)) {
+      if (typeof ts === 'number' && Number.isFinite(ts) && nowMs - ts < TAB_REGISTRY_TTL_MS) {
+        clean[id] = ts;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function touchActivePresenceTab(email: string): void {
+  if (typeof window === 'undefined' || !email) return;
+  const nowMs = Date.now();
+  const tabs = readActiveTabs(email, nowMs);
+  tabs[CURRENT_TAB_ID] = nowMs;
+  try {
+    window.localStorage.setItem(getTabRegistryKey(email), JSON.stringify(tabs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Removes the current tab from the registry and returns the number of other still-active tabs. */
+export function releaseActivePresenceTab(email: string): number {
+  if (typeof window === 'undefined' || !email) return 0;
+  const nowMs = Date.now();
+  const tabs = readActiveTabs(email, nowMs);
+  delete tabs[CURRENT_TAB_ID];
+  const remaining = Object.keys(tabs).length;
+  try {
+    if (remaining === 0) {
+      window.localStorage.removeItem(getTabRegistryKey(email));
+    } else {
+      window.localStorage.setItem(getTabRegistryKey(email), JSON.stringify(tabs));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return remaining;
 }
 
 const hashCache = new Map<string, string>();
@@ -506,92 +569,231 @@ export async function setOwnOfflineOnLogout(params: {
   });
 }
 
+async function queryDomainPresenceRest(domain: string): Promise<Record<string, ZenoPresenceRecord>> {
+  const isGroup = isInternalWorkspaceDomain(domain);
+  const runSingle = async () =>
+    runQueryRest({
+      collectionId: COLLECTION_NAME,
+      filters: [{ fieldPath: 'domain', op: 'EQUAL', value: domain }],
+      limit: 150,
+    });
+
+  let rows: { id: string; data: Record<string, unknown> }[];
+  if (isGroup) {
+    try {
+      rows = await runQueryRest({
+        collectionId: COLLECTION_NAME,
+        filters: [{ fieldPath: 'domain', op: 'IN', value: INTERNAL_WORKSPACE_DOMAINS_LIST }],
+        limit: 150,
+      });
+    } catch {
+      rows = await runSingle();
+    }
+  } else {
+    rows = await runSingle();
+  }
+
+  const next: Record<string, ZenoPresenceRecord> = {};
+  rows.forEach((r) => {
+    const data = r.data as unknown as ZenoPresenceRecord;
+    if (data?.emailHash) next[data.emailHash] = data;
+  });
+  return next;
+}
+
+export async function refreshDomainPresenceOnce(
+  userEmail: string
+): Promise<Record<string, ZenoPresenceRecord>> {
+  const domain = extractEmailDomain(userEmail);
+  if (
+    !auth.currentUser ||
+    !auth.currentUser.emailVerified ||
+    isPublicMailDomain(domain) ||
+    Date.now() < firestoreQuotaCooldownUntil
+  ) {
+    return {};
+  }
+  try {
+    return await queryDomainPresenceRest(domain);
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
+    }
+    return {};
+  }
+}
+
 export function subscribeDomainPresence(
   userEmail: string,
   onRecords: (recordsByHash: Record<string, ZenoPresenceRecord>) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
   const domain = extractEmailDomain(userEmail);
-  if (!auth.currentUser || !auth.currentUser.emailVerified || isPublicMailDomain(domain)) {
+  if (isPublicMailDomain(domain)) {
     return () => {};
   }
 
-  let sdkDelivered = false;
   let disposed = false;
-  const fallbackTimer =
-    typeof window !== 'undefined'
-      ? window.setTimeout(() => {
-          if (disposed || sdkDelivered) return;
-          void runQueryRest({
-            collectionId: COLLECTION_NAME,
-            filters: [{ fieldPath: 'domain', op: 'EQUAL', value: domain }],
-            limit: 100,
-          })
-            .then((rows) => {
-              if (disposed || sdkDelivered) return;
-              const next: Record<string, ZenoPresenceRecord> = {};
-              rows.forEach((r) => {
-                const data = r.data as unknown as ZenoPresenceRecord;
-                if (data?.emailHash) next[data.emailHash] = data;
-              });
-              onRecords(next);
-            })
-            .catch(() => {});
-        }, 3500)
-      : 0;
+  let sdkDelivered = false;
+  let activeSnapshotUnsub: Unsubscribe | null = null;
+  let initialFallbackTimer = 0;
+  let pollFallbackTimer = 0;
+  let triedSingleDomainFallback = false;
 
-  const q = query(
-    collection(db, COLLECTION_NAME),
-    where('domain', '==', domain),
-    limit(100)
-  );
-  const unsub = onSnapshot(
-    q,
-    (snapshot) => {
-      sdkDelivered = true;
-      const next: Record<string, ZenoPresenceRecord> = {};
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data() as ZenoPresenceRecord;
-        if (data?.emailHash) {
-          next[data.emailHash] = data;
+  const stopFallbackTimers = () => {
+    if (initialFallbackTimer) {
+      window.clearTimeout(initialFallbackTimer);
+      initialFallbackTimer = 0;
+    }
+    if (pollFallbackTimer) {
+      window.clearInterval(pollFallbackTimer);
+      pollFallbackTimer = 0;
+    }
+  };
+
+  const runRestRefresh = () => {
+    if (disposed || sdkDelivered || Date.now() < firestoreQuotaCooldownUntil) return;
+    if (!auth.currentUser || !auth.currentUser.emailVerified) return;
+    void queryDomainPresenceRest(domain)
+      .then((next) => {
+        if (!disposed && !sdkDelivered) {
+          onRecords(next);
+        }
+      })
+      .catch((error) => {
+        if (isFirestoreQuotaError(error)) {
+          firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
         }
       });
-      onRecords(next);
-    },
-    (error) => {
-      if (isFirestoreQuotaError(error)) {
-        firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
-        return;
-      }
-      try {
-        handleFirestoreError(error, OperationType.LIST, COLLECTION_NAME);
-      } catch (wrapped) {
-        if (onError && wrapped instanceof Error) {
-          onError(wrapped);
+  };
+
+  const ensureFallbackPolling = () => {
+    if (typeof window === 'undefined' || disposed || sdkDelivered) return;
+    if (!initialFallbackTimer) {
+      initialFallbackTimer = window.setTimeout(() => {
+        initialFallbackTimer = 0;
+        runRestRefresh();
+      }, 2500);
+    }
+    if (!pollFallbackTimer) {
+      pollFallbackTimer = window.setInterval(() => {
+        runRestRefresh();
+      }, REST_FALLBACK_POLL_MS);
+    }
+  };
+
+  const attachSnapshot = (useGroupQuery: boolean) => {
+    if (disposed) return;
+    if (activeSnapshotUnsub) {
+      activeSnapshotUnsub();
+      activeSnapshotUnsub = null;
+    }
+    const q = useGroupQuery
+      ? query(
+          collection(db, COLLECTION_NAME),
+          where('domain', 'in', INTERNAL_WORKSPACE_DOMAINS_LIST),
+          limit(150)
+        )
+      : query(
+          collection(db, COLLECTION_NAME),
+          where('domain', '==', domain),
+          limit(150)
+        );
+
+    activeSnapshotUnsub = onSnapshot(
+      q,
+      (snapshot) => {
+        sdkDelivered = true;
+        stopFallbackTimers();
+        const next: Record<string, ZenoPresenceRecord> = {};
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as ZenoPresenceRecord;
+          if (data?.emailHash) {
+            next[data.emailHash] = data;
+          }
+        });
+        onRecords(next);
+      },
+      (error) => {
+        if (isFirestoreQuotaError(error)) {
+          firestoreQuotaCooldownUntil = Date.now() + 10 * 60_000;
+          stopFallbackTimers();
+          return;
+        }
+        // If multi-domain `in` query fails (e.g., cached older rules), immediately fall back to own domain + REST.
+        if (useGroupQuery && !triedSingleDomainFallback) {
+          triedSingleDomainFallback = true;
+          runRestRefresh();
+          ensureFallbackPolling();
+          attachSnapshot(false);
+          return;
+        }
+        runRestRefresh();
+        ensureFallbackPolling();
+        try {
+          handleFirestoreError(error, OperationType.LIST, COLLECTION_NAME);
+        } catch (wrapped) {
+          if (onError && wrapped instanceof Error) {
+            onError(wrapped);
+          }
         }
       }
+    );
+  };
+
+  const startForUser = () => {
+    if (disposed || activeSnapshotUnsub) return;
+    if (!auth.currentUser || !auth.currentUser.emailVerified) return;
+    ensureFallbackPolling();
+    attachSnapshot(isInternalWorkspaceDomain(domain));
+  };
+
+  startForUser();
+  const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+    if (fbUser && fbUser.emailVerified) {
+      startForUser();
+    } else {
+      sdkDelivered = false;
+      stopFallbackTimers();
+      if (activeSnapshotUnsub) {
+        activeSnapshotUnsub();
+        activeSnapshotUnsub = null;
+      }
     }
-  );
+  });
+
   return () => {
     disposed = true;
-    if (fallbackTimer) window.clearTimeout(fallbackTimer);
-    unsub();
+    stopFallbackTimers();
+    unsubAuth();
+    if (activeSnapshotUnsub) {
+      activeSnapshotUnsub();
+      activeSnapshotUnsub = null;
+    }
   };
 }
 
 export async function fetchPresenceForEmails(
-  emails: string[]
+  emails: string[],
+  options?: { force?: boolean }
 ): Promise<Record<string, ZenoPresenceRecord>> {
   if (!auth.currentUser || !auth.currentUser.emailVerified) return {};
 
   const now = Date.now();
-  const uniqueClean = Array.from(
+  const deduped = Array.from(
     new Set(
       emails
         .map((e) => normalizeEmailKey(e))
         .filter((e) => e.includes('@') && !e.includes('noreply') && !e.includes('no-reply'))
     )
-  ).slice(0, 25);
+  );
+  // Prioritize internal workspace colleagues so external inbox senders never crowd them out.
+  deduped.sort((a, b) => {
+    const ia = isInternalWorkspaceDomain(extractEmailDomain(a)) ? 0 : 1;
+    const ib = isInternalWorkspaceDomain(extractEmailDomain(b)) ? 0 : 1;
+    return ia - ib;
+  });
+  const uniqueClean = deduped.slice(0, 40);
 
   const results: Record<string, ZenoPresenceRecord> = {};
   const toFetch: { hash: string }[] = [];
@@ -600,7 +802,7 @@ export async function fetchPresenceForEmails(
     const hash = await emailToPresenceId(email);
     if (!hash) continue;
     const cached = presenceLookupCache.get(hash);
-    if (cached && now - cached.fetchedAt < PRESENCE_FETCH_CACHE_TTL_MS) {
+    if (!options?.force && cached && now - cached.fetchedAt < PRESENCE_FETCH_CACHE_TTL_MS) {
       if (cached.record) {
         results[hash] = cached.record;
       }
@@ -613,12 +815,33 @@ export async function fetchPresenceForEmails(
     return results;
   }
 
+  const readDocWithRestFallback = async (hash: string): Promise<ZenoPresenceRecord | null> => {
+    const docPath = `${COLLECTION_NAME}/${hash}`;
+    let timer = 0;
+    try {
+      const snap = await Promise.race([
+        getDoc(doc(db, COLLECTION_NAME, hash)),
+        new Promise<never>((_res, rej) => {
+          timer = window.setTimeout(() => rej(new Error('SDK_GET_TIMEOUT')), 3500);
+        }),
+      ]);
+      return snap.exists() ? (snap.data() as ZenoPresenceRecord) : null;
+    } catch (err) {
+      if (err instanceof Error && err.message === 'SDK_GET_TIMEOUT') {
+        const restDoc = await getDocumentRest(docPath, 5000).catch(() => null);
+        return restDoc ? (restDoc.data as unknown as ZenoPresenceRecord) : null;
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
   await Promise.all(
     toFetch.map(async ({ hash }) => {
-      const path = `${COLLECTION_NAME}/${hash}`;
+      const docPath = `${COLLECTION_NAME}/${hash}`;
       try {
-        const snap = await getDoc(doc(db, COLLECTION_NAME, hash));
-        const record = snap.exists() ? (snap.data() as ZenoPresenceRecord) : null;
+        const record = await readDocWithRestFallback(hash);
         presenceLookupCache.set(hash, { record, fetchedAt: Date.now() });
         if (record) {
           results[hash] = record;
@@ -629,7 +852,7 @@ export async function fetchPresenceForEmails(
           return;
         }
         try {
-          handleFirestoreError(error, OperationType.GET, path);
+          handleFirestoreError(error, OperationType.GET, docPath);
         } catch {
           // ignore after structured log
         }

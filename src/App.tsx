@@ -108,12 +108,16 @@ import {
   emailToPresenceId,
   extractEmailDomain,
   fetchPresenceForEmails,
+  isInternalWorkspaceDomain,
   isPublicMailDomain,
   normalizeEmailKey,
   PRESENCE_META,
+  refreshDomainPresenceOnce,
+  releaseActivePresenceTab,
   resolveEffectivePresence,
   setOwnOfflineOnLogout,
   subscribeDomainPresence,
+  touchActivePresenceTab,
   upsertOwnPresence,
   ZenoPresenceRecord,
   ZenoPresenceStatus,
@@ -1349,6 +1353,7 @@ export default function App() {
     let cancelled = false;
     const syncOwn = async () => {
       if (cancelled) return;
+      touchActivePresenceTab(cleanEmail);
       try {
         await upsertOwnPresence({
           email: cleanEmail,
@@ -1364,13 +1369,21 @@ export default function App() {
     };
 
     void syncOwn();
+    // Run every 150s even while minimized/in background so active desktop users stay visible.
     const heartbeat = window.setInterval(() => {
+      void syncOwn();
+    }, 150_000);
+
+    // Resync promptly when waking from sleep or bringing Zeno back to the foreground.
+    const handleReturnToApp = () => {
       if (document.visibilityState === 'visible') {
         void syncOwn();
       }
-    }, 120_000);
+    };
 
     const handlePageExit = () => {
+      const remainingTabs = releaseActivePresenceTab(cleanEmail);
+      if (remainingTabs > 0) return;
       void setOwnOfflineOnLogout({
         email: cleanEmail,
         autoAbsenceType: autoAbsenceTypeRef.current,
@@ -1378,10 +1391,14 @@ export default function App() {
       }).catch(() => {});
     };
 
+    window.addEventListener('focus', handleReturnToApp);
+    document.addEventListener('visibilitychange', handleReturnToApp);
     window.addEventListener('pagehide', handlePageExit);
     return () => {
       cancelled = true;
       window.clearInterval(heartbeat);
+      window.removeEventListener('focus', handleReturnToApp);
+      document.removeEventListener('visibilitychange', handleReturnToApp);
       window.removeEventListener('pagehide', handlePageExit);
     };
   }, [
@@ -1467,12 +1484,16 @@ export default function App() {
 
       if (!token || needsAuth || !cleanSelf) return;
       const ownDomain = extractEmailDomain(cleanSelf);
-      // Org colleagues are already streamed via subscribeDomainPresence; only fetch non-org/discovered targets.
+      const ownIsGroup = isInternalWorkspaceDomain(ownDomain);
+      // Same-domain (and all Gruppo KS domains) are streamed via subscribeDomainPresence; only fetch external discovered targets.
       const targetsToFetch = isPublicMailDomain(ownDomain)
         ? allEmails
-        : allEmails.filter(
-            (em) => extractEmailDomain(em) !== ownDomain && discoveredPresenceEmails.includes(em)
-          );
+        : allEmails.filter((em) => {
+            const emDomain = extractEmailDomain(em);
+            const coveredByStream =
+              emDomain === ownDomain || (ownIsGroup && isInternalWorkspaceDomain(emDomain));
+            return !coveredByStream && discoveredPresenceEmails.includes(em);
+          });
 
       if (targetsToFetch.length > 0) {
         const fetched = await fetchPresenceForEmails(targetsToFetch).catch(() => ({}));
@@ -1495,18 +1516,53 @@ export default function App() {
     };
   }, [token, needsAuth, user?.email, contacts, discoveredPresenceEmails]);
 
+  const presenceLastManualRefreshRef = useRef<number>(0);
+  const [refreshingPresence, setRefreshingPresence] = useState(false);
+
+  const handleRefreshPresence = useCallback(
+    async (force = false) => {
+      const cleanSelf = normalizeEmailKey(user?.email || '');
+      if (!token || needsAuth || !cleanSelf) return;
+      const now = Date.now();
+      if (!force && now - presenceLastManualRefreshRef.current < 30_000) return;
+      presenceLastManualRefreshRef.current = now;
+      if (force) setRefreshingPresence(true);
+      try {
+        const fresh = await refreshDomainPresenceOnce(cleanSelf);
+        if (Object.keys(fresh).length > 0) {
+          setPresenceRecordsByHash((prev) => ({ ...prev, ...fresh }));
+        }
+        setPresenceTick((n) => n + 1);
+      } finally {
+        if (force) setRefreshingPresence(false);
+      }
+    },
+    [token, needsAuth, user?.email]
+  );
+
+  useEffect(() => {
+    if (activeModule === 'chat' || presenceMenuOpen) {
+      void handleRefreshPresence(false);
+    }
+  }, [activeModule, presenceMenuOpen, handleRefreshPresence]);
+
   const presenceByEmail: Record<string, ZenoPresenceStatus> = useMemo(() => {
     const now = Date.now();
     const map: Record<string, ZenoPresenceStatus> = {};
     const cleanSelf = normalizeEmailKey(user?.email || '');
     const ownDomain = extractEmailDomain(cleanSelf);
     const sameOrgDomain = Boolean(ownDomain && !isPublicMailDomain(ownDomain));
+    const ownIsGroup = isInternalWorkspaceDomain(ownDomain);
 
     for (const [emailKey, hash] of Object.entries(emailToHashMap)) {
       const rec = presenceRecordsByHash[hash];
       if (rec) {
         map[emailKey] = resolveEffectivePresence(rec, now);
-      } else if (sameOrgDomain && extractEmailDomain(emailKey) === ownDomain) {
+      } else if (
+        sameOrgDomain &&
+        (extractEmailDomain(emailKey) === ownDomain ||
+          (ownIsGroup && isInternalWorkspaceDomain(extractEmailDomain(emailKey))))
+      ) {
         map[emailKey] = 'offline';
       }
     }
@@ -1517,6 +1573,57 @@ export default function App() {
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [emailToHashMap, presenceRecordsByHash, user?.email, ownPresenceStatus, presenceTick]);
+
+  const onlineColleaguesSummary = useMemo(() => {
+    const now = Date.now();
+    const cleanSelf = normalizeEmailKey(user?.email || '');
+    const selfHash = cleanSelf ? emailToHashMap[cleanSelf] : '';
+    const contactsByEmail = new Map<string, WorkspaceContact>();
+    for (const c of contacts) {
+      const key = normalizeEmailKey(c.email || '');
+      if (key && !contactsByEmail.has(key)) {
+        contactsByEmail.set(key, c);
+      }
+    }
+
+    const matchedHashes = new Set<string>();
+    const list: { email: string; name: string; photoUrl?: string; status: ZenoPresenceStatus }[] = [];
+    for (const [emailKey, hash] of Object.entries(emailToHashMap)) {
+      if (!emailKey || emailKey === cleanSelf) continue;
+      const st = presenceByEmail[emailKey];
+      if (st === 'online' || st === 'busy') {
+        matchedHashes.add(hash);
+        const contact = contactsByEmail.get(emailKey);
+        list.push({
+          email: emailKey,
+          name: contact?.name || emailKey.split('@')[0],
+          photoUrl: contact?.photoUrl,
+          status: st,
+        });
+      }
+    }
+
+    list.sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'online' ? -1 : 1;
+      return a.name.localeCompare(b.name, 'it');
+    });
+
+    let unmatchedActiveCount = 0;
+    for (const [hash, rec] of Object.entries(presenceRecordsByHash)) {
+      if (!hash || hash === selfHash || matchedHashes.has(hash)) continue;
+      const st = resolveEffectivePresence(rec, now);
+      if (st === 'online' || st === 'busy') {
+        unmatchedActiveCount += 1;
+      }
+    }
+
+    return {
+      list,
+      unmatchedActiveCount,
+      totalActive: list.length + unmatchedActiveCount,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contacts, emailToHashMap, presenceByEmail, presenceRecordsByHash, user?.email, presenceTick]);
 
   useEffect(() => {
     const cleanEmail = (user?.email || '').trim().toLowerCase();
@@ -2273,7 +2380,12 @@ export default function App() {
                 className="h-2.5 w-2.5 shrink-0 rounded-full"
                 style={{ backgroundColor: ownPresenceMeta.dotColor }}
               />
-              <span className="hidden md:inline">{ownPresenceMeta.label}</span>
+              <span className="hidden md:inline">
+                {ownPresenceMeta.label}
+                {onlineColleaguesSummary.totalActive > 0
+                  ? ` · ${onlineColleaguesSummary.totalActive}`
+                  : ''}
+              </span>
               <ChevronDown className="h-3 w-3 opacity-75" />
             </button>
 
@@ -2353,6 +2465,77 @@ export default function App() {
                     </span>
                     {ownPresenceStatus === 'busy' && <Check className="h-3.5 w-3.5" />}
                   </button>
+                </div>
+
+                <div className="mt-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+                  <div className="mb-1.5 flex items-center justify-between px-1.5">
+                    <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                      Colleghi collegati ({onlineColleaguesSummary.totalActive})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshPresence(true)}
+                      disabled={refreshingPresence}
+                      title="Aggiorna elenco colleghi collegati"
+                      className="rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${refreshingPresence ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  {onlineColleaguesSummary.totalActive === 0 ? (
+                    <p className="px-2 py-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Nessun altro collega collegato a Zeno Mail in questo momento.
+                    </p>
+                  ) : (
+                    <div className="zeno-scroll max-h-44 space-y-0.5 overflow-y-auto">
+                      {onlineColleaguesSummary.list.map((colleague) => {
+                        const meta = PRESENCE_META[colleague.status];
+                        return (
+                          <button
+                            key={colleague.email}
+                            type="button"
+                            onClick={() => {
+                              setPresenceMenuOpen(false);
+                              setActiveModule('chat');
+                            }}
+                            title={`Apri Chat — ${colleague.email}`}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <UserAvatar
+                              name={colleague.name}
+                              email={colleague.email}
+                              photoUrl={colleague.photoUrl}
+                              contacts={contacts}
+                              presenceStatus={colleague.status}
+                              size="sm"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-medium text-slate-900 dark:text-slate-100">
+                                {colleague.name}
+                              </p>
+                              <p
+                                className="truncate text-[10px] font-medium"
+                                style={{ color: meta.dotColor }}
+                              >
+                                {meta.label}
+                              </p>
+                            </div>
+                            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          </button>
+                        );
+                      })}
+                      {onlineColleaguesSummary.unmatchedActiveCount > 0 && (
+                        <p className="px-2 py-1 text-[10px] text-slate-500 dark:text-slate-400">
+                          +{onlineColleaguesSummary.unmatchedActiveCount}{' '}
+                          {onlineColleaguesSummary.unmatchedActiveCount === 1
+                            ? 'altro utente collegato'
+                            : 'altri utenti collegati'}{' '}
+                          non in rubrica.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-2 border-t border-slate-100 pt-2 dark:border-slate-800">

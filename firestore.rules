@@ -73,6 +73,29 @@ service cloud.firestore {
       ];
     }
 
+    function isInternalWorkspaceGroupDomain(domain) {
+      return domain in [
+        'indaco-servizi.eu',
+        'ks-servizi.eu',
+        'spmitalia.it',
+        'mcpitalia.it',
+        'itco-italia.it',
+        'whybrid.it',
+        'am-italia.it',
+        'am-italia.eu',
+        'esa-italia.it',
+        'esa-italia.eu',
+        'giorgi-italia.it',
+        'gf-italia.it',
+        'cams.srl',
+        'ergata.it',
+        'gruppoks.it',
+        'klimec.it',
+        'masrl.it',
+        'mcautomationsrl.it'
+      ];
+    }
+
     function isDefaultHelpdeskOperator() {
       return isVerifiedUser()
         && currentUserEmailLower() in [
@@ -591,11 +614,17 @@ service cloud.firestore {
       // Only authenticated, email-verified Zeno Mail users can read presence records.
       allow get: if isVerifiedUser() && isValidSha256(presenceId);
 
-      // List queries are strictly limited to the user's own organization domain (non-consumer).
+      // List queries are strictly limited to the user's own organization domain
+      // (or the verified internal Gruppo KS workspace domains), excluding consumer email domains.
       allow list: if isVerifiedUser()
-        && existing().domain is string
-        && existing().domain == userEmailDomain()
-        && !isPublicMailDomain(existing().domain);
+        && !isPublicMailDomain(userEmailDomain())
+        && (
+          existing().domain == userEmailDomain()
+          || (
+            isInternalWorkspaceGroupDomain(userEmailDomain())
+            && isInternalWorkspaceGroupDomain(existing().domain)
+          )
+        );
 
       allow create: if isVerifiedUser()
         && isValidSha256(presenceId)
@@ -1544,28 +1573,7 @@ service cloud.firestore {
     // COLLABORATIVE EMAIL DRAFTS & SYNCHRONIZED LIVE BLOCKS
     // =========================================================
 
-    function isInternalWorkspaceGroupDomain(domain) {
-      return domain in [
-        'indaco-servizi.eu',
-        'ks-servizi.eu',
-        'spmitalia.it',
-        'mcpitalia.it',
-        'itco-italia.it',
-        'whybrid.it',
-        'am-italia.it',
-        'am-italia.eu',
-        'esa-italia.it',
-        'esa-italia.eu',
-        'giorgi-italia.it',
-        'gf-italia.it',
-        'cams.srl',
-        'ergata.it',
-        'gruppoks.it',
-        'klimec.it',
-        'masrl.it',
-        'mcautomationsrl.it'
-      ];
-    }
+    // Uses global isInternalWorkspaceGroupDomain(domain) defined above.
 
     function canCollaborateInWorkspace(ownerDomain, callerDomain) {
       return ownerDomain is string

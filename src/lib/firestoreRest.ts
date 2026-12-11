@@ -298,7 +298,7 @@ export async function getDocumentRest(
 
 export interface RestStructuredFilter {
   fieldPath: string;
-  op: 'EQUAL' | 'ARRAY_CONTAINS';
+  op: 'EQUAL' | 'ARRAY_CONTAINS' | 'IN';
   value: unknown;
 }
 
