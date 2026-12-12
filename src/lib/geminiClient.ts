@@ -1704,3 +1704,149 @@ export async function transcribeVoiceWithGemini(
     ],
   });
 }
+
+export interface ZenoRecapAiResponse {
+  summary: string;
+  recentTopicsAndOffers: {
+    title: string;
+    detail: string;
+    dateLabel?: string;
+    threadId?: string;
+  }[];
+  commitments: {
+    owner: 'noi' | 'cliente' | 'entrambi';
+    text: string;
+    threadId?: string;
+  }[];
+  openQuestions: {
+    text: string;
+    severity: 'alta' | 'normale';
+    threadId?: string;
+  }[];
+}
+
+export async function generateZenoRecapJson(params: {
+  counterpartyLabel: string;
+  userEmail: string;
+  contextText: string;
+  validThreadIds: Set<string>;
+}): Promise<ZenoRecapAiResponse> {
+  const todayIt = new Date().toLocaleDateString('it-IT', {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+  });
+
+  const systemInstruction =
+    'Sei Zeno Recap, la memoria relazionale integrata in Zeno Mail. ' +
+    'Analizza esclusivamente i dati reali forniti (cronologia Gmail, Progetti, Email Lifecycle, Follow-up, Calendar, Tasks) ' +
+    'per preparare chi sta per rispondere a una conversazione con un contatto/cliente esterno. ' +
+    'Restituisci ESCLUSIVAMENTE un oggetto JSON valido con questa struttura esatta:\n' +
+    '{\n' +
+    '  "summary": "Sintesi chiara in italiano (2-3 frasi) sullo stato della relazione, cosa è successo di recente e qual è il focus attuale.",\n' +
+    '  "recentTopicsAndOffers": [\n' +
+    '    { "title": "Argomento o offerta sintetica", "detail": "Dettaglio con cifre, riferimenti o condizioni reali presenti nei messaggi", "dateLabel": "es. 04 dic", "threadId": "ID esatto del thread Gmail se presente o stringa vuota" }\n' +
+    '  ],\n' +
+    '  "commitments": [\n' +
+    '    { "owner": "noi" | "cliente" | "entrambi", "text": "Promessa o impegno esplicito preso", "threadId": "ID esatto del thread Gmail o stringa vuota" }\n' +
+    '  ],\n' +
+    '  "openQuestions": [\n' +
+    '    { "text": "Questione aperta, domanda senza risposta o punto in sospeso", "severity": "alta" | "normale", "threadId": "ID esatto del thread Gmail o stringa vuota" }\n' +
+    '  ]\n' +
+    '}\n' +
+    'Regole ferree:\n' +
+    '- Scrivi in italiano conciso, concreto e professionale.\n' +
+    '- NON inventare mai importi, preventivi, date, promesse o impegni non presenti nei testi forniti.\n' +
+    '- Massimo 5 voci per recentTopicsAndOffers, 6 per commitments, 5 per openQuestions. Se una categoria non ha elementi reali, restituisci array vuoto [].\n' +
+    '- Usa "threadId" solo copiando esattamente uno degli ID [threadId: ...] presenti nel contesto, altrimenti "".';
+
+  const raw = await callGeminiEndpoint({
+    model: 'gemini-4-hydrogen',
+    systemInstruction,
+    prompt: `Data odierna: ${todayIt}\nUtente Zeno: ${params.userEmail || 'me'}\nInterlocutore analizzato: ${params.counterpartyLabel}\n\n${params.contextText}`,
+    generationConfig: { responseMimeType: 'application/json' },
+  });
+
+  const parsed = JSON.parse(stripJsonFences(raw)) as {
+    summary?: unknown;
+    recentTopicsAndOffers?: unknown;
+    commitments?: unknown;
+    openQuestions?: unknown;
+  };
+
+  const resolveThreadId = (val: unknown): string | undefined => {
+    if (typeof val !== 'string') return undefined;
+    const clean = val.trim();
+    return clean && params.validThreadIds.has(clean) ? clean : undefined;
+  };
+
+  const summary =
+    typeof parsed.summary === 'string' && parsed.summary.trim()
+      ? parsed.summary.trim()
+      : 'Nessuna sintesi disponibile per questo interlocutore.';
+
+  const recentTopicsAndOffers = Array.isArray(parsed.recentTopicsAndOffers)
+    ? parsed.recentTopicsAndOffers
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+          const detail = typeof obj.detail === 'string' ? obj.detail.trim() : '';
+          if (!title && !detail) return null;
+          return {
+            title: title || 'Argomento discusso',
+            detail,
+            dateLabel: typeof obj.dateLabel === 'string' ? obj.dateLabel.trim() || undefined : undefined,
+            threadId: resolveThreadId(obj.threadId),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .slice(0, 6)
+    : [];
+
+  const commitments = Array.isArray(parsed.commitments)
+    ? parsed.commitments
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+          if (!text) return null;
+          const rawOwner = typeof obj.owner === 'string' ? obj.owner.trim().toLowerCase() : '';
+          const owner: 'noi' | 'cliente' | 'entrambi' =
+            rawOwner === 'noi' || rawOwner === 'cliente' || rawOwner === 'entrambi'
+              ? rawOwner
+              : 'entrambi';
+          return {
+            owner,
+            text,
+            threadId: resolveThreadId(obj.threadId),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .slice(0, 6)
+    : [];
+
+  const openQuestions = Array.isArray(parsed.openQuestions)
+    ? parsed.openQuestions
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+          if (!text) return null;
+          const rawSeverity = typeof obj.severity === 'string' ? obj.severity.trim().toLowerCase() : '';
+          const severity: 'alta' | 'normale' = rawSeverity === 'alta' ? 'alta' : 'normale';
+          return {
+            text,
+            severity,
+            threadId: resolveThreadId(obj.threadId),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .slice(0, 6)
+    : [];
+
+  return {
+    summary,
+    recentTopicsAndOffers,
+    commitments,
+    openQuestions,
+  };
+}
+

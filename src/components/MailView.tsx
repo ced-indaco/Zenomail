@@ -33,6 +33,7 @@ import {
   GripHorizontal,
   GripVertical,
   HardDriveUpload,
+  History,
   Hourglass,
   Inbox,
   Keyboard,
@@ -243,6 +244,13 @@ import {
   extractAddressesFromEmailContent,
   extractAddressesWithGemini,
 } from '../lib/addressExtractor';
+import { ZenoRecapPanel } from './ZenoRecapPanel';
+import {
+  generateZenoRelationshipRecap,
+  getCachedZenoRecap,
+  resolveRecapCounterparty,
+  type ZenoRelationshipRecap,
+} from '../lib/zenoRecapService';
 
 interface MailViewProps {
   isActive?: boolean;
@@ -636,6 +644,12 @@ export const MailView: React.FC<MailViewProps> = ({
   const [draftingGeminiReply, setDraftingGeminiReply] = useState(false);
   const [extractingEvent, setExtractingEvent] = useState(false);
   const [summaryCopied, setSummaryCopied] = useState(false);
+
+  const [zenoRecapOpen, setZenoRecapOpen] = useState(false);
+  const [zenoRecapLoading, setZenoRecapLoading] = useState(false);
+  const [zenoRecapError, setZenoRecapError] = useState<string | null>(null);
+  const [zenoRecapData, setZenoRecapData] = useState<ZenoRelationshipRecap | null>(null);
+  const zenoRecapSeqRef = useRef(0);
 
   const [draggingThreadIds, setDraggingThreadIds] = useState<string[]>([]);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
@@ -4323,6 +4337,140 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   }, [activeThread, onActiveThreadContextChange]);
 
+  const loadZenoRecapForThread = useCallback(
+    async (targetThread: ThreadSummary, forceRefresh = false) => {
+      if (!targetThread || !token) return;
+      const reqSeq = ++zenoRecapSeqRef.current;
+
+      if (!forceRefresh) {
+        const cached = getCachedZenoRecap(targetThread, userEmail, contacts);
+        if (cached) {
+          setZenoRecapData(cached);
+          setZenoRecapError(null);
+          setZenoRecapLoading(false);
+          return;
+        }
+      }
+
+      setZenoRecapLoading(true);
+      setZenoRecapError(null);
+      if (!forceRefresh) {
+        setZenoRecapData(null);
+      }
+
+      try {
+        const recap = await generateZenoRelationshipRecap({
+          token,
+          userEmail,
+          thread: targetThread,
+          contacts,
+          lifecycles,
+          followUps: followUpItems,
+          forceRefresh,
+        });
+        if (zenoRecapSeqRef.current !== reqSeq) return;
+        setZenoRecapData(recap);
+      } catch (err) {
+        if (zenoRecapSeqRef.current !== reqSeq) return;
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+          return;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Impossibile generare il recap della relazione.';
+        if (msg.toLowerCase().includes('scaduta') || msg.toLowerCase().includes('401')) {
+          onAuthExpired();
+        } else {
+          setZenoRecapError(msg);
+        }
+      } finally {
+        if (zenoRecapSeqRef.current === reqSeq) {
+          setZenoRecapLoading(false);
+        }
+      }
+    },
+    [token, userEmail, contacts, lifecycles, followUpItems, onAuthExpired]
+  );
+
+  const handleToggleZenoRecap = useCallback(
+    async (targetThread: ThreadSummary | null = activeThread) => {
+      if (!targetThread) return;
+      if (zenoRecapOpen) {
+        zenoRecapSeqRef.current += 1;
+        setZenoRecapOpen(false);
+        setZenoRecapLoading(false);
+        return;
+      }
+      setZenoRecapOpen(true);
+      await loadZenoRecapForThread(targetThread, false);
+    },
+    [activeThread, zenoRecapOpen, loadZenoRecapForThread]
+  );
+
+  const currentRecapReaderThread =
+    detachedPopupThread || readerModalThread || activeThread || null;
+
+  useEffect(() => {
+    if (!zenoRecapOpen || !currentRecapReaderThread) return;
+    void loadZenoRecapForThread(currentRecapReaderThread, false);
+  }, [zenoRecapOpen, currentRecapReaderThread?.id, loadZenoRecapForThread]);
+
+  const handleOpenThreadFromRecap = useCallback(
+    async (threadId: string) => {
+      if (!threadId || !token) return;
+      if (readerModalThread) closeReaderModal();
+      if (detachedPopupThread) closeDetachedPopup();
+
+      const existing = threads.find((t) => t.id === threadId);
+      if (existing) {
+        void handleSelectThread(existing);
+        return;
+      }
+
+      autoReadCancelledRef.current = null;
+      setOpenedMsgEmail(null);
+      setSelectedThreadId(threadId);
+      selectedThreadIdRef.current = threadId;
+      setThreadSummary(null);
+      setLoadingThread(true);
+      try {
+        const full = await getThread(token, threadId);
+        if (selectedThreadIdRef.current !== threadId) return;
+        threadCacheRef.current.set(itemCacheKey(threadId), full);
+        if (mailConversationView) {
+          void setCachedThread(userEmail || 'default', full);
+        }
+        applyLoadedThread(full);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else {
+          onNotify('Impossibile aprire la conversazione selezionata.', 'error');
+        }
+      } finally {
+        if (selectedThreadIdRef.current === threadId) {
+          setLoadingThread(false);
+        }
+      }
+    },
+    [
+      token,
+      readerModalThread,
+      detachedPopupThread,
+      threads,
+      closeReaderModal,
+      closeDetachedPopup,
+      itemCacheKey,
+      mailConversationView,
+      userEmail,
+      applyLoadedThread,
+      onAuthExpired,
+      onNotify,
+    ]
+  );
+
   const handleSummarizeWithGemini = async (targetThread: ThreadSummary | null = activeThread) => {
     if (!targetThread || summarizingThread) return;
     setSummarizingThread(true);
@@ -4931,6 +5079,24 @@ export const MailView: React.FC<MailViewProps> = ({
                   <Sparkles className="h-3.5 w-3.5" />
                 )}
                 Riassumi con Gemini
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleZenoRecap(thread)}
+                aria-pressed={zenoRecapOpen}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  zenoRecapOpen
+                    ? 'border-[#0F6CBD] bg-[#0F6CBD] text-white shadow-2xs hover:bg-[#0c5aa0] dark:border-[#479EF5] dark:bg-[#479EF5] dark:text-slate-950'
+                    : 'border-sky-200 bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                }`}
+                title="Apri scheda laterale con memoria relazionale, offerte, impegni e appuntamenti con questo contatto"
+              >
+                {zenoRecapLoading && zenoRecapOpen ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <History className="h-3.5 w-3.5" />
+                )}
+                Zeno recap
               </button>
               {msgs.length > 1 && (
                 <button
@@ -8549,20 +8715,25 @@ export const MailView: React.FC<MailViewProps> = ({
             />
           )}
 
-          {/* Pane 3: Reading Pane */}
+          {/* Pane 3: Reading Pane + On-Demand Zeno Recap Side Panel */}
           {effectiveReadingLayout !== 'hidden' && (
-            <section
-              ref={readingPaneRef}
-              className={`zeno-scroll min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#F5F7FA] dark:bg-[#0B1120] ${
+            <div
+              className={`relative min-h-0 min-w-0 flex-1 overflow-hidden ${
                 isMobile
                   ? selectedThreadId || openedMsgEmail
-                    ? 'block w-full pb-20'
+                    ? 'flex w-full'
                     : 'hidden'
                   : selectedThreadId || openedMsgEmail
-                  ? 'block'
-                  : 'hidden lg:block'
+                  ? 'flex'
+                  : 'hidden lg:flex'
               }`}
             >
+              <section
+                ref={readingPaneRef}
+                className={`zeno-scroll min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#F5F7FA] dark:bg-[#0B1120] ${
+                  isMobile && (selectedThreadId || openedMsgEmail) ? 'w-full pb-20' : ''
+                }`}
+              >
               {openedMsgEmail ? (
                 <div className="mx-auto max-w-4xl p-4 sm:p-6">
                   <div className="mb-3 flex items-center justify-between">
@@ -8847,7 +9018,35 @@ export const MailView: React.FC<MailViewProps> = ({
               ) : (
                 renderThreadReaderContent(activeThread, 'pane', loadingThread)
               )}
-            </section>
+              </section>
+              {zenoRecapOpen &&
+                activeThread &&
+                !openedMsgEmail &&
+                !readerModalThread &&
+                !detachedPopupThread && (
+                  <ZenoRecapPanel
+                    open={zenoRecapOpen}
+                    loading={zenoRecapLoading}
+                    error={zenoRecapError}
+                    recap={zenoRecapData}
+                    fallbackCounterparty={resolveRecapCounterparty(
+                      activeThread,
+                      userEmail,
+                      contacts
+                    )}
+                    activeThreadId={activeThread.id}
+                    variant="docked"
+                    onClose={() => {
+                      zenoRecapSeqRef.current += 1;
+                      setZenoRecapOpen(false);
+                      setZenoRecapLoading(false);
+                    }}
+                    onRefresh={() => void loadZenoRecapForThread(activeThread, true)}
+                    onOpenThread={(tid) => void handleOpenThreadFromRecap(tid)}
+                    onOpenLifecycleCase={onOpenLifecycleCase}
+                  />
+                )}
+            </div>
           )}
         </div>
       </div>
@@ -8960,6 +9159,29 @@ export const MailView: React.FC<MailViewProps> = ({
               <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
                 {renderThreadReaderContent(readerModalThread, 'modal', readerModalLoading)}
               </div>
+              {zenoRecapOpen && (
+                <ZenoRecapPanel
+                  open={zenoRecapOpen}
+                  loading={zenoRecapLoading}
+                  error={zenoRecapError}
+                  recap={zenoRecapData}
+                  fallbackCounterparty={resolveRecapCounterparty(
+                    readerModalThread,
+                    userEmail,
+                    contacts
+                  )}
+                  activeThreadId={readerModalThread.id}
+                  variant="overlay"
+                  onClose={() => {
+                    zenoRecapSeqRef.current += 1;
+                    setZenoRecapOpen(false);
+                    setZenoRecapLoading(false);
+                  }}
+                  onRefresh={() => void loadZenoRecapForThread(readerModalThread, true)}
+                  onOpenThread={(tid) => void handleOpenThreadFromRecap(tid)}
+                  onOpenLifecycleCase={onOpenLifecycleCase}
+                />
+              )}
             </div>
           </div>,
           document.body
@@ -9093,6 +9315,29 @@ export const MailView: React.FC<MailViewProps> = ({
               <div className="zeno-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
                 {renderThreadReaderContent(detachedPopupThread, 'popup', detachedPopupLoading)}
               </div>
+              {zenoRecapOpen && (
+                <ZenoRecapPanel
+                  open={zenoRecapOpen}
+                  loading={zenoRecapLoading}
+                  error={zenoRecapError}
+                  recap={zenoRecapData}
+                  fallbackCounterparty={resolveRecapCounterparty(
+                    detachedPopupThread,
+                    userEmail,
+                    contacts
+                  )}
+                  activeThreadId={detachedPopupThread.id}
+                  variant="overlay"
+                  onClose={() => {
+                    zenoRecapSeqRef.current += 1;
+                    setZenoRecapOpen(false);
+                    setZenoRecapLoading(false);
+                  }}
+                  onRefresh={() => void loadZenoRecapForThread(detachedPopupThread, true)}
+                  onOpenThread={(tid) => void handleOpenThreadFromRecap(tid)}
+                  onOpenLifecycleCase={onOpenLifecycleCase}
+                />
+              )}
             </div>
           );
 
