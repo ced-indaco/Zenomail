@@ -6799,8 +6799,8 @@ export const MailView: React.FC<MailViewProps> = ({
         <aside
           className={
             isMobile
-              ? 'zeno-scroll pt-safe pb-safe fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[85vw] flex-col overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-3 pb-16 shadow-2xl dark:border-slate-800 dark:bg-slate-900'
-              : 'zeno-scroll hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]'
+              ? 'zeno-no-scrollbar pt-safe pb-safe fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[85vw] flex-col overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-3 pb-16 shadow-2xl dark:border-slate-800 dark:bg-slate-900'
+              : 'zeno-no-scrollbar hidden h-full min-h-0 shrink-0 overflow-y-auto overscroll-contain border-r border-slate-200 bg-[#F8FAFC] p-2.5 pb-12 dark:border-slate-800 dark:bg-slate-900/80 md:block md:w-[var(--zeno-mail-folders-w)]'
           }
         >
           {isMobile && (

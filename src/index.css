@@ -184,6 +184,18 @@
   background: rgba(100, 116, 139, 0.56);
 }
 
+/* Scrollable containers with hidden scrollbar (wheel/trackpad/touch scroll intact) */
+.zeno-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.zeno-no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* Email HTML body containment */
 .email-html-body {
   font-family: var(--zeno-ui-font);

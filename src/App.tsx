@@ -2803,7 +2803,7 @@ export default function App() {
         >
           <div
             ref={navScrollRef}
-            className="zeno-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden pr-0.5"
+            className="zeno-no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden"
           >
             {primaryNavItems.map((item) => {
               const active = activeModule === item.id;
