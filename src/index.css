@@ -593,59 +593,59 @@ html[data-theme="plastix-ceramix"] [data-email-paper="1"] {
    Preserves each theme's unique color palette and corner rounding.
    ========================================================================== */
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) {
   --zeno-border-crisp: color-mix(in srgb, var(--zeno-border) 68%, #475569);
   --zeno-divider-crisp: color-mix(in srgb, var(--zeno-border) 78%, #64748b);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) {
   --zeno-border-crisp: color-mix(in srgb, var(--zeno-border) 72%, #94a3b8);
   --zeno-divider-crisp: color-mix(in srgb, var(--zeno-border) 82%, #64748b);
 }
 
 /* Crisp Architectural Demarcation Lines */
-html:not([data-theme="plastix-ceramix"]) header {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) header {
   border-bottom: 1.5px solid var(--zeno-border-crisp);
 }
 
-html:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) nav[aria-label="Moduli Workspace"] {
   border-right: 1.5px solid var(--zeno-border-crisp);
 }
 
-html:not([data-theme="plastix-ceramix"]) aside,
-html:not([data-theme="plastix-ceramix"]) [role="dialog"] > div,
-html:not([data-theme="plastix-ceramix"]) [role="dialog"].rounded-xl {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) aside,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) [role="dialog"] > div,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) [role="dialog"].rounded-xl {
   border-width: 1.5px;
   border-color: var(--zeno-border-crisp);
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-200,
-html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-300 {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .border-slate-200,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .border-slate-300 {
   border-color: var(--zeno-border-crisp);
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) .border-slate-100,
-html:not([data-theme="plastix-ceramix"]):not(.dark) .divide-slate-200 > :not(:last-child),
-html:not([data-theme="plastix-ceramix"]):not(.dark) .divide-slate-100 > :not(:last-child) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .border-slate-100,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .divide-slate-200 > :not(:last-child),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .divide-slate-100 > :not(:last-child) {
   border-color: var(--zeno-divider-crisp);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) .dark\:border-slate-800,
-html.dark:not([data-theme="plastix-ceramix"]) .dark\:border-slate-700 {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) .dark\:border-slate-800,
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) .dark\:border-slate-700 {
   border-color: var(--zeno-border-crisp);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) .dark\:divide-slate-800 > :not(:last-child),
-html.dark:not([data-theme="plastix-ceramix"]) .dark\:divide-slate-700 > :not(:last-child) {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) .dark\:divide-slate-800 > :not(:last-child),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) .dark\:divide-slate-700 > :not(:last-child) {
   border-color: var(--zeno-divider-crisp);
 }
 
 /* Active Workspace Navigation Keycap Bevel */
-html:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] > div > button {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) nav[aria-label="Moduli Workspace"] > div > button {
   transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
   background: linear-gradient(180deg, var(--zeno-surface) 0%, var(--zeno-elevated) 100%);
   border: 1.5px solid var(--zeno-border-crisp);
   border-left: 3.5px solid var(--zeno-accent);
@@ -655,7 +655,7 @@ html:not([data-theme="plastix-ceramix"]):not(.dark) nav[aria-label="Moduli Works
     0 2px 0 color-mix(in srgb, var(--zeno-border) 58%, #475569);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--zeno-elevated) 90%, #ffffff) 0%,
@@ -670,8 +670,8 @@ html.dark:not([data-theme="plastix-ceramix"]) nav[aria-label="Moduli Workspace"]
 }
 
 /* Primary Theme Accent Tactile 3D Buttons */
-html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\],
-html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\] {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-\[\#0F6CBD\],
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-\[\#0F6CBD\] {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--zeno-accent) 82%, #ffffff) 0%,
@@ -686,13 +686,13 @@ html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\] {
   transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\]:hover:not(:disabled),
-html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\]:hover {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-\[\#0F6CBD\]:hover {
   filter: brightness(1.05);
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-\[\#0F6CBD\]:active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\]:active {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-\[\#0F6CBD\]:active {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 4px rgba(0, 0, 0, 0.28),
@@ -700,8 +700,8 @@ html:not([data-theme="plastix-ceramix"]) a.bg-\[\#0F6CBD\]:active {
 }
 
 /* Emerald & Red Tactile 3D Buttons */
-html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600,
-html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600 {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-emerald-600,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-emerald-600 {
   background: linear-gradient(180deg, #10b981 0%, #059669 58%, #047857 100%);
   border: 1.5px solid #064e3b;
   box-shadow:
@@ -711,21 +711,21 @@ html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600 {
   transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600:hover:not(:disabled),
-html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600:hover {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-emerald-600:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-emerald-600:hover {
   filter: brightness(1.05);
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-emerald-600:active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]) a.bg-emerald-600:active {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-emerald-600:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-emerald-600:active {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 4px rgba(0, 0, 0, 0.28),
     0 1px 0 #064e3b;
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-red-600,
-html:not([data-theme="plastix-ceramix"]) a.bg-red-600 {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-red-600,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-red-600 {
   background: linear-gradient(180deg, #ef4444 0%, #dc2626 58%, #b91c1c 100%);
   border: 1.5px solid #7f1d1d;
   box-shadow:
@@ -735,8 +735,8 @@ html:not([data-theme="plastix-ceramix"]) a.bg-red-600 {
   transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]) button.bg-red-600:active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]) a.bg-red-600:active {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button.bg-red-600:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a.bg-red-600:active {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 4px rgba(0, 0, 0, 0.28),
@@ -744,10 +744,10 @@ html:not([data-theme="plastix-ceramix"]) a.bg-red-600:active {
 }
 
 /* Secondary & Bordered Action Buttons (Light Themes) */
-html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button,
-html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50),
-html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
-html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .gsi-material-button,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]) {
   background: linear-gradient(
     180deg,
     var(--zeno-surface) 0%,
@@ -761,18 +761,18 @@ html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class
   transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button:hover:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50):hover:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]):hover:not(:disabled) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .gsi-material-button:hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50):hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not([class*="border-sky-"]):hover:not(:disabled) {
   background: linear-gradient(180deg, #ffffff 0%, var(--zeno-elevated) 100%);
   border-color: color-mix(in srgb, var(--zeno-border) 50%, #334155);
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) .gsi-material-button:active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
-html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) .gsi-material-button:active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 3px rgba(15, 23, 42, 0.12),
@@ -780,7 +780,7 @@ html:not([data-theme="plastix-ceramix"]):not(.dark) [role="dialog"] button[class
 }
 
 /* Soft Accent Bordered Action Buttons (Condividi, Importa, Riassumi) */
-html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--zeno-accent) 7%, #ffffff) 0%,
@@ -794,7 +794,7 @@ html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]
   transition: filter 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled) {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled) {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 3px rgba(15, 23, 42, 0.12),
@@ -802,10 +802,10 @@ html:not([data-theme="plastix-ceramix"]):not(.dark) button[class*="border-sky-"]
 }
 
 /* Secondary & Bordered Action Buttons (Dark Themes) */
-html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]),
-html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900) {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900) {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--zeno-elevated) 90%, #ffffff) 0%,
@@ -819,17 +819,17 @@ html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="bor
   transition: filter 0.14s ease, border-color 0.14s ease, box-shadow 0.08s ease, transform 0.08s ease;
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled) {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled) {
   filter: brightness(1.1);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled),
-html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
   transform: translateY(1px);
   box-shadow:
     inset 0 2px 4px rgba(0, 0, 0, 0.5),
@@ -837,25 +837,25 @@ html.dark:not([data-theme="plastix-ceramix"]) [role="dialog"] button[class*="bor
 }
 
 /* Recessed Inputs, Selects & Textareas */
-html:not([data-theme="plastix-ceramix"]):not(.dark) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
-html:not([data-theme="plastix-ceramix"]):not(.dark) select,
-html:not([data-theme="plastix-ceramix"]):not(.dark) textarea {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) select,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]):not(.dark) textarea {
   border-width: 1.5px;
   border-color: var(--zeno-border-crisp);
   box-shadow: inset 0 1.5px 2px rgba(15, 23, 42, 0.06);
 }
 
-html.dark:not([data-theme="plastix-ceramix"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
-html.dark:not([data-theme="plastix-ceramix"]) select,
-html.dark:not([data-theme="plastix-ceramix"]) textarea {
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) select,
+html.dark:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) textarea {
   border-width: 1.5px;
   border-color: var(--zeno-border-crisp);
   box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.35);
 }
 
-html:not([data-theme="plastix-ceramix"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
-html:not([data-theme="plastix-ceramix"]) select:focus,
-html:not([data-theme="plastix-ceramix"]) textarea:focus {
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) select:focus,
+html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) textarea:focus {
   border-color: var(--zeno-accent);
   box-shadow:
     inset 0 1px 2px rgba(15, 23, 42, 0.05),
@@ -863,11 +863,754 @@ html:not([data-theme="plastix-ceramix"]) textarea:focus {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-theme="plastix-ceramix"]) * {
+  html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) * {
     transition-duration: 0.01ms !important;
   }
-  html:not([data-theme="plastix-ceramix"]) button:active,
-  html:not([data-theme="plastix-ceramix"]) a:active {
+  html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) button:active,
+  html:not([data-theme="plastix-ceramix"]):not([data-tactile-brutal="1"]) a:active {
+    transform: none !important;
+  }
+}
+
+/* ==========================================================================
+   Retro-Futuristic Tactile Neobrutalist Themes
+   (OP-Zeno · Mission Control 1975 · Amber Phosphor)
+   ========================================================================== */
+
+html[data-tactile-brutal="1"] body {
+  background-color: var(--zeno-canvas);
+  font-family: var(--zeno-ui-font);
+}
+
+html[data-tactile-brutal="1"] h1,
+html[data-tactile-brutal="1"] h2,
+html[data-tactile-brutal="1"] h3,
+html[data-tactile-brutal="1"] h4,
+html[data-tactile-brutal="1"] .font-display {
+  font-family: var(--zeno-display-font);
+  letter-spacing: 0.01em;
+}
+
+/* Crisp Industrial Corner Geometry */
+html[data-tactile-brutal="1"] .rounded-2xl,
+html[data-tactile-brutal="1"] .rounded-xl {
+  border-radius: 4px;
+}
+
+html[data-tactile-brutal="1"] .rounded-lg,
+html[data-tactile-brutal="1"] .rounded-md,
+html[data-tactile-brutal="1"] .rounded {
+  border-radius: 3px;
+}
+
+html[data-tactile-brutal="1"] button.rounded-full:not([data-avatar="1"]):not(.h-2):not(.h-2\.5):not(.h-3):not(.h-3\.5):not(.h-4):not(.h-5):not(.h-6),
+html[data-tactile-brutal="1"] a.rounded-full {
+  border-radius: 3px;
+}
+
+/* Shared Structural Borders & Dialog Framing */
+html[data-tactile-brutal="1"] header {
+  border-bottom: 2px solid var(--nb-border);
+}
+
+html[data-tactile-brutal="1"] nav[aria-label="Moduli Workspace"] {
+  border-right: 2px solid var(--nb-border);
+}
+
+html[data-tactile-brutal="1"] aside,
+html[data-tactile-brutal="1"] [role="dialog"] > div,
+html[data-tactile-brutal="1"] [role="dialog"].rounded-xl,
+html[data-tactile-brutal="1"] [data-zeno-theme-popover="true"],
+html[data-tactile-brutal="1"] div[role="status"].bg-slate-900 {
+  border: 2px solid var(--nb-border);
+  box-shadow: 4px 4px 0 var(--nb-shadow);
+}
+
+html[data-tactile-brutal="1"] [data-zeno-message-card="1"] {
+  border: 2px solid var(--nb-border);
+  box-shadow: 3px 3px 0 var(--nb-shadow);
+}
+
+html[data-tactile-brutal="1"] [data-email-paper="1"] {
+  background-color: #ffffff;
+  color: #111827;
+  border: 1.5px solid var(--nb-border);
+}
+
+/* --------------------------------------------------------------------------
+   1. OP-Zeno — Cassette Futurism / Teenage Engineering
+   -------------------------------------------------------------------------- */
+html[data-theme="op-zeno"] {
+  color-scheme: light;
+  --nb-border: #1C1C1A;
+  --nb-shadow: #1C1C1A;
+  --nb-led-green: #00A86B;
+}
+
+html[data-theme="op-zeno"] body {
+  color: #1C1C1A;
+}
+
+html[data-theme="op-zeno"] header {
+  background-color: #F4F3EE;
+}
+
+html[data-theme="op-zeno"] .border-slate-200,
+html[data-theme="op-zeno"] .border-slate-300 {
+  border-color: #1C1C1A;
+}
+
+html[data-theme="op-zeno"] .border-slate-100,
+html[data-theme="op-zeno"] .divide-slate-200 > :not(:last-child),
+html[data-theme="op-zeno"] .divide-slate-100 > :not(:last-child) {
+  border-color: #C2BFB5;
+}
+
+html[data-theme="op-zeno"] nav[aria-label="Moduli Workspace"] {
+  background-color: #D5D2C8;
+}
+
+html[data-theme="op-zeno"] nav[aria-label="Moduli Workspace"] > div > button {
+  border: 1.5px solid transparent;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] nav[aria-label="Moduli Workspace"] > div > button:not(.border-l-2):hover {
+  background-color: #E8E6DF;
+  border-color: #1C1C1A;
+}
+
+html[data-theme="op-zeno"] nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+  background-color: #FFFFFF;
+  color: #1C1C1A;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  border-left: 4px solid #00A86B;
+  box-shadow: 2px 2px 0 #1C1C1A;
+}
+
+html[data-theme="op-zeno"] nav[aria-label="Moduli Workspace"] > div > button.border-l-2 span.text-\[\#0F6CBD\] {
+  color: #00A86B;
+}
+
+/* OP-Zeno Primary REC / Safety Orange Mechanical Keys */
+html[data-theme="op-zeno"] button.bg-\[\#0F6CBD\],
+html[data-theme="op-zeno"] a.bg-\[\#0F6CBD\],
+html[data-theme="op-zeno"] button.bg-red-600,
+html[data-theme="op-zeno"] a.bg-red-600 {
+  background-color: #FF4F00;
+  color: #FFFFFF;
+  font-weight: 700;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  box-shadow: 3px 3px 0 #1C1C1A;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html[data-theme="op-zeno"] a.bg-\[\#0F6CBD\]:hover,
+html[data-theme="op-zeno"] button.bg-red-600:hover:not(:disabled),
+html[data-theme="op-zeno"] a.bg-red-600:hover {
+  background-color: #E64700;
+}
+
+html[data-theme="op-zeno"] button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html[data-theme="op-zeno"] a.bg-\[\#0F6CBD\]:active,
+html[data-theme="op-zeno"] button.bg-red-600:active:not(:disabled),
+html[data-theme="op-zeno"] a.bg-red-600:active {
+  transform: translate(3px, 3px);
+  box-shadow: 0 0 0 #1C1C1A;
+}
+
+/* OP-Zeno Active LED Green Keys */
+html[data-theme="op-zeno"] button.bg-emerald-600,
+html[data-theme="op-zeno"] a.bg-emerald-600 {
+  background-color: #00A86B;
+  color: #FFFFFF;
+  font-weight: 700;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  box-shadow: 2px 2px 0 #1C1C1A;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] button.bg-emerald-600:active:not(:disabled),
+html[data-theme="op-zeno"] a.bg-emerald-600:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #1C1C1A;
+}
+
+/* OP-Zeno Slate Charcoal Keycaps */
+html[data-theme="op-zeno"] button.bg-slate-900 {
+  background-color: #2B2B28;
+  color: #F4F3EE;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  box-shadow: 2px 2px 0 #1C1C1A;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] button.bg-slate-900:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #1C1C1A;
+}
+
+/* OP-Zeno White & Slate Mechanical Keycaps */
+html[data-theme="op-zeno"] .gsi-material-button,
+html[data-theme="op-zeno"] header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50),
+html[data-theme="op-zeno"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html[data-theme="op-zeno"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="op-zeno"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900) {
+  background-color: #FFFFFF;
+  color: #1C1C1A;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  box-shadow: 2px 2px 0 #1C1C1A;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] header button.bg-sky-50,
+html[data-theme="op-zeno"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) {
+  background-color: #E8E5DC;
+  color: #1C1C1A;
+  border: 1.5px solid #1C1C1A;
+  border-bottom: 3px solid #1C1C1A;
+  box-shadow: 2px 2px 0 #1C1C1A;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="op-zeno"] header button.bg-sky-50 {
+  background-color: #DFF5EC;
+  border-left: 4px solid #00A86B;
+}
+
+html[data-theme="op-zeno"] .gsi-material-button:hover:not(:disabled),
+html[data-theme="op-zeno"] header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="op-zeno"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled) {
+  background-color: #E5E2D9;
+}
+
+html[data-theme="op-zeno"] .gsi-material-button:active:not(:disabled),
+html[data-theme="op-zeno"] header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="op-zeno"] button[class*="border-emerald-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="op-zeno"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #1C1C1A;
+}
+
+/* OP-Zeno Embossed Dymo Tape Strips for Tags */
+html[data-theme="op-zeno"] [data-zeno-tag="1"] {
+  border-radius: 1px !important;
+  border: 1.5px solid #1C1C1A !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.3),
+    2px 2px 0 #1C1C1A;
+  letter-spacing: 0.03em;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.28);
+}
+
+html[data-theme="op-zeno"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html[data-theme="op-zeno"] select,
+html[data-theme="op-zeno"] textarea {
+  border: 1.5px solid #1C1C1A;
+  background-color: #FFFFFF;
+  color: #1C1C1A;
+  box-shadow: inset 1.5px 1.5px 0 rgba(28, 28, 26, 0.12);
+}
+
+html[data-theme="op-zeno"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html[data-theme="op-zeno"] select:focus,
+html[data-theme="op-zeno"] textarea:focus {
+  border-color: #FF4F00;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 79, 0, 0.28);
+}
+
+html[data-theme="op-zeno"] .zeno-scroll {
+  scrollbar-color: #1C1C1A #D5D2C8;
+}
+html[data-theme="op-zeno"] .zeno-scroll::-webkit-scrollbar-thumb {
+  background: #1C1C1A;
+  border-radius: 1px;
+}
+
+/* --------------------------------------------------------------------------
+   2. Mission Control 1975 — NASA Apollo / Control Console
+   -------------------------------------------------------------------------- */
+html[data-theme="mission-control-1975"] {
+  color-scheme: light;
+  --nb-border: #0F172A;
+  --nb-shadow: #0F172A;
+  --nb-info: #0284C7;
+}
+
+html[data-theme="mission-control-1975"] body {
+  color: #0F172A;
+}
+
+html[data-theme="mission-control-1975"] header {
+  background: linear-gradient(180deg, #E3E7EC 0%, #CFD4D9 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+html[data-theme="mission-control-1975"] .border-slate-200,
+html[data-theme="mission-control-1975"] .border-slate-300 {
+  border-color: #0F172A;
+}
+
+html[data-theme="mission-control-1975"] .border-slate-100,
+html[data-theme="mission-control-1975"] .divide-slate-200 > :not(:last-child),
+html[data-theme="mission-control-1975"] .divide-slate-100 > :not(:last-child) {
+  border-color: #94A3B8;
+}
+
+html[data-theme="mission-control-1975"] nav[aria-label="Moduli Workspace"] {
+  background: linear-gradient(180deg, #C7CDD3 0%, #B8BFC7 100%);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.35);
+}
+
+html[data-theme="mission-control-1975"] nav[aria-label="Moduli Workspace"] > div > button {
+  border: 1.5px solid transparent;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="mission-control-1975"] nav[aria-label="Moduli Workspace"] > div > button:not(.border-l-2):hover {
+  background-color: #DFE3E8;
+  border-color: #0F172A;
+  box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+/* Dark Bakelite Active Nav Switch with Radar Cyan Marker */
+html[data-theme="mission-control-1975"] nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+  background-color: #0F172A;
+  color: #ECEEF0;
+  border: 1.5px solid #020617;
+  border-left: 4px solid #0284C7;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.25),
+    2px 2px 0 #020617;
+}
+
+html[data-theme="mission-control-1975"] nav[aria-label="Moduli Workspace"] > div > button.border-l-2 span.text-\[\#0F6CBD\] {
+  color: #38BDF8;
+}
+
+/* Primary Instrumental Amber Keys with High-Contrast Engraved Ink */
+html[data-theme="mission-control-1975"] button.bg-\[\#0F6CBD\],
+html[data-theme="mission-control-1975"] a.bg-\[\#0F6CBD\] {
+  background: linear-gradient(180deg, #F59E0B 0%, #D97706 100%);
+  color: #0F172A;
+  font-weight: 700;
+  border: 1.5px solid #0F172A;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    3px 3px 0 #0F172A;
+  transition: filter 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="mission-control-1975"] button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html[data-theme="mission-control-1975"] a.bg-\[\#0F6CBD\]:hover {
+  filter: brightness(1.06);
+}
+
+html[data-theme="mission-control-1975"] button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html[data-theme="mission-control-1975"] a.bg-\[\#0F6CBD\]:active {
+  transform: translate(3px, 3px);
+  box-shadow:
+    inset 1px 1px 2px rgba(15, 23, 42, 0.35),
+    0 0 0 #0F172A;
+}
+
+/* Radar Cyan Info & Gemini Illuminated Console Buttons */
+html[data-theme="mission-control-1975"] button[data-zeno-gemini-btn="1"],
+html[data-theme="mission-control-1975"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) {
+  background: linear-gradient(180deg, #0EA5E9 0%, #0284C7 100%);
+  color: #FFFFFF;
+  font-weight: 700;
+  border: 1.5px solid #0F172A;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    2px 2px 0 #0F172A;
+  transition: filter 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="mission-control-1975"] button[data-zeno-gemini-btn="1"] svg,
+html[data-theme="mission-control-1975"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]) svg {
+  color: #FFFFFF;
+}
+
+html[data-theme="mission-control-1975"] button[data-zeno-gemini-btn="1"]:hover:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+html[data-theme="mission-control-1975"] button[data-zeno-gemini-btn="1"]:active:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow:
+    inset 1px 1px 2px rgba(15, 23, 42, 0.35),
+    0 0 0 #0F172A;
+}
+
+/* Anodized Ivory & Metal Chamfered Secondary Buttons */
+html[data-theme="mission-control-1975"] .gsi-material-button,
+html[data-theme="mission-control-1975"] header button[class*="border"]:not([style*="background"]):not([data-zeno-gemini-btn="1"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):not(.bg-sky-50),
+html[data-theme="mission-control-1975"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html[data-theme="mission-control-1975"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="mission-control-1975"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900) {
+  background: linear-gradient(180deg, #F4F6F8 0%, #DFE3E8 100%);
+  color: #0F172A;
+  border: 1.5px solid #0F172A;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    2px 2px 0 #0F172A;
+  transition: background 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="mission-control-1975"] header button.bg-sky-50:not([data-zeno-gemini-btn="1"]) {
+  background: linear-gradient(180deg, #E0F2FE 0%, #BAE6FD 100%);
+  color: #0F172A;
+  border: 1.5px solid #0F172A;
+  border-left: 4px solid #0284C7;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    2px 2px 0 #0F172A;
+}
+
+html[data-theme="mission-control-1975"] .gsi-material-button:hover:not(:disabled),
+html[data-theme="mission-control-1975"] header button[class*="border"]:not([style*="background"]):not([data-zeno-gemini-btn="1"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="mission-control-1975"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled) {
+  background: linear-gradient(180deg, #FFFFFF 0%, #E7EBF0 100%);
+}
+
+html[data-theme="mission-control-1975"] .gsi-material-button:active:not(:disabled),
+html[data-theme="mission-control-1975"] header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="mission-control-1975"] button[class*="border-emerald-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="mission-control-1975"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow:
+    inset 1px 1px 2px rgba(15, 23, 42, 0.25),
+    0 0 0 #0F172A;
+}
+
+/* Bakelite Dark & Switch Red Buttons */
+html[data-theme="mission-control-1975"] button.bg-slate-900 {
+  background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%);
+  color: #ECEEF0;
+  border: 1.5px solid #020617;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.25),
+    2px 2px 0 #020617;
+}
+
+html[data-theme="mission-control-1975"] button.bg-slate-900:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: inset 1px 1px 2px rgba(0, 0, 0, 0.45), 0 0 0 #020617;
+}
+
+html[data-theme="mission-control-1975"] button.bg-red-600,
+html[data-theme="mission-control-1975"] a.bg-red-600,
+html[data-theme="mission-control-1975"] button.bg-emerald-600,
+html[data-theme="mission-control-1975"] a.bg-emerald-600 {
+  border: 1.5px solid #0F172A;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.45),
+    2px 2px 0 #0F172A;
+}
+
+html[data-theme="mission-control-1975"] button.bg-red-600:active:not(:disabled),
+html[data-theme="mission-control-1975"] a.bg-red-600:active,
+html[data-theme="mission-control-1975"] button.bg-emerald-600:active:not(:disabled),
+html[data-theme="mission-control-1975"] a.bg-emerald-600:active {
+  transform: translate(2px, 2px);
+  box-shadow: inset 1px 1px 2px rgba(15, 23, 42, 0.35), 0 0 0 #0F172A;
+}
+
+/* Bolted Rack Module Seams Between Thread Message Cards */
+html[data-theme="mission-control-1975"] [data-zeno-message-card="1"] {
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    3px 3px 0 #0F172A;
+}
+
+html[data-theme="mission-control-1975"] [data-zeno-message-card="1"] > div:first-child {
+  background-image:
+    radial-gradient(circle, #64748B 1.6px, transparent 1.9px),
+    radial-gradient(circle, #64748B 1.6px, transparent 1.9px);
+  background-position: 7px 7px, calc(100% - 7px) 7px;
+  background-size: 6px 6px;
+  background-repeat: no-repeat;
+}
+
+html[data-theme="mission-control-1975"] [data-zeno-message-card="1"] + [data-zeno-message-card="1"] {
+  position: relative;
+  margin-top: 1.25rem;
+}
+
+html[data-theme="mission-control-1975"] [data-zeno-message-card="1"] + [data-zeno-message-card="1"]::before {
+  content: '';
+  position: absolute;
+  top: -12px;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    #0F172A 0,
+    #0F172A 18px,
+    transparent 18px,
+    transparent 24px
+  );
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+html[data-theme="mission-control-1975"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html[data-theme="mission-control-1975"] select,
+html[data-theme="mission-control-1975"] textarea {
+  border: 1.5px solid #0F172A;
+  background-color: #FFFFFF;
+  color: #0F172A;
+  box-shadow: inset 1px 1px 2px rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="mission-control-1975"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html[data-theme="mission-control-1975"] select:focus,
+html[data-theme="mission-control-1975"] textarea:focus {
+  border-color: #0284C7;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.28);
+}
+
+html[data-theme="mission-control-1975"] .zeno-scroll {
+  scrollbar-color: #0F172A #C1C7CD;
+}
+html[data-theme="mission-control-1975"] .zeno-scroll::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 1px;
+}
+
+/* --------------------------------------------------------------------------
+   3. Amber Phosphor — Cyber-Industrial Dark
+   -------------------------------------------------------------------------- */
+html[data-theme="amber-phosphor"] {
+  color-scheme: dark;
+  --nb-border: #71717A;
+  --nb-panel-border: #52525B;
+  --nb-shadow: #000000;
+}
+
+html[data-theme="amber-phosphor"] body {
+  color: #F4F4F5;
+}
+
+html[data-theme="amber-phosphor"] header {
+  background-color: #1D1D21;
+  border-bottom: 2px solid #52525B;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="amber-phosphor"] .dark\:border-slate-800,
+html[data-theme="amber-phosphor"] .dark\:border-slate-700 {
+  border-color: #52525B;
+}
+
+html[data-theme="amber-phosphor"] .dark\:divide-slate-800 > :not(:last-child),
+html[data-theme="amber-phosphor"] .dark\:divide-slate-700 > :not(:last-child) {
+  border-color: #3F3F46;
+}
+
+html[data-theme="amber-phosphor"] .dark\:text-slate-500 {
+  color: #A1A1AA;
+}
+
+html[data-theme="amber-phosphor"] .dark\:text-slate-400 {
+  color: #D4D4D8;
+}
+
+html[data-theme="amber-phosphor"] nav[aria-label="Moduli Workspace"] {
+  background-color: #121215;
+  border-right: 2px solid #52525B;
+}
+
+html[data-theme="amber-phosphor"] nav[aria-label="Moduli Workspace"] > div > button {
+  border: 1.5px solid transparent;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="amber-phosphor"] nav[aria-label="Moduli Workspace"] > div > button:not(.border-l-2):hover {
+  background-color: #222226;
+  border-color: #52525B;
+  color: #F4F4F5;
+}
+
+html[data-theme="amber-phosphor"] nav[aria-label="Moduli Workspace"] > div > button.border-l-2 {
+  background-color: #2A2A30;
+  color: #FBBF24;
+  border: 1.5px solid #71717A;
+  border-left: 4px solid #F59E0B;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    2px 2px 0 #000000;
+}
+
+/* Primary Amber Tactile Keys */
+html[data-theme="amber-phosphor"] button.bg-\[\#0F6CBD\],
+html[data-theme="amber-phosphor"] a.bg-\[\#0F6CBD\] {
+  background-color: #F59E0B;
+  color: #18181B;
+  font-weight: 700;
+  border: 1.5px solid #FCD34D;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    3px 3px 0 #000000;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="amber-phosphor"] button.bg-\[\#0F6CBD\]:hover:not(:disabled),
+html[data-theme="amber-phosphor"] a.bg-\[\#0F6CBD\]:hover {
+  background-color: #FBBF24;
+}
+
+html[data-theme="amber-phosphor"] button.bg-\[\#0F6CBD\]:active:not(:disabled),
+html[data-theme="amber-phosphor"] a.bg-\[\#0F6CBD\]:active {
+  transform: translate(3px, 3px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.45),
+    0 0 0 #000000;
+}
+
+/* Switch Red Buttons (#EF4444) */
+html[data-theme="amber-phosphor"] button.bg-red-600,
+html[data-theme="amber-phosphor"] a.bg-red-600 {
+  background-color: #EF4444;
+  color: #FFFFFF;
+  font-weight: 700;
+  border: 1.5px solid #FCA5A5;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    2px 2px 0 #000000;
+  transition: background-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="amber-phosphor"] button.bg-red-600:active:not(:disabled),
+html[data-theme="amber-phosphor"] a.bg-red-600:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #000000;
+}
+
+/* Dark Polymer / Rubber Tactile Keycaps (#52525B / #71717A with top micro-highlight & #000000 shadow) */
+html[data-theme="amber-phosphor"] header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html[data-theme="amber-phosphor"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html[data-theme="amber-phosphor"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="amber-phosphor"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="amber-phosphor"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900),
+html[data-theme="amber-phosphor"] button.bg-slate-900 {
+  background-color: #2A2A30;
+  color: #F4F4F5;
+  border: 1.5px solid #71717A;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    2px 2px 0 #000000;
+  transition: background-color 0.1s ease, border-color 0.1s ease, transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+html[data-theme="amber-phosphor"] button[data-zeno-gemini-btn="1"],
+html[data-theme="amber-phosphor"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]),
+html[data-theme="amber-phosphor"] header button.dark\:bg-sky-950\/60 {
+  color: #FBBF24;
+  border-color: #D97706;
+}
+
+html[data-theme="amber-phosphor"] button[data-zeno-gemini-btn="1"] svg {
+  color: #F59E0B;
+}
+
+html[data-theme="amber-phosphor"] header button[class*="border"]:not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-slate-"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-sky-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-emerald-"]:not(.w-full.text-left):not([style*="background"]):hover:not(:disabled),
+html[data-theme="amber-phosphor"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not([style*="background"]):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):hover:not(:disabled),
+html[data-theme="amber-phosphor"] button.bg-slate-900:hover:not(:disabled) {
+  background-color: #34343C;
+  border-color: #A1A1AA;
+}
+
+html[data-theme="amber-phosphor"] header button[class*="border"]:not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-slate-"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-sky-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="amber-phosphor"] button[class*="border-emerald-"]:not(.w-full.text-left):active:not(:disabled),
+html[data-theme="amber-phosphor"] [role="dialog"] button[class*="border"]:not(.w-full.text-left):not(.bg-\[\#0F6CBD\]):not(.bg-emerald-600):not(.bg-red-600):not(.bg-slate-900):active:not(:disabled),
+html[data-theme="amber-phosphor"] button.bg-slate-900:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.65),
+    0 0 0 #000000;
+}
+
+html[data-theme="amber-phosphor"] button.bg-emerald-600,
+html[data-theme="amber-phosphor"] a.bg-emerald-600 {
+  border: 1.5px solid #6EE7B7;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    2px 2px 0 #000000;
+}
+
+html[data-theme="amber-phosphor"] button.bg-emerald-600:active:not(:disabled),
+html[data-theme="amber-phosphor"] a.bg-emerald-600:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #000000;
+}
+
+html[data-theme="amber-phosphor"] [data-zeno-message-card="1"],
+html[data-theme="amber-phosphor"] aside,
+html[data-theme="amber-phosphor"] [role="dialog"] > div {
+  border-color: #52525B;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    3px 3px 0 #000000;
+}
+
+html[data-theme="amber-phosphor"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html[data-theme="amber-phosphor"] select,
+html[data-theme="amber-phosphor"] textarea {
+  border: 1.5px solid #52525B;
+  background-color: #141417;
+  color: #F4F4F5;
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.65);
+}
+
+html[data-theme="amber-phosphor"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
+html[data-theme="amber-phosphor"] select:focus,
+html[data-theme="amber-phosphor"] textarea:focus {
+  border-color: #F59E0B;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.3);
+}
+
+html[data-theme="amber-phosphor"] .zeno-scroll {
+  scrollbar-color: #71717A #18181B;
+}
+html[data-theme="amber-phosphor"] .zeno-scroll::-webkit-scrollbar-thumb {
+  background: #52525B;
+  border-radius: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-tactile-brutal="1"] * {
+    transition-duration: 0.01ms !important;
+  }
+  html[data-tactile-brutal="1"] button:active,
+  html[data-tactile-brutal="1"] a:active {
     transform: none !important;
   }
 }

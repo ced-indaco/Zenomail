@@ -4806,6 +4806,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     return (
                       <span
                         key={lbl.id}
+                        data-zeno-tag="1"
                         style={{ backgroundColor: bg, color: fg }}
                         className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold shadow-2xs"
                       >
@@ -4889,6 +4890,7 @@ export const MailView: React.FC<MailViewProps> = ({
               )}
               <button
                 type="button"
+                data-zeno-gemini-btn="1"
                 disabled={summarizingThread}
                 onClick={() => void handleSummarizeWithGemini(thread)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
@@ -5581,6 +5583,7 @@ export const MailView: React.FC<MailViewProps> = ({
             return (
               <div
                 key={msg.id}
+                data-zeno-message-card="1"
                 ref={(node) => {
                   if (mode === 'pane') {
                     if (node) messageCardRefs.current.set(msg.id, node);
@@ -7485,6 +7488,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <button
                       key={lbl.id}
                       type="button"
+                      data-zeno-tag="1"
                       onClick={() => setInboxTagFilterId(active ? 'ALL' : lbl.id)}
                       className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
                         active
@@ -8378,6 +8382,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                   {rowTags.map((lbl) => (
                                     <span
                                       key={lbl.id}
+                                      data-zeno-tag="1"
                                       style={{
                                         backgroundColor: lbl.color?.backgroundColor || '#4986e7',
                                         color: lbl.color?.textColor || '#ffffff',

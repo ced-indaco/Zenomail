@@ -2270,6 +2270,7 @@ export default function App() {
 
           <button
             type="button"
+            data-zeno-gemini-btn="1"
             onClick={() => {
               setGeminiOpen((v) => {
                 const next = !v;
@@ -3065,8 +3066,22 @@ export default function App() {
                         >
                           <span className="flex items-center gap-2 truncate">
                             <span
-                              className="h-3 w-3 shrink-0 rounded-full border border-slate-300/80"
-                              style={{ backgroundColor: t.accent }}
+                              className={`h-3 w-3 shrink-0 border ${
+                                t.tactileBrutal
+                                  ? 'rounded-[2px]'
+                                  : 'rounded-full border-slate-300/80'
+                              }`}
+                              style={{
+                                backgroundColor: t.accent,
+                                ...(t.tactileBrutal
+                                  ? {
+                                      borderColor: t.isDark ? '#71717A' : t.border,
+                                      boxShadow: t.isDark
+                                        ? '1.5px 1.5px 0 #000000'
+                                        : `1.5px 1.5px 0 ${t.border}`,
+                                    }
+                                  : {}),
+                              }}
                             />
                             <span className="truncate">{t.name}</span>
                           </span>
@@ -4092,8 +4107,22 @@ export default function App() {
                       >
                         <span className="flex items-center gap-2.5 truncate">
                           <span
-                            className="h-4 w-4 shrink-0 rounded-full border border-slate-300/80"
-                            style={{ backgroundColor: t.accent }}
+                            className={`h-4 w-4 shrink-0 border ${
+                              t.tactileBrutal
+                                ? 'rounded-[2px]'
+                                : 'rounded-full border-slate-300/80'
+                            }`}
+                            style={{
+                              backgroundColor: t.accent,
+                              ...(t.tactileBrutal
+                                ? {
+                                    borderColor: t.isDark ? '#71717A' : t.border,
+                                    boxShadow: t.isDark
+                                      ? '1.5px 1.5px 0 #000000'
+                                      : `1.5px 1.5px 0 ${t.border}`,
+                                  }
+                                : {}),
+                            }}
                           />
                           <span className="truncate">{t.name}</span>
                         </span>

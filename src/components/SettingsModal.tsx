@@ -601,8 +601,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     <div
-                      className="flex h-9 w-11 shrink-0 overflow-hidden rounded border border-slate-300/80 dark:border-slate-600"
-                      style={{ backgroundColor: theme.swatchBg }}
+                      className={`flex h-9 w-11 shrink-0 overflow-hidden ${
+                        theme.tactileBrutal
+                          ? 'rounded-[2px] border-[1.5px]'
+                          : 'rounded border border-slate-300/80 dark:border-slate-600'
+                      }`}
+                      style={{
+                        backgroundColor: theme.swatchBg,
+                        ...(theme.tactileBrutal
+                          ? {
+                              borderColor: theme.isDark ? '#71717A' : theme.border,
+                              boxShadow: theme.isDark
+                                ? '2px 2px 0 #000000'
+                                : `2px 2px 0 ${theme.border}`,
+                            }
+                          : {}),
+                      }}
                     >
                       <div
                         className="h-full w-3"
@@ -610,17 +624,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                       <div className="flex flex-1 flex-col gap-1 p-1">
                         <div
-                          className="h-1.5 w-full rounded-sm"
+                          className={`h-1.5 w-full ${theme.tactileBrutal ? 'rounded-[1px]' : 'rounded-sm'}`}
                           style={{ backgroundColor: theme.swatchAccent }}
                         />
                         <div
-                          className="h-1 w-4/5 rounded-sm opacity-35"
+                          className={`h-1 w-4/5 opacity-35 ${theme.tactileBrutal ? 'rounded-[1px]' : 'rounded-sm'}`}
                           style={{
                             backgroundColor: theme.isDark ? '#E2E8F0' : '#334155',
                           }}
                         />
                         <div
-                          className="h-1 w-3/5 rounded-sm opacity-25"
+                          className={`h-1 w-3/5 opacity-25 ${theme.tactileBrutal ? 'rounded-[1px]' : 'rounded-sm'}`}
                           style={{
                             backgroundColor: theme.isDark ? '#E2E8F0' : '#334155',
                           }}

@@ -1,6 +1,9 @@
 export type ThemeId =
   | 'outlook-classic'
   | 'plastix-ceramix'
+  | 'op-zeno'
+  | 'mission-control-1975'
+  | 'amber-phosphor'
   | 'sap-fiori'
   | 'saas-minimal'
   | 'warm-neutral'
@@ -35,6 +38,7 @@ export interface ZenoTheme {
   monoUI?: boolean;
   uiFont?: string;
   displayFont?: string;
+  tactileBrutal?: boolean;
 }
 
 export const ZENO_THEMES: ZenoTheme[] = [
@@ -71,6 +75,63 @@ export const ZENO_THEMES: ZenoTheme[] = [
     swatchAccent: '#E11923',
     uiFont: "'Archivo', -apple-system, BlinkMacSystemFont, sans-serif",
     displayFont: "'Chakra Petch', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    id: 'op-zeno',
+    name: 'OP-Zeno',
+    description: 'Cassette Futurism: scocca ABS calda, tasti 3D, arancio sicurezza e Dymo',
+    isDark: false,
+    accent: '#FF4F00',
+    accentHover: '#D94300',
+    canvas: '#E2E0D8',
+    rail: '#D5D2C8',
+    surface: '#F4F3EE',
+    elevated: '#E8E6DF',
+    border: '#1C1C1A',
+    swatchBg: '#E2E0D8',
+    swatchRail: '#F4F3EE',
+    swatchAccent: '#FF4F00',
+    uiFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    displayFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    tactileBrutal: true,
+  },
+  {
+    id: 'mission-control-1975',
+    name: 'Mission Control 1975',
+    description: 'Console Apollo: alluminio anodizzato, bachelite, ambra e ciano radar',
+    isDark: false,
+    accent: '#D97706',
+    accentHover: '#B45309',
+    canvas: '#CFD4D9',
+    rail: '#C1C7CD',
+    surface: '#ECEEF0',
+    elevated: '#DFE3E8',
+    border: '#0F172A',
+    swatchBg: '#CFD4D9',
+    swatchRail: '#ECEEF0',
+    swatchAccent: '#D97706',
+    uiFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    displayFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    tactileBrutal: true,
+  },
+  {
+    id: 'amber-phosphor',
+    name: 'Amber Phosphor',
+    description: 'Cyber-Industrial Dark: scocca antracite, tasti tattili e fosforo ambra',
+    isDark: true,
+    accent: '#F59E0B',
+    accentHover: '#D97706',
+    canvas: '#18181B',
+    rail: '#121215',
+    surface: '#222226',
+    elevated: '#2B2B31',
+    border: '#71717A',
+    swatchBg: '#18181B',
+    swatchRail: '#222226',
+    swatchAccent: '#F59E0B',
+    uiFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    displayFont: "'Atkinson Hyperlegible', -apple-system, BlinkMacSystemFont, sans-serif",
+    tactileBrutal: true,
   },
   {
     id: 'sap-fiori',
@@ -580,6 +641,11 @@ export function applyThemeToDocument(
 ): void {
   const root = document.documentElement;
   root.setAttribute('data-theme', theme.id);
+  if (theme.tactileBrutal) {
+    root.setAttribute('data-tactile-brutal', '1');
+  } else {
+    root.removeAttribute('data-tactile-brutal');
+  }
   root.classList.toggle('dark', theme.isDark);
 
   const safePct = clampUiFontSizePct(uiFontSizePct);
