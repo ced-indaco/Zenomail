@@ -32,9 +32,15 @@ import {
   normalizeEmailKey,
   OperationType,
 } from './presenceService';
-import { getThread, type ThreadSummary } from './gmailApi';
+import {
+  getThread,
+  parseEmailAddress,
+  splitEmailHeaderList,
+  type ThreadSummary,
+} from './gmailApi';
 import { extractThreadReplySince } from './followUpService';
 import { askGeminiAssist } from './geminiClient';
+import { extractWorkspaceDocLinksFromMessage } from './workspaceLinks';
 
 const LIFECYCLES_COLLECTION = 'zeno_lifecycles';
 const TEMPLATES_COLLECTION = 'zeno_lifecycle_templates';
@@ -68,6 +74,16 @@ export const LIFECYCLE_ICONS = [
 
 export type LifecycleIconKey = (typeof LIFECYCLE_ICONS)[number];
 
+export type LifecycleRecordKind = 'lifecycle' | 'project';
+export type ProjectItemKind =
+  | 'thread'
+  | 'attachment'
+  | 'drive'
+  | 'contact'
+  | 'task'
+  | 'calendar'
+  | 'note';
+
 export type LifecyclePriority = 'bassa' | 'normale' | 'alta' | 'urgente';
 export type LifecycleReplyStatus = 'none' | 'waiting' | 'replied' | 'overdue';
 export type LifecycleEventKind =
@@ -75,6 +91,10 @@ export type LifecycleEventKind =
   | 'stage_change'
   | 'task_created'
   | 'drive_linked'
+  | 'thread_linked'
+  | 'attachment_linked'
+  | 'contact_linked'
+  | 'calendar_linked'
   | 'outbound_sent'
   | 'reply_received'
   | 'note'
@@ -111,7 +131,9 @@ export interface ZenoLifecycleTemplate {
 
 export interface ZenoEmailLifecycle {
   id: string;
+  recordKind: LifecycleRecordKind;
   gmailThreadId: string;
+  linkedThreadIds: string[];
   subject: string;
   counterpartyName: string;
   counterpartyEmail: string;
@@ -144,6 +166,26 @@ export interface ZenoEmailLifecycle {
   ownerUid: string;
   ownerEmail: string;
   ownerEmailHash: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ZenoProjectItem {
+  id: string;
+  caseId: string;
+  ownerUid: string;
+  kind: ProjectItemKind;
+  title: string;
+  subtitle: string;
+  refId: string;
+  secondaryRefId: string;
+  url: string;
+  email: string;
+  status: string;
+  dateMs: number;
+  endDateMs: number;
+  sizeBytes: number;
+  notes: string;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -658,12 +700,59 @@ const EVENT_KIND_SET = new Set<string>([
   'stage_change',
   'task_created',
   'drive_linked',
+  'thread_linked',
+  'attachment_linked',
+  'contact_linked',
+  'calendar_linked',
   'outbound_sent',
   'reply_received',
   'note',
   'closed',
   'reopened',
 ]);
+const PROJECT_ITEM_KIND_SET = new Set<string>([
+  'thread',
+  'attachment',
+  'drive',
+  'contact',
+  'task',
+  'calendar',
+  'note',
+]);
+
+export const PROJECT_TEMPLATE: ZenoLifecycleTemplate = {
+  id: 'project',
+  isBuiltIn: true,
+  name: 'Progetto',
+  description:
+    'Contenitore multi-email integrato con allegati, Drive, contatti, attività Google Tasks, note e calendario.',
+  iconKey: 'layers',
+  accentColor: 'blue',
+  keywords: ['progetto', 'commessa', 'cantiere', 'iniziativa'],
+  defaultTaskPrefix: 'Aggiornare progetto',
+  defaultFollowUpDays: 5,
+  outcomeOptions: ['Completato', 'Sospeso / Archiviato', 'Annullato'],
+  stages: [
+    {
+      id: 'aperto',
+      label: 'Aperto',
+      description: 'Progetto attivo: raccoglie conversazioni, file, contatti, attività e appuntamenti.',
+      color: 'blue',
+      monitorsReply: false,
+      autoOnOutbound: false,
+      isTerminal: false,
+    },
+    {
+      id: 'chiuso',
+      label: 'Chiuso',
+      description: 'Progetto concluso e archiviato.',
+      color: 'emerald',
+      monitorsReply: false,
+      autoOnOutbound: false,
+      isTerminal: true,
+    },
+  ],
+};
 
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -784,6 +873,17 @@ function asEventKind(raw: unknown): LifecycleEventKind {
   return EVENT_KIND_SET.has(str) ? (str as LifecycleEventKind) : 'note';
 }
 
+function asProjectItemKind(raw: unknown): ProjectItemKind {
+  const str = String(raw || 'note');
+  return PROJECT_ITEM_KIND_SET.has(str) ? (str as ProjectItemKind) : 'note';
+}
+
+function sanitizeHttpsUrl(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  return /^https:\/\//i.test(trimmed) ? trimmed.slice(0, 512) : '';
+}
+
 function requireVerifiedUser(): { uid: string; email: string } {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !user.email) {
@@ -799,6 +899,27 @@ export function buildLifecycleDocId(ownerEmailHash: string, gmailThreadId: strin
   return sanitizeDocId(`lc_${ownerEmailHash.slice(0, 12)}_${gmailThreadId}`, 'lc');
 }
 
+export function buildProjectDocId(ownerEmailHash: string): string {
+  return sanitizeDocId(
+    `prj_${ownerEmailHash.slice(0, 10)}_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}`,
+    'prj'
+  );
+}
+
+export function caseMatchesThreadId(item: ZenoEmailLifecycle, gmailThreadId: string): boolean {
+  if (!gmailThreadId) return false;
+  if (Array.isArray(item.linkedThreadIds) && item.linkedThreadIds.includes(gmailThreadId)) {
+    return true;
+  }
+  return Boolean(
+    item.gmailThreadId &&
+      !item.gmailThreadId.startsWith('none_') &&
+      item.gmailThreadId === gmailThreadId
+  );
+}
+
 function buildBuiltInOverrideDocId(ownerEmailHash: string, builtInId: string): string {
   return sanitizeDocId(`ov_${ownerEmailHash.slice(0, 12)}_${builtInId}`, 'ov');
 }
@@ -812,6 +933,20 @@ function extractBuiltInIdFromOverrideDocId(docId: string, ownerEmailHash: string
 
 function makeEventId(prefix: string): string {
   return sanitizeDocId(`${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, prefix);
+}
+
+export function buildProjectItemId(kind: ProjectItemKind, uniqueKey: string): string {
+  const prefixMap: Record<ProjectItemKind, string> = {
+    thread: 'th',
+    attachment: 'att',
+    drive: 'drv',
+    contact: 'ct',
+    task: 'tk',
+    calendar: 'cal',
+    note: 'nt',
+  };
+  const prefix = prefixMap[kind] || 'it';
+  return sanitizeDocId(`${prefix}_${uniqueKey}`, prefix);
 }
 
 export function addBusinessDaysAtNine(days: number, fromMs = Date.now()): number {
@@ -923,19 +1058,36 @@ export function mergeLifecycleTemplates(
 }
 
 function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLifecycle {
+  const gmailThreadId = String(data.gmailThreadId || '');
+  const recordKind: LifecycleRecordKind =
+    data.recordKind === 'project' || data.templateId === 'project' ? 'project' : 'lifecycle';
+  const rawLinked = Array.isArray(data.linkedThreadIds)
+    ? data.linkedThreadIds.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 80)
+    : [];
+  const linkedThreadIds =
+    rawLinked.length > 0
+      ? rawLinked
+      : gmailThreadId && !gmailThreadId.startsWith('none_')
+      ? [gmailThreadId]
+      : [];
+
   return {
     id,
-    gmailThreadId: String(data.gmailThreadId || ''),
+    recordKind,
+    gmailThreadId,
+    linkedThreadIds,
     subject: String(data.subject || '(senza oggetto)'),
     counterpartyName: String(data.counterpartyName || ''),
     counterpartyEmail: String(data.counterpartyEmail || ''),
     snippet: String(data.snippet || ''),
-    templateId: String(data.templateId || 'offerta'),
-    templateName: String(data.templateName || 'Offerta / Preventivo'),
-    stageId: String(data.stageId || 'nuova'),
-    stageLabel: String(data.stageLabel || 'Nuova'),
+    templateId: String(data.templateId || (recordKind === 'project' ? 'project' : 'offerta')),
+    templateName: String(
+      data.templateName || (recordKind === 'project' ? 'Progetto' : 'Offerta / Preventivo')
+    ),
+    stageId: String(data.stageId || (recordKind === 'project' ? 'aperto' : 'nuova')),
+    stageLabel: String(data.stageLabel || (recordKind === 'project' ? 'Aperto' : 'Nuova')),
     stageIndex: Math.min(9, toNonNegInt(data.stageIndex, 0)),
-    stageColor: asColor(data.stageColor, 'slate'),
+    stageColor: asColor(data.stageColor, recordKind === 'project' ? 'blue' : 'slate'),
     isClosed: Boolean(data.isClosed),
     outcome: String(data.outcome || ''),
     priority: asPriority(data.priority),
@@ -958,6 +1110,28 @@ function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLi
     ownerUid: String(data.ownerUid || ''),
     ownerEmail: String(data.ownerEmail || ''),
     ownerEmailHash: String(data.ownerEmailHash || ''),
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+function mapProjectItemDoc(id: string, data: Record<string, unknown>): ZenoProjectItem {
+  return {
+    id,
+    caseId: String(data.caseId || ''),
+    ownerUid: String(data.ownerUid || ''),
+    kind: asProjectItemKind(data.kind),
+    title: String(data.title || 'Elemento'),
+    subtitle: String(data.subtitle || ''),
+    refId: String(data.refId || ''),
+    secondaryRefId: String(data.secondaryRefId || ''),
+    url: String(data.url || ''),
+    email: String(data.email || ''),
+    status: String(data.status || ''),
+    dateMs: toNonNegInt(data.dateMs, 0),
+    endDateMs: toNonNegInt(data.endDateMs, 0),
+    sizeBytes: toNonNegInt(data.sizeBytes, 0),
+    notes: String(data.notes || ''),
     createdAtMs: toMillis(data.createdAt),
     updatedAtMs: toMillis(data.updatedAt),
   };
@@ -1265,9 +1439,12 @@ export async function createOrReplaceEmailLifecycle(params: {
   const hasTask = Boolean(params.linkedTaskId && params.linkedTaskTitle);
   const taskEventId = hasTask ? makeEventId('tk') : '';
 
+  const safeThreadId = clampText(params.gmailThreadId, 128, caseId);
   const basePayload = {
     id: caseId,
-    gmailThreadId: clampText(params.gmailThreadId, 128, caseId),
+    recordKind: 'lifecycle' as const,
+    gmailThreadId: safeThreadId,
+    linkedThreadIds: [safeThreadId],
     subject: clampText(params.subject, 240, '(senza oggetto)'),
     counterpartyName: cp.name,
     counterpartyEmail: cp.email,
@@ -1654,6 +1831,9 @@ export async function transitionLifecycleStage(params: {
 export async function updateLifecycleDetails(
   item: ZenoEmailLifecycle,
   patch: {
+    subject?: string;
+    counterpartyName?: string;
+    counterpartyEmail?: string;
     priority?: LifecyclePriority;
     projectRef?: string;
     estimatedValue?: string;
@@ -1666,7 +1846,7 @@ export async function updateLifecycleDetails(
 ): Promise<void> {
   requireVerifiedUser();
   if (item.isClosed) {
-    throw new Error('Riapri la pratica per modificarne i dettagli.');
+    throw new Error('Riapri la scheda per modificarne i dettagli.');
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
@@ -1686,6 +1866,18 @@ export async function updateLifecycleDetails(
       : 'none';
 
   const nextFields: Record<string, unknown> = {
+    subject:
+      patch.subject !== undefined
+        ? clampText(patch.subject, 240, item.subject || 'Progetto')
+        : item.subject,
+    counterpartyName:
+      patch.counterpartyName !== undefined
+        ? clampText(patch.counterpartyName, 120)
+        : item.counterpartyName,
+    counterpartyEmail:
+      patch.counterpartyEmail !== undefined
+        ? clampText(normalizeEmailKey(patch.counterpartyEmail), 254)
+        : item.counterpartyEmail,
     priority: patch.priority !== undefined ? asPriority(patch.priority) : item.priority,
     projectRef:
       patch.projectRef !== undefined ? clampText(patch.projectRef, 120) : item.projectRef,
@@ -2144,25 +2336,45 @@ export async function deleteEmailLifecycle(caseId: string): Promise<void> {
   requireVerifiedUser();
   const safeCaseId = sanitizeDocId(caseId, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
-  const eventIds = await withTimeout(
-    getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'events'), limit(250))),
-    3500,
-    'SDK_LIST_TIMEOUT'
-  )
-    .then((snap) => snap.docs.map((d) => d.id))
-    .catch(async () => {
-      const rows = await runQueryRest({
-        parentPath: docPath,
-        collectionId: 'events',
-        limit: 250,
-      }).catch(() => []);
-      return rows.map((r) => r.id);
-    });
+  const [eventIds, itemIds] = await Promise.all([
+    withTimeout(
+      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'events'), limit(200))),
+      3500,
+      'SDK_LIST_TIMEOUT'
+    )
+      .then((snap) => snap.docs.map((d) => d.id))
+      .catch(async () => {
+        const rows = await runQueryRest({
+          parentPath: docPath,
+          collectionId: 'events',
+          limit: 200,
+        }).catch(() => []);
+        return rows.map((r) => r.id);
+      }),
+    withTimeout(
+      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
+      3500,
+      'SDK_LIST_TIMEOUT'
+    )
+      .then((snap) => snap.docs.map((d) => d.id))
+      .catch(async () => {
+        const rows = await runQueryRest({
+          parentPath: docPath,
+          collectionId: 'items',
+          limit: 250,
+        }).catch(() => []);
+        return rows.map((r) => r.id);
+      }),
+  ]);
 
   const restOps: RestWriteOp[] = [
     ...eventIds.map((eid) => ({
       type: 'delete' as const,
       path: `${docPath}/events/${eid}`,
+    })),
+    ...itemIds.map((iid) => ({
+      type: 'delete' as const,
+      path: `${docPath}/items/${iid}`,
     })),
     {
       type: 'delete' as const,
@@ -2176,13 +2388,16 @@ export async function deleteEmailLifecycle(caseId: string): Promise<void> {
       eventIds.forEach((eid) => {
         batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eid));
       });
+      itemIds.forEach((iid) => {
+        batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', iid));
+      });
       batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId));
       return batch;
     },
     restOps,
     docPath,
     LIFECYCLES_MUTATED_EVENT,
-    'Eliminazione ciclo di vita scaduta: riprova.'
+    'Eliminazione scheda scaduta: riprova.'
   );
 }
 
@@ -2640,6 +2855,1223 @@ export function subscribeLifecycleEvents(
         if (disposed) return;
         delivered = true;
         onUpdate(snap.docs.map((d) => mapEventDoc(d.id, d.data() as Record<string, unknown>)));
+      },
+      (err) => {
+        if (disposed) return;
+        if (onError) onError(err);
+        else handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+  };
+
+  if (auth.currentUser?.emailVerified) {
+    attach(auth.currentUser);
+  }
+  const unsubAuth = onAuthStateChanged(auth, attach);
+
+  return () => {
+    disposed = true;
+    unsubAuth();
+    stop();
+  };
+}
+
+// =========================================================
+// PROGETTI INTEGRATI (MULTI-THREAD, FILE, CONTATTI, TASK, CALENDAR)
+// =========================================================
+
+interface ExtractedThreadResources {
+  contacts: Array<{ id: string; name: string; email: string }>;
+  attachments: Array<{
+    id: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    messageId: string;
+    attachmentId: string;
+    threadId: string;
+    dateMs: number;
+    fromName: string;
+  }>;
+  driveLinks: Array<{
+    id: string;
+    fileId: string;
+    name: string;
+    url: string;
+    kindLabel: string;
+  }>;
+}
+
+export function extractThreadResourcesForProject(
+  thread: ThreadSummary,
+  selfEmail: string
+): ExtractedThreadResources {
+  const selfLower = normalizeEmailKey(selfEmail);
+  const contactMap = new Map<string, { id: string; name: string; email: string }>();
+  const attachmentList: ExtractedThreadResources['attachments'] = [];
+  const seenAtt = new Set<string>();
+  const driveMap = new Map<string, ExtractedThreadResources['driveLinks'][number]>();
+
+  const registerAddr = (rawName: string, rawEmail: string) => {
+    const email = normalizeEmailKey(rawEmail);
+    if (!email || !email.includes('@') || email === selfLower) return;
+    const cleanName = clampText(rawName || email.split('@')[0], 120, email);
+    if (!contactMap.has(email) && contactMap.size < 12) {
+      contactMap.set(email, {
+        id: buildProjectItemId('contact', email),
+        name: cleanName,
+        email: clampText(email, 254),
+      });
+    }
+  };
+
+  const messages =
+    thread.messages && thread.messages.length > 0 ? thread.messages : [thread.lastMessage];
+
+  for (const msg of messages) {
+    if (!msg) continue;
+    registerAddr(msg.fromName || '', msg.fromEmail || '');
+    for (const rawHeader of [msg.to, msg.cc]) {
+      for (const token of splitEmailHeaderList(rawHeader)) {
+        const parsed = parseEmailAddress(token);
+        registerAddr(parsed.name, parsed.email);
+      }
+    }
+
+    for (let idx = 0; idx < (msg.attachments || []).length; idx++) {
+      const att = msg.attachments[idx];
+      if (!att || !att.attachmentId || !att.filename) continue;
+      const dedupeKey = `${msg.id}:${att.attachmentId}:${att.filename}`;
+      if (seenAtt.has(dedupeKey) || attachmentList.length >= 16) continue;
+      seenAtt.add(dedupeKey);
+      attachmentList.push({
+        id: buildProjectItemId('attachment', `${msg.id.slice(0, 20)}_${idx}_${att.filename.slice(0, 14)}`),
+        filename: clampText(att.filename, 240, 'allegato'),
+        mimeType: clampText(att.mimeType || 'application/octet-stream', 180),
+        sizeBytes: toNonNegInt(att.size, 0),
+        messageId: clampText(msg.id, 180),
+        attachmentId: clampText(att.attachmentId, 180),
+        threadId: clampText(thread.id, 180),
+        dateMs: toNonNegInt(msg.internalDate, Date.now()),
+        fromName: clampText(msg.fromName || msg.fromEmail || '', 120),
+      });
+    }
+
+    const docLinks = extractWorkspaceDocLinksFromMessage(msg.htmlBody, msg.textBody);
+    for (const link of docLinks) {
+      if (driveMap.has(link.fileId) || driveMap.size >= 10) continue;
+      const kindLabel =
+        link.kind === 'spreadsheets'
+          ? 'Google Fogli'
+          : link.kind === 'presentation'
+          ? 'Google Presentazioni'
+          : 'Google Docs';
+      driveMap.set(link.fileId, {
+        id: buildProjectItemId('drive', link.fileId),
+        fileId: clampText(link.fileId, 180),
+        name: clampText(link.label || kindLabel, 240, kindLabel),
+        url: sanitizeHttpsUrl(link.originalUrl),
+        kindLabel,
+      });
+    }
+  }
+
+  return {
+    contacts: Array.from(contactMap.values()),
+    attachments: attachmentList,
+    driveLinks: Array.from(driveMap.values()),
+  };
+}
+
+function buildProjectItemPayload(params: {
+  id: string;
+  caseId: string;
+  ownerUid: string;
+  kind: ProjectItemKind;
+  title: string;
+  subtitle?: string;
+  refId?: string;
+  secondaryRefId?: string;
+  url?: string;
+  email?: string;
+  status?: string;
+  dateMs?: number;
+  endDateMs?: number;
+  sizeBytes?: number;
+  notes?: string;
+}): Record<string, unknown> {
+  return {
+    id: sanitizeDocId(params.id, 'it'),
+    caseId: sanitizeDocId(params.caseId, 'lc'),
+    ownerUid: clampText(params.ownerUid, 128),
+    kind: params.kind,
+    title: clampText(params.title, 240, 'Elemento'),
+    subtitle: clampText(params.subtitle || '', 300),
+    refId: clampText(params.refId || '', 200),
+    secondaryRefId: clampText(params.secondaryRefId || '', 200),
+    url: sanitizeHttpsUrl(params.url),
+    email: clampText(normalizeEmailKey(params.email || ''), 254),
+    status: clampText(params.status || '', 60),
+    dateMs: toNonNegInt(params.dateMs ?? 0, 0),
+    endDateMs: toNonNegInt(params.endDateMs ?? 0, 0),
+    sizeBytes: toNonNegInt(params.sizeBytes ?? 0, 0),
+    notes: clampText(params.notes || '', 2000),
+  };
+}
+
+async function listExistingProjectItemIds(caseId: string): Promise<Set<string>> {
+  const safeCaseId = sanitizeDocId(caseId, 'lc');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  try {
+    const snap = await withTimeout(
+      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
+      3500,
+      'SDK_LIST_TIMEOUT'
+    );
+    return new Set(snap.docs.map((d) => d.id));
+  } catch {
+    const rows = await runQueryRest({
+      parentPath: docPath,
+      collectionId: 'items',
+      limit: 250,
+    }).catch(() => []);
+    return new Set(rows.map((r) => r.id));
+  }
+}
+
+export async function createProjectCard(params: {
+  name: string;
+  thread?: ThreadSummary | null;
+  counterpartyName?: string;
+  counterpartyEmail?: string;
+  priority: LifecyclePriority;
+  projectRef?: string;
+  estimatedValue?: string;
+  suggestedAction?: string;
+  notes?: string;
+  dueAtMs?: number;
+  linkedTaskId?: string;
+  linkedTaskTitle?: string;
+  selfEmail: string;
+}): Promise<{ caseId: string }> {
+  const actor = requireVerifiedUser();
+  const ownerEmailHash = await emailToPresenceId(actor.email);
+  if (!/^[a-f0-9]{64}$/.test(ownerEmailHash)) {
+    throw new Error('Impossibile verificare il profilo per il salvataggio.');
+  }
+
+  const caseId = buildProjectDocId(ownerEmailHash);
+  const docPath = `${LIFECYCLES_COLLECTION}/${caseId}`;
+  const nowMs = Date.now();
+  const dueAtMs = toNonNegInt(params.dueAtMs ?? 0, 0);
+  const hasThread = Boolean(params.thread?.id);
+  const thread = params.thread || null;
+  const cp = thread
+    ? detectCounterparty(
+        {
+          messages: thread.messages,
+          lastMessage: thread.lastMessage,
+        },
+        params.selfEmail || actor.email
+      )
+    : {
+        name: clampText(params.counterpartyName || '', 120),
+        email: clampText(normalizeEmailKey(params.counterpartyEmail || ''), 254),
+      };
+
+  const hasTask = Boolean(params.linkedTaskId && params.linkedTaskTitle);
+  const linkedThreadIds = thread ? [clampText(thread.id, 128)] : [];
+
+  const subItems: Array<{ id: string; payload: Record<string, unknown> }> = [];
+  if (thread) {
+    const last = thread.lastMessage;
+    const threadItemId = buildProjectItemId('thread', thread.id);
+    subItems.push({
+      id: threadItemId,
+      payload: buildProjectItemPayload({
+        id: threadItemId,
+        caseId,
+        ownerUid: actor.uid,
+        kind: 'thread',
+        title: last.subject || '(senza oggetto)',
+        subtitle: `${last.fromName || last.fromEmail} · ${thread.messages?.length || 1} msg`,
+        refId: thread.id,
+        secondaryRefId: last.id || '',
+        email: last.fromEmail || '',
+        dateMs: toNonNegInt(last.internalDate, nowMs),
+        notes: thread.snippet || last.snippet || '',
+      }),
+    });
+
+    const extracted = extractThreadResourcesForProject(thread, params.selfEmail || actor.email);
+    for (const c of extracted.contacts.slice(0, 8)) {
+      subItems.push({
+        id: c.id,
+        payload: buildProjectItemPayload({
+          id: c.id,
+          caseId,
+          ownerUid: actor.uid,
+          kind: 'contact',
+          title: c.name,
+          subtitle: 'Partecipante email',
+          refId: c.email,
+          email: c.email,
+          dateMs: nowMs,
+        }),
+      });
+    }
+    for (const att of extracted.attachments.slice(0, 10)) {
+      subItems.push({
+        id: att.id,
+        payload: buildProjectItemPayload({
+          id: att.id,
+          caseId,
+          ownerUid: actor.uid,
+          kind: 'attachment',
+          title: att.filename,
+          subtitle: `${att.fromName || 'Allegato'} · ${att.mimeType}`,
+          refId: `${att.messageId}::${att.attachmentId}`.slice(0, 200),
+          secondaryRefId: att.threadId,
+          status: att.mimeType.slice(0, 60),
+          dateMs: att.dateMs,
+          sizeBytes: att.sizeBytes,
+          notes: `msg:${att.messageId}|att:${att.attachmentId}`.slice(0, 2000),
+        }),
+      });
+    }
+    for (const drv of extracted.driveLinks.slice(0, 6)) {
+      subItems.push({
+        id: drv.id,
+        payload: buildProjectItemPayload({
+          id: drv.id,
+          caseId,
+          ownerUid: actor.uid,
+          kind: 'drive',
+          title: drv.name,
+          subtitle: drv.kindLabel,
+          refId: drv.fileId,
+          secondaryRefId: drv.kindLabel,
+          url: drv.url,
+          dateMs: nowMs,
+        }),
+      });
+    }
+  } else if (cp.email || cp.name) {
+    const cid = buildProjectItemId('contact', cp.email || cp.name);
+    subItems.push({
+      id: cid,
+      payload: buildProjectItemPayload({
+        id: cid,
+        caseId,
+        ownerUid: actor.uid,
+        kind: 'contact',
+        title: cp.name || cp.email,
+        subtitle: 'Referente progetto',
+        refId: cp.email || cp.name,
+        email: cp.email,
+        dateMs: nowMs,
+      }),
+    });
+  }
+
+  if (hasTask && params.linkedTaskId && params.linkedTaskTitle) {
+    const tkItemId = buildProjectItemId('task', params.linkedTaskId);
+    subItems.push({
+      id: tkItemId,
+      payload: buildProjectItemPayload({
+        id: tkItemId,
+        caseId,
+        ownerUid: actor.uid,
+        kind: 'task',
+        title: params.linkedTaskTitle,
+        subtitle: 'Google Tasks',
+        refId: params.linkedTaskId,
+        secondaryRefId: '@default',
+        status: 'needsAction',
+        dateMs: dueAtMs || nowMs,
+      }),
+    });
+  }
+
+  const basePayload = {
+    id: caseId,
+    recordKind: 'project' as const,
+    gmailThreadId: thread ? clampText(thread.id, 128, caseId) : `none_${caseId.slice(0, 24)}`,
+    linkedThreadIds,
+    subject: clampText(params.name, 240, 'Nuovo progetto'),
+    counterpartyName: clampText(params.counterpartyName || cp.name, 120),
+    counterpartyEmail: clampText(normalizeEmailKey(params.counterpartyEmail || cp.email), 254),
+    snippet: clampText(
+      thread ? thread.snippet || thread.lastMessage.snippet || '' : params.notes || '',
+      300
+    ),
+    templateId: 'project',
+    templateName: 'Progetto',
+    stageId: 'aperto',
+    stageLabel: 'Aperto',
+    stageIndex: 0,
+    stageColor: 'blue' as const,
+    isClosed: false,
+    outcome: '',
+    priority: asPriority(params.priority),
+    projectRef: clampText(params.projectRef || '', 120),
+    estimatedValue: clampText(params.estimatedValue || '', 40),
+    driveFileId: '',
+    driveFileName: '',
+    driveFileUrl: '',
+    linkedTaskId: hasTask ? clampText(params.linkedTaskId || '', 128) : '',
+    linkedTaskTitle: hasTask ? clampText(params.linkedTaskTitle || '', 200) : '',
+    suggestedAction: clampText(params.suggestedAction || '', 240),
+    notes: clampText(params.notes || '', 4000),
+    dueAtMs,
+    monitorsReply: false,
+    replyStatus: 'none' as const,
+    lastOutboundAtMs: 0,
+    lastInboundAtMs: thread ? toNonNegInt(thread.lastMessage?.internalDate ?? nowMs, nowMs) : nowMs,
+    stageEnteredAtMs: nowMs,
+    historyCount: hasTask ? 2 : 1,
+    ownerUid: actor.uid,
+    ownerEmail: actor.email,
+    ownerEmailHash,
+  };
+
+  const createdEventId = makeEventId('ev');
+  const createdEvent = {
+    id: createdEventId,
+    caseId,
+    ownerUid: actor.uid,
+    kind: 'created' as const,
+    title: clampText(`Progetto “${basePayload.subject}” creato (Aperto)`, 160),
+    detail: clampText(
+      [
+        hasThread ? `Email collegata: ${thread?.lastMessage.subject || ''}` : 'Progetto creato',
+        basePayload.projectRef ? `Rif. ${basePayload.projectRef}` : '',
+        basePayload.estimatedValue ? `Valore ${basePayload.estimatedValue}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      1000
+    ),
+    fromStageLabel: '',
+    toStageLabel: 'Aperto',
+  };
+
+  const taskEventId = hasTask ? makeEventId('tk') : '';
+  const taskEvent = hasTask
+    ? {
+        id: taskEventId,
+        caseId,
+        ownerUid: actor.uid,
+        kind: 'task_created' as const,
+        title: 'Attività creata in Google Tasks',
+        detail: clampText(basePayload.linkedTaskTitle, 1000),
+        fromStageLabel: '',
+        toStageLabel: 'Aperto',
+      }
+    : null;
+
+  const restOps: RestWriteOp[] = [
+    {
+      type: 'set',
+      path: docPath,
+      exists: false,
+      data: {
+        ...basePayload,
+        createdAt: REST_SERVER_TIMESTAMP,
+        updatedAt: REST_SERVER_TIMESTAMP,
+      },
+    },
+    {
+      type: 'set',
+      path: `${docPath}/events/${createdEventId}`,
+      exists: false,
+      data: { ...createdEvent, createdAt: REST_SERVER_TIMESTAMP },
+    },
+    ...(taskEvent
+      ? [
+          {
+            type: 'set' as const,
+            path: `${docPath}/events/${taskEventId}`,
+            exists: false,
+            data: { ...taskEvent, createdAt: REST_SERVER_TIMESTAMP },
+          },
+        ]
+      : []),
+    ...subItems.map((it) => ({
+      type: 'set' as const,
+      path: `${docPath}/items/${it.id}`,
+      exists: false,
+      data: {
+        ...it.payload,
+        createdAt: REST_SERVER_TIMESTAMP,
+        updatedAt: REST_SERVER_TIMESTAMP,
+      },
+    })),
+  ];
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, LIFECYCLES_COLLECTION, caseId), {
+        ...basePayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, LIFECYCLES_COLLECTION, caseId, 'events', createdEventId), {
+        ...createdEvent,
+        createdAt: serverTimestamp(),
+      });
+      if (taskEvent) {
+        batch.set(doc(db, LIFECYCLES_COLLECTION, caseId, 'events', taskEventId), {
+          ...taskEvent,
+          createdAt: serverTimestamp(),
+        });
+      }
+      for (const it of subItems) {
+        batch.set(doc(db, LIFECYCLES_COLLECTION, caseId, 'items', it.id), {
+          ...it.payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return batch;
+    },
+    restOps,
+    docPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Creazione progetto scaduta: verifica la connessione e riprova.'
+  );
+
+  return { caseId };
+}
+
+export async function toggleProjectStatus(params: {
+  project: ZenoEmailLifecycle;
+  nextClosed: boolean;
+  outcome?: string;
+  note?: string;
+}): Promise<void> {
+  const actor = requireVerifiedUser();
+  const safeCaseId = sanitizeDocId(params.project.id, 'prj');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const eventId = makeEventId(params.nextClosed ? 'cls' : 'rop');
+  const nowMs = Date.now();
+  const noteText = clampText(params.note || '', 1000);
+
+  if (params.nextClosed && !params.project.isClosed) {
+    const cleanOutcome = clampText(params.outcome || 'Completato', 60);
+    const updateFields = {
+      stageId: 'chiuso',
+      stageLabel: 'Chiuso',
+      stageIndex: 1,
+      stageColor: 'emerald' as const,
+      isClosed: true,
+      outcome: cleanOutcome,
+      monitorsReply: false,
+      replyStatus: 'none' as const,
+      stageEnteredAtMs: nowMs,
+    };
+    const ev = {
+      id: eventId,
+      caseId: safeCaseId,
+      ownerUid: actor.uid,
+      kind: 'closed' as const,
+      title: clampText(`Progetto chiuso · ${cleanOutcome}`, 160),
+      detail: noteText,
+      fromStageLabel: 'Aperto',
+      toStageLabel: 'Chiuso',
+    };
+    await commitBatchWithFallback(
+      () => {
+        const batch = writeBatch(db);
+        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+          ...updateFields,
+          historyCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
+          ...ev,
+          createdAt: serverTimestamp(),
+        });
+        return batch;
+      },
+      [
+        {
+          type: 'update',
+          path: docPath,
+          data: {
+            ...updateFields,
+            historyCount: restIncrement(1),
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+        {
+          type: 'set',
+          path: `${docPath}/events/${eventId}`,
+          exists: false,
+          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
+        },
+      ],
+      docPath,
+      LIFECYCLES_MUTATED_EVENT,
+      'Chiusura progetto scaduta: riprova.'
+    );
+  } else if (!params.nextClosed && params.project.isClosed) {
+    const updateFields = {
+      stageId: 'aperto',
+      stageLabel: 'Aperto',
+      stageIndex: 0,
+      stageColor: 'blue' as const,
+      isClosed: false,
+      outcome: '',
+      monitorsReply: false,
+      replyStatus: 'none' as const,
+      stageEnteredAtMs: nowMs,
+      dueAtMs: params.project.dueAtMs,
+    };
+    const ev = {
+      id: eventId,
+      caseId: safeCaseId,
+      ownerUid: actor.uid,
+      kind: 'reopened' as const,
+      title: 'Progetto riaperto (Aperto)',
+      detail: noteText,
+      fromStageLabel: 'Chiuso',
+      toStageLabel: 'Aperto',
+    };
+    await commitBatchWithFallback(
+      () => {
+        const batch = writeBatch(db);
+        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+          ...updateFields,
+          historyCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
+          ...ev,
+          createdAt: serverTimestamp(),
+        });
+        return batch;
+      },
+      [
+        {
+          type: 'update',
+          path: docPath,
+          data: {
+            ...updateFields,
+            historyCount: restIncrement(1),
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+        {
+          type: 'set',
+          path: `${docPath}/events/${eventId}`,
+          exists: false,
+          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
+        },
+      ],
+      docPath,
+      LIFECYCLES_MUTATED_EVENT,
+      'Riapertura progetto scaduta: riprova.'
+    );
+  }
+}
+
+export async function addThreadToProject(params: {
+  project: ZenoEmailLifecycle;
+  thread: ThreadSummary;
+  selfEmail: string;
+  includeResources?: boolean;
+}): Promise<{
+  alreadyLinked: boolean;
+  addedAttachments: number;
+  addedDriveLinks: number;
+  addedContacts: number;
+}> {
+  const actor = requireVerifiedUser();
+  if (params.project.isClosed) {
+    throw new Error('Riapri il progetto prima di aggiungere nuove email.');
+  }
+
+  const safeCaseId = sanitizeDocId(params.project.id, 'prj');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const cleanThreadId = clampText(params.thread.id, 128);
+  if (!cleanThreadId) {
+    throw new Error('Thread email non valido.');
+  }
+
+  const existingIds = new Set(params.project.linkedThreadIds || []);
+  if (
+    params.project.gmailThreadId &&
+    !params.project.gmailThreadId.startsWith('none_')
+  ) {
+    existingIds.add(params.project.gmailThreadId);
+  }
+  const threadItemId = buildProjectItemId('thread', cleanThreadId);
+  const existingSubIds = await listExistingProjectItemIds(safeCaseId);
+
+  if (existingIds.has(cleanThreadId) && existingSubIds.has(threadItemId)) {
+    return {
+      alreadyLinked: true,
+      addedAttachments: 0,
+      addedDriveLinks: 0,
+      addedContacts: 0,
+    };
+  }
+
+  const nextThreadIds = Array.from(new Set([...existingIds, cleanThreadId])).slice(0, 80);
+  const nowMs = Date.now();
+  const last = params.thread.lastMessage;
+  const subCreates: Array<{ id: string; payload: Record<string, unknown> }> = [];
+
+  if (!existingSubIds.has(threadItemId)) {
+    existingSubIds.add(threadItemId);
+    subCreates.push({
+      id: threadItemId,
+      payload: buildProjectItemPayload({
+        id: threadItemId,
+        caseId: safeCaseId,
+        ownerUid: actor.uid,
+        kind: 'thread',
+        title: last.subject || '(senza oggetto)',
+        subtitle: `${last.fromName || last.fromEmail} · ${params.thread.messages?.length || 1} msg`,
+        refId: cleanThreadId,
+        secondaryRefId: last.id || '',
+        email: last.fromEmail || '',
+        dateMs: toNonNegInt(last.internalDate, nowMs),
+        notes: params.thread.snippet || last.snippet || '',
+      }),
+    });
+  }
+
+  let addedAttachments = 0;
+  let addedDriveLinks = 0;
+  let addedContacts = 0;
+
+  if (params.includeResources !== false) {
+    const extracted = extractThreadResourcesForProject(
+      params.thread,
+      params.selfEmail || actor.email
+    );
+    for (const c of extracted.contacts) {
+      if (existingSubIds.has(c.id)) continue;
+      existingSubIds.add(c.id);
+      addedContacts += 1;
+      subCreates.push({
+        id: c.id,
+        payload: buildProjectItemPayload({
+          id: c.id,
+          caseId: safeCaseId,
+          ownerUid: actor.uid,
+          kind: 'contact',
+          title: c.name,
+          subtitle: 'Partecipante email',
+          refId: c.email,
+          email: c.email,
+          dateMs: nowMs,
+        }),
+      });
+    }
+    for (const att of extracted.attachments) {
+      if (existingSubIds.has(att.id)) continue;
+      existingSubIds.add(att.id);
+      addedAttachments += 1;
+      subCreates.push({
+        id: att.id,
+        payload: buildProjectItemPayload({
+          id: att.id,
+          caseId: safeCaseId,
+          ownerUid: actor.uid,
+          kind: 'attachment',
+          title: att.filename,
+          subtitle: `${att.fromName || 'Allegato'} · ${att.mimeType}`,
+          refId: `${att.messageId}::${att.attachmentId}`.slice(0, 200),
+          secondaryRefId: att.threadId,
+          status: att.mimeType.slice(0, 60),
+          dateMs: att.dateMs,
+          sizeBytes: att.sizeBytes,
+          notes: `msg:${att.messageId}|att:${att.attachmentId}`.slice(0, 2000),
+        }),
+      });
+    }
+    for (const drv of extracted.driveLinks) {
+      if (existingSubIds.has(drv.id)) continue;
+      existingSubIds.add(drv.id);
+      addedDriveLinks += 1;
+      subCreates.push({
+        id: drv.id,
+        payload: buildProjectItemPayload({
+          id: drv.id,
+          caseId: safeCaseId,
+          ownerUid: actor.uid,
+          kind: 'drive',
+          title: drv.name,
+          subtitle: drv.kindLabel,
+          refId: drv.fileId,
+          secondaryRefId: drv.kindLabel,
+          url: drv.url,
+          dateMs: nowMs,
+        }),
+      });
+    }
+  }
+
+  const eventId = makeEventId('th');
+  const ev = {
+    id: eventId,
+    caseId: safeCaseId,
+    ownerUid: actor.uid,
+    kind: 'thread_linked' as const,
+    title: clampText(`Conversazione collegata: ${last.subject || '(senza oggetto)'}`, 160),
+    detail: clampText(
+      [
+        last.fromName || last.fromEmail,
+        addedAttachments > 0 ? `+${addedAttachments} allegati` : '',
+        addedDriveLinks > 0 ? `+${addedDriveLinks} file Drive` : '',
+        addedContacts > 0 ? `+${addedContacts} contatti` : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      1000
+    ),
+    fromStageLabel: '',
+    toStageLabel: clampText(params.project.stageLabel || 'Aperto', 40),
+  };
+
+  const nextSnippet = clampText(
+    params.thread.snippet || last.snippet || params.project.snippet,
+    300
+  );
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+        linkedThreadIds: nextThreadIds,
+        snippet: nextSnippet,
+        historyCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
+        ...ev,
+        createdAt: serverTimestamp(),
+      });
+      for (const it of subCreates.slice(0, 35)) {
+        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+          ...it.payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: docPath,
+        data: {
+          linkedThreadIds: nextThreadIds,
+          snippet: nextSnippet,
+          historyCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${docPath}/events/${eventId}`,
+        exists: false,
+        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
+      },
+      ...subCreates.slice(0, 35).map((it) => ({
+        type: 'set' as const,
+        path: `${docPath}/items/${it.id}`,
+        exists: false,
+        data: {
+          ...it.payload,
+          createdAt: REST_SERVER_TIMESTAMP,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      })),
+    ],
+    docPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Collegamento conversazione al progetto scaduto: riprova.'
+  );
+
+  return {
+    alreadyLinked: false,
+    addedAttachments,
+    addedDriveLinks,
+    addedContacts,
+  };
+}
+
+export async function removeThreadFromProject(
+  project: ZenoEmailLifecycle,
+  gmailThreadId: string,
+  itemDocId?: string
+): Promise<void> {
+  const actor = requireVerifiedUser();
+  if (project.isClosed) {
+    throw new Error('Riapri il progetto per scollegare una conversazione.');
+  }
+  const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const targetItemId = sanitizeDocId(
+    itemDocId || buildProjectItemId('thread', gmailThreadId),
+    'th'
+  );
+  const nextThreadIds = (project.linkedThreadIds || []).filter((id) => id !== gmailThreadId);
+  const eventId = makeEventId('nt');
+  const ev = {
+    id: eventId,
+    caseId: safeCaseId,
+    ownerUid: actor.uid,
+    kind: 'note' as const,
+    title: 'Conversazione scollegata dal progetto',
+    detail: clampText(gmailThreadId, 1000),
+    fromStageLabel: '',
+    toStageLabel: clampText(project.stageLabel || 'Aperto', 40),
+  };
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+        linkedThreadIds: nextThreadIds,
+        historyCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', targetItemId));
+      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
+        ...ev,
+        createdAt: serverTimestamp(),
+      });
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: docPath,
+        data: {
+          linkedThreadIds: nextThreadIds,
+          historyCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'delete',
+        path: `${docPath}/items/${targetItemId}`,
+      },
+      {
+        type: 'set',
+        path: `${docPath}/events/${eventId}`,
+        exists: false,
+        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
+      },
+    ],
+    docPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Scollegamento conversazione scaduto: riprova.'
+  );
+}
+
+export async function addProjectItem(
+  project: ZenoEmailLifecycle,
+  draft: {
+    kind: ProjectItemKind;
+    uniqueKey?: string;
+    title: string;
+    subtitle?: string;
+    refId?: string;
+    secondaryRefId?: string;
+    url?: string;
+    email?: string;
+    status?: string;
+    dateMs?: number;
+    endDateMs?: number;
+    sizeBytes?: number;
+    notes?: string;
+    eventTitle?: string;
+  }
+): Promise<{ itemId: string; alreadyExisted: boolean }> {
+  const actor = requireVerifiedUser();
+  if (project.isClosed) {
+    throw new Error('Riapri la scheda per aggiungere elementi.');
+  }
+  const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const itemId = draft.uniqueKey
+    ? buildProjectItemId(draft.kind, draft.uniqueKey)
+    : makeEventId(draft.kind.slice(0, 3));
+  const itemPath = `${docPath}/items/${itemId}`;
+  const itemRef = doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', itemId);
+
+  let exists = false;
+  try {
+    const snap = await withTimeout(getDoc(itemRef), 3000, 'SDK_GET_TIMEOUT');
+    exists = snap.exists();
+  } catch {
+    const rest = await getDocumentRest(itemPath, 4000).catch(() => null);
+    exists = Boolean(rest);
+  }
+  if (exists) {
+    return { itemId, alreadyExisted: true };
+  }
+
+  const payload = buildProjectItemPayload({
+    id: itemId,
+    caseId: safeCaseId,
+    ownerUid: actor.uid,
+    kind: draft.kind,
+    title: draft.title,
+    subtitle: draft.subtitle,
+    refId: draft.refId,
+    secondaryRefId: draft.secondaryRefId,
+    url: draft.url,
+    email: draft.email,
+    status: draft.status,
+    dateMs: draft.dateMs ?? Date.now(),
+    endDateMs: draft.endDateMs ?? 0,
+    sizeBytes: draft.sizeBytes ?? 0,
+    notes: draft.notes,
+  });
+
+  const eventKindMap: Record<ProjectItemKind, LifecycleEventKind> = {
+    thread: 'thread_linked',
+    attachment: 'attachment_linked',
+    drive: 'drive_linked',
+    contact: 'contact_linked',
+    task: 'task_created',
+    calendar: 'calendar_linked',
+    note: 'note',
+  };
+  const eventId = makeEventId('pi');
+  const ev = {
+    id: eventId,
+    caseId: safeCaseId,
+    ownerUid: actor.uid,
+    kind: eventKindMap[draft.kind] || 'note',
+    title: clampText(draft.eventTitle || `Aggiunto al progetto: ${draft.title}`, 160),
+    detail: clampText(draft.subtitle || draft.notes || '', 1000),
+    fromStageLabel: '',
+    toStageLabel: clampText(project.stageLabel || 'Aperto', 40),
+  };
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.set(itemRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+        historyCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
+        ...ev,
+        createdAt: serverTimestamp(),
+      });
+      return batch;
+    },
+    [
+      {
+        type: 'set',
+        path: itemPath,
+        exists: false,
+        data: {
+          ...payload,
+          createdAt: REST_SERVER_TIMESTAMP,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'update',
+        path: docPath,
+        data: {
+          historyCount: restIncrement(1),
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+      {
+        type: 'set',
+        path: `${docPath}/events/${eventId}`,
+        exists: false,
+        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
+      },
+    ],
+    itemPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Salvataggio elemento progetto scaduto: riprova.'
+  );
+
+  return { itemId, alreadyExisted: false };
+}
+
+export async function updateProjectItem(
+  project: ZenoEmailLifecycle,
+  item: ZenoProjectItem,
+  patch: Partial<
+    Pick<
+      ZenoProjectItem,
+      'title' | 'subtitle' | 'url' | 'email' | 'status' | 'dateMs' | 'endDateMs' | 'sizeBytes' | 'notes'
+    >
+  >
+): Promise<void> {
+  requireVerifiedUser();
+  if (project.isClosed) {
+    throw new Error('Riapri la scheda per aggiornare gli elementi.');
+  }
+  const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const safeItemId = sanitizeDocId(item.id, 'it');
+  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+  const updateData = {
+    title: patch.title !== undefined ? clampText(patch.title, 240, item.title) : item.title,
+    subtitle: patch.subtitle !== undefined ? clampText(patch.subtitle, 300) : item.subtitle,
+    url: patch.url !== undefined ? sanitizeHttpsUrl(patch.url) : item.url,
+    email:
+      patch.email !== undefined ? clampText(normalizeEmailKey(patch.email), 254) : item.email,
+    status: patch.status !== undefined ? clampText(patch.status, 60) : item.status,
+    dateMs: patch.dateMs !== undefined ? toNonNegInt(patch.dateMs, 0) : item.dateMs,
+    endDateMs: patch.endDateMs !== undefined ? toNonNegInt(patch.endDateMs, 0) : item.endDateMs,
+    sizeBytes: patch.sizeBytes !== undefined ? toNonNegInt(patch.sizeBytes, 0) : item.sizeBytes,
+    notes: patch.notes !== undefined ? clampText(patch.notes, 2000) : item.notes,
+  };
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId), {
+        ...updateData,
+        updatedAt: serverTimestamp(),
+      });
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: itemPath,
+        data: {
+          ...updateData,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    itemPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Aggiornamento elemento progetto scaduto.'
+  );
+}
+
+export async function deleteProjectItem(
+  project: ZenoEmailLifecycle,
+  item: ZenoProjectItem
+): Promise<void> {
+  requireVerifiedUser();
+  const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const safeItemId = sanitizeDocId(item.id, 'it');
+  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId));
+      return batch;
+    },
+    [{ type: 'delete', path: itemPath }],
+    itemPath,
+    LIFECYCLES_MUTATED_EVENT,
+    'Rimozione elemento progetto scaduta.'
+  );
+}
+
+export function subscribeProjectItems(
+  caseId: string,
+  onUpdate: (items: ZenoProjectItem[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
+  let attachedUid = '';
+  let fallbackTimer: number | null = null;
+  let mutatedHandler: (() => void) | null = null;
+  const safeId = sanitizeDocId(caseId, 'lc');
+  const path = `${LIFECYCLES_COLLECTION}/${safeId}/items`;
+
+  const stop = () => {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (mutatedHandler && typeof window !== 'undefined') {
+      window.removeEventListener(LIFECYCLES_MUTATED_EVENT, mutatedHandler);
+      mutatedHandler = null;
+    }
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
+    }
+    attachedUid = '';
+  };
+
+  const attach = (user: User | null) => {
+    if (disposed) return;
+    if (!user || !user.emailVerified) {
+      stop();
+      onUpdate([]);
+      return;
+    }
+    if (attachedUid === user.uid && activeUnsub) return;
+    stop();
+    attachedUid = user.uid;
+
+    let delivered = false;
+    const fetchRest = async () => {
+      if (disposed || attachedUid !== user.uid) return;
+      try {
+        const rows = await runQueryRest({
+          parentPath: `${LIFECYCLES_COLLECTION}/${safeId}`,
+          collectionId: 'items',
+          limit: 200,
+        });
+        if (!disposed) {
+          onUpdate(
+            rows
+              .map((r) => mapProjectItemDoc(r.id, r.data))
+              .sort((a, b) => b.createdAtMs - a.createdAtMs)
+          );
+        }
+      } catch {
+        // Handled by primary listener if fatal
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        if (!delivered) void fetchRest();
+      }, 3000);
+      mutatedHandler = () => {
+        void fetchRest();
+      };
+      window.addEventListener(LIFECYCLES_MUTATED_EVENT, mutatedHandler);
+    }
+
+    const q = query(
+      collection(db, LIFECYCLES_COLLECTION, safeId, 'items'),
+      limit(200)
+    );
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        if (disposed) return;
+        delivered = true;
+        onUpdate(
+          snap.docs
+            .map((d) => mapProjectItemDoc(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => b.createdAtMs - a.createdAtMs)
+        );
       },
       (err) => {
         if (disposed) return;

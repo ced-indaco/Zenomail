@@ -26,6 +26,7 @@ import {
   Filter,
   Folder,
   FolderInput,
+  FolderKanban,
   FolderOpen,
   FolderPlus,
   Forward,
@@ -217,6 +218,7 @@ import {
   stripHydratedLiveBlockHtml,
   type ZenoCollabDraft,
 } from '../lib/liveEmailService';
+import { AddToProjectModal } from './AddToProjectModal';
 import { LifecycleStartModal } from './LifecycleStartModal';
 import { EmailToSheetModal, type EmailToSheetSource } from './EmailToSheetModal';
 import { WorkspaceQuickEditDrawer } from './WorkspaceQuickEditDrawer';
@@ -232,6 +234,7 @@ import {
   LIFECYCLE_COLOR_STYLES,
   linkLifecycleTask,
   transitionLifecycleStage,
+  type LifecycleRecordKind,
   type ZenoEmailLifecycle,
   type ZenoLifecycleTemplate,
 } from '../lib/lifecycleService';
@@ -639,15 +642,41 @@ export const MailView: React.FC<MailViewProps> = ({
   const [swipeState, setSwipeState] = useState<{ id: string; dx: number } | null>(null);
   const [shareThreadTarget, setShareThreadTarget] = useState<ThreadSummary | null>(null);
   const [lifecycleStartTarget, setLifecycleStartTarget] = useState<ThreadSummary | null>(null);
+  const [lifecycleStartMode, setLifecycleStartMode] = useState<LifecycleRecordKind>('project');
+  const [addToProjectTarget, setAddToProjectTarget] = useState<ThreadSummary | null>(null);
   const [dismissedLifecycleSuggestions, setDismissedLifecycleSuggestions] = useState<
     Record<string, boolean>
   >({});
   const [lifecycleInlineBusy, setLifecycleInlineBusy] = useState(false);
 
+  const allProjects = useMemo(
+    () => lifecycles.filter((item) => item.recordKind === 'project'),
+    [lifecycles]
+  );
+
   const lifecycleByThreadId = useMemo(() => {
     const map = new Map<string, ZenoEmailLifecycle>();
     for (const item of lifecycles) {
-      map.set(item.gmailThreadId, item);
+      if (item.recordKind !== 'project') {
+        map.set(item.gmailThreadId, item);
+      }
+    }
+    return map;
+  }, [lifecycles]);
+
+  const projectsByThreadId = useMemo(() => {
+    const map = new Map<string, ZenoEmailLifecycle[]>();
+    for (const item of lifecycles) {
+      if (item.recordKind !== 'project') continue;
+      const ids = new Set<string>(item.linkedThreadIds || []);
+      if (item.gmailThreadId && !item.gmailThreadId.startsWith('none_')) {
+        ids.add(item.gmailThreadId);
+      }
+      ids.forEach((tid) => {
+        const list = map.get(tid) || [];
+        list.push(item);
+        map.set(tid, list);
+      });
     }
     return map;
   }, [lifecycles]);
@@ -5128,32 +5157,63 @@ export const MailView: React.FC<MailViewProps> = ({
                 Condividi in Threads
               </button>
               {(() => {
+                const linkedProjects = projectsByThreadId.get(thread.id) || [];
                 const activeLc = lifecycleByThreadId.get(thread.id);
-                if (activeLc) {
-                  const stStyle =
-                    LIFECYCLE_COLOR_STYLES[activeLc.stageColor] || LIFECYCLE_COLOR_STYLES.blue;
-                  return (
+                const stStyle = activeLc
+                  ? LIFECYCLE_COLOR_STYLES[activeLc.stageColor] || LIFECYCLE_COLOR_STYLES.blue
+                  : null;
+                return (
+                  <>
+                    {linkedProjects.map((prj) => (
+                      <button
+                        key={prj.id}
+                        type="button"
+                        onClick={() => onOpenLifecycleCase?.(prj.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors hover:opacity-90 ${
+                          prj.isClosed
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            : 'border-sky-200 bg-sky-50 text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/40 dark:text-[#479EF5]'
+                        }`}
+                        title={`Apri progetto “${prj.subject}” (${prj.isClosed ? 'Chiuso' : 'Aperto'})`}
+                      >
+                        <FolderKanban className="h-3.5 w-3.5 shrink-0" />
+                        <span className="max-w-[140px] truncate">{prj.subject}</span>
+                      </button>
+                    ))}
                     <button
                       type="button"
-                      onClick={() => onOpenLifecycleCase?.(activeLc.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors hover:opacity-90 ${stStyle.softBg} ${stStyle.softText} ${stStyle.softBorder}`}
-                      title={`Apri in Email Lifecycle: ${activeLc.templateName} (${activeLc.stageLabel})`}
+                      onClick={() => setAddToProjectTarget(liveThread)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                      title="Collega questa conversazione a un progetto esistente o creane uno nuovo"
                     >
-                      <span className={`h-2 w-2 rounded-full ${stStyle.dot}`} />
-                      <span className="max-w-[140px] truncate">{activeLc.stageLabel}</span>
+                      <FolderKanban className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Aggiungi a progetto
                     </button>
-                  );
-                }
-                return (
-                  <button
-                    type="button"
-                    onClick={() => setLifecycleStartTarget(liveThread)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
-                    title="Avvia un ciclo di vita operativo (offerta, assistenza, fattura, consegna, candidatura)"
-                  >
-                    <Workflow className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                    Avvia Lifecycle
-                  </button>
+                    {activeLc && stStyle ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenLifecycleCase?.(activeLc.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors hover:opacity-90 ${stStyle.softBg} ${stStyle.softText} ${stStyle.softBorder}`}
+                        title={`Apri in Email Lifecycle: ${activeLc.templateName} (${activeLc.stageLabel})`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${stStyle.dot}`} />
+                        <span className="max-w-[140px] truncate">{activeLc.stageLabel}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLifecycleStartMode('lifecycle');
+                          setLifecycleStartTarget(liveThread);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                        title="Avvia un ciclo di vita operativo (offerta, assistenza, fattura, consegna, candidatura)"
+                      >
+                        <Workflow className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        Avvia Lifecycle
+                      </button>
+                    )}
+                  </>
                 );
               })()}
               <button
@@ -8347,7 +8407,8 @@ export const MailView: React.FC<MailViewProps> = ({
                             </p>
                             {(() => {
                               const rowLc = lifecycleByThreadId.get(t.id);
-                              if (!rowLc && rowTags.length === 0) return null;
+                              const rowProjects = projectsByThreadId.get(t.id) || [];
+                              if (!rowLc && rowProjects.length === 0 && rowTags.length === 0) return null;
                               const lcStyle = rowLc
                                 ? LIFECYCLE_COLOR_STYLES[rowLc.stageColor] ||
                                   LIFECYCLE_COLOR_STYLES.blue
@@ -8360,6 +8421,20 @@ export const MailView: React.FC<MailViewProps> = ({
                                 rowLc.replyStatus !== 'replied';
                               return (
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                  {rowProjects.slice(0, 2).map((prj) => (
+                                    <span
+                                      key={prj.id}
+                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-semibold ${
+                                        prj.isClosed
+                                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                          : 'border-sky-200 bg-sky-50 text-[#0F6CBD] dark:border-sky-800 dark:bg-sky-950/40 dark:text-[#479EF5]'
+                                      }`}
+                                      title={`Progetto: ${prj.subject} (${prj.isClosed ? 'Chiuso' : 'Aperto'})`}
+                                    >
+                                      <FolderKanban className="h-2.5 w-2.5 shrink-0" />
+                                      <span className="max-w-[116px] truncate">{prj.subject}</span>
+                                    </span>
+                                  ))}
                                   {rowLc && lcStyle && (
                                     <span
                                       className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-semibold ${lcStyle.softBg} ${lcStyle.softText} ${lcStyle.softBorder}`}
@@ -9139,6 +9214,22 @@ export const MailView: React.FC<MailViewProps> = ({
             <span>Condividi in Threads</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              void (async () => {
+                const full = await resolveFullThreadItem(th).catch(() => th);
+                setAddToProjectTarget(full);
+              })();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-slate-700 hover:bg-sky-50 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+          >
+            <FolderKanban className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span>Aggiungi a progetto...</span>
+          </button>
+
           {(() => {
             const existingLc = lifecycleByThreadId.get(contextMenu.thread.id);
             return (
@@ -9153,6 +9244,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   }
                   void (async () => {
                     const full = await resolveFullThreadItem(th).catch(() => th);
+                    setLifecycleStartMode('lifecycle');
                     setLifecycleStartTarget(full);
                   })();
                 }}
@@ -9162,7 +9254,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 <span>
                   {existingLc
                     ? `Apri in Lifecycle (${existingLc.stageLabel})`
-                    : 'Avvia Email Lifecycle'}
+                    : 'Avvia Email Lifecycle / Progetto'}
                 </span>
               </button>
             );
@@ -10086,6 +10178,28 @@ export const MailView: React.FC<MailViewProps> = ({
         onNotify={onNotify}
       />
 
+      <AddToProjectModal
+        open={Boolean(addToProjectTarget)}
+        thread={addToProjectTarget}
+        projects={allProjects}
+        userEmail={userEmail}
+        onClose={() => setAddToProjectTarget(null)}
+        onAdded={(_projectId, _projectName, summaryText) => {
+          setAddToProjectTarget(null);
+          onNotify(summaryText, 'success');
+        }}
+        onOpenProject={(projectId) => {
+          setAddToProjectTarget(null);
+          onOpenLifecycleCase?.(projectId);
+        }}
+        onCreateNewProject={(th) => {
+          setAddToProjectTarget(null);
+          setLifecycleStartMode('project');
+          setLifecycleStartTarget(th);
+        }}
+        onNotify={onNotify}
+      />
+
       <LifecycleStartModal
         open={Boolean(lifecycleStartTarget)}
         thread={lifecycleStartTarget}
@@ -10094,9 +10208,21 @@ export const MailView: React.FC<MailViewProps> = ({
         templates={
           lifecycleTemplates.length > 0 ? lifecycleTemplates : DEFAULT_LIFECYCLE_TEMPLATES
         }
+        contacts={contacts}
+        initialMode={lifecycleStartMode}
         onClose={() => setLifecycleStartTarget(null)}
-        onCreated={(caseId, alreadyExisted, taskCreated) => {
+        onCreated={(caseId, alreadyExisted, taskCreated, recordKind) => {
           setLifecycleStartTarget(null);
+          if (recordKind === 'project') {
+            onNotify(
+              taskCreated
+                ? 'Progetto creato (Aperto) con attività su Google Tasks.'
+                : 'Progetto creato e conversazione collegata.',
+              'success'
+            );
+            onOpenLifecycleCase?.(caseId);
+            return;
+          }
           if (alreadyExisted) {
             onNotify('Questa email ha già un ciclo di vita attivo.', 'success');
             onOpenLifecycleCase?.(caseId);

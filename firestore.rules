@@ -1198,9 +1198,27 @@ service cloud.firestore {
           'ownerUid',
           'ownerEmail',
           'ownerEmailHash',
+          'recordKind',
+          'linkedThreadIds',
           'createdAt',
           'updatedAt'
         ])
+        && (!('recordKind' in data) || (
+          data.recordKind is string
+          && data.recordKind in ['lifecycle', 'project']
+        ))
+        && (!('linkedThreadIds' in data) || (
+          data.linkedThreadIds is list
+          && data.linkedThreadIds.size() <= 80
+          && (
+            data.linkedThreadIds.size() == 0
+            || (
+              data.linkedThreadIds[0] is string
+              && data.linkedThreadIds[0].size() >= 1
+              && data.linkedThreadIds[0].size() <= 128
+            )
+          )
+        ))
         && isValidDocId(data.id)
         && data.gmailThreadId is string
         && data.gmailThreadId.size() >= 1
@@ -1314,12 +1332,16 @@ service cloud.firestore {
         && data.ownerUid == request.auth.uid
         && data.kind is string
         && data.kind.size() >= 4
-        && data.kind.size() <= 20
+        && data.kind.size() <= 24
         && data.kind in [
           'created',
           'stage_change',
           'task_created',
           'drive_linked',
+          'thread_linked',
+          'attachment_linked',
+          'contact_linked',
+          'calendar_linked',
           'outbound_sent',
           'reply_received',
           'note',
@@ -1336,6 +1358,83 @@ service cloud.firestore {
         && data.toStageLabel is string
         && data.toStageLabel.size() <= 40
         && data.createdAt is timestamp;
+    }
+
+    function isValidProjectItem(data) {
+      return data.keys().hasAll([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'subtitle',
+          'refId',
+          'secondaryRefId',
+          'url',
+          'email',
+          'status',
+          'dateMs',
+          'endDateMs',
+          'sizeBytes',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'subtitle',
+          'refId',
+          'secondaryRefId',
+          'url',
+          'email',
+          'status',
+          'dateMs',
+          'endDateMs',
+          'sizeBytes',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.caseId)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 20
+        && data.kind in ['thread', 'attachment', 'drive', 'contact', 'task', 'calendar', 'note']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 240
+        && data.subtitle is string
+        && data.subtitle.size() <= 300
+        && data.refId is string
+        && data.refId.size() <= 200
+        && data.secondaryRefId is string
+        && data.secondaryRefId.size() <= 200
+        && data.url is string
+        && data.url.size() <= 512
+        && (data.url == '' || data.url.matches('^https://.*'))
+        && data.email is string
+        && data.email.size() <= 254
+        && data.status is string
+        && data.status.size() <= 60
+        && data.dateMs is int
+        && data.dateMs >= 0
+        && data.endDateMs is int
+        && data.endDateMs >= 0
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.notes is string
+        && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     match /zeno_lifecycle_templates/{templateId} {
@@ -1411,6 +1510,7 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().ownerEmail == existing().ownerEmail
         && incoming().ownerEmailHash == existing().ownerEmailHash
+        && (!('recordKind' in existing()) || incoming().recordKind == existing().recordKind)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().historyCount >= existing().historyCount
@@ -1438,12 +1538,14 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle
+          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle/project
           (
             existing().isClosed == false
             && incoming().isClosed == false
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'subject',
+              'counterpartyName',
+              'counterpartyEmail',
               'snippet',
               'priority',
               'projectRef',
@@ -1453,6 +1555,18 @@ service cloud.firestore {
               'dueAtMs',
               'monitorsReply',
               'replyStatus',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or unlink Gmail threads on an open project or lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedThreadIds',
+              'snippet',
               'historyCount',
               'updatedAt'
             ])
@@ -1565,6 +1679,61 @@ service cloud.firestore {
         allow delete: if isVerifiedUser()
           && isValidDocId(caseId)
           && isValidDocId(eventId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+      }
+
+      match /items/{itemId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && incoming().id == itemId
+          && incoming().caseId == caseId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false;
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false
+          && incoming().id == existing().id
+          && incoming().caseId == existing().caseId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().kind == existing().kind
+          && incoming().refId == existing().refId
+          && incoming().secondaryRefId == existing().secondaryRefId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'subtitle',
+            'url',
+            'email',
+            'status',
+            'dateMs',
+            'endDateMs',
+            'sizeBytes',
+            'notes',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
     }

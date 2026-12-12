@@ -715,6 +715,8 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
         "ownerEmailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "recordKind": { "type": "string", "enum": ["lifecycle", "project"], "maxLength": 16 },
+        "linkedThreadIds": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 80 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -767,8 +769,22 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "kind": {
           "type": "string",
-          "enum": ["created", "stage_change", "task_created", "drive_linked", "outbound_sent", "reply_received", "note", "closed", "reopened"],
-          "maxLength": 20
+          "enum": [
+            "created",
+            "stage_change",
+            "task_created",
+            "drive_linked",
+            "thread_linked",
+            "attachment_linked",
+            "contact_linked",
+            "calendar_linked",
+            "outbound_sent",
+            "reply_received",
+            "note",
+            "closed",
+            "reopened"
+          ],
+          "maxLength": 24
         },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
         "detail": { "type": "string", "maxLength": 1000 },
@@ -786,6 +802,53 @@
         "fromStageLabel",
         "toStageLabel",
         "createdAt"
+      ]
+    },
+    "ZenoProjectItem": {
+      "title": "ZenoProjectItem",
+      "description": "Linked resource item inside a Zeno Project or Email Lifecycle (email thread, email attachment metadata, Drive document, contact, Google Task, Calendar event, or operational note).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": {
+          "type": "string",
+          "enum": ["thread", "attachment", "drive", "contact", "task", "calendar", "note"],
+          "maxLength": 20
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "subtitle": { "type": "string", "maxLength": 300 },
+        "refId": { "type": "string", "maxLength": 200 },
+        "secondaryRefId": { "type": "string", "maxLength": 200 },
+        "url": { "type": "string", "maxLength": 512 },
+        "email": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "maxLength": 60 },
+        "dateMs": { "type": "number" },
+        "endDateMs": { "type": "number" },
+        "sizeBytes": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "caseId",
+        "ownerUid",
+        "kind",
+        "title",
+        "subtitle",
+        "refId",
+        "secondaryRefId",
+        "url",
+        "email",
+        "status",
+        "dateMs",
+        "endDateMs",
+        "sizeBytes",
+        "notes",
+        "createdAt",
+        "updatedAt"
       ]
     },
     "ZenoCollabDraft": {
@@ -1067,7 +1130,13 @@
       "schema": {
         "$ref": "#/entities/ZenoLifecycleEvent"
       },
-      "description": "Immutable Email Lifecycle timeline audit events bound synchronously to the parent lifecycle owner."
+      "description": "Immutable Email Lifecycle and Project timeline audit events bound synchronously to the parent owner."
+    },
+    "/zeno_lifecycles/{caseId}/items/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoProjectItem"
+      },
+      "description": "Linked threads, attachments, Drive docs, contacts, Google Tasks, Calendar events, and notes bound to a parent Zeno Project or Lifecycle."
     },
     "/zeno_collab_drafts/{draftId}": {
       "schema": {

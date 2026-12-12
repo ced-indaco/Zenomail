@@ -38,7 +38,7 @@ import {
   UserPlus,
   Users,
   Video,
-  Workflow,
+  FolderKanban,
   X,
 } from 'lucide-react';
 import { DeviceModePreference, useDeviceMode } from './lib/deviceMode';
@@ -180,6 +180,7 @@ import {
 } from './lib/helpdeskService';
 import { subscribeSharedThreads } from './lib/sharedThreadsService';
 import {
+  caseMatchesThreadId,
   classifyEmailForLifecycle,
   createOrReplaceEmailLifecycle,
   DEFAULT_LIFECYCLE_TEMPLATES,
@@ -2039,8 +2040,8 @@ export default function App() {
     { id: 'threads', label: 'Threads', title: 'Condivisione thread e commenti interni del team' },
     {
       id: 'lifecycle',
-      label: 'Lifecycle',
-      title: 'Email Lifecycle: gestisci offerte, pratiche, fatture e risposte',
+      label: 'Progetti',
+      title: 'Progetti ed Email Lifecycle: commesse multi-email, documenti, contatti e pratiche',
     },
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
@@ -2093,7 +2094,7 @@ export default function App() {
       case 'threads':
         return <MessagesSquare className={cls} />;
       case 'lifecycle':
-        return <Workflow className={cls} />;
+        return <FolderKanban className={cls} />;
       case 'chat':
         return <MessageSquare className={cls} />;
       case 'meet':
@@ -2877,8 +2878,8 @@ export default function App() {
                               else notify('Impossibile creare attività in Google Tasks.', 'error');
                             }
                           } else if (item.id === 'lifecycle') {
-                            const existing = lifecyclesRef.current.find(
-                              (c) => c.gmailThreadId === mail.threadId
+                            const existing = lifecyclesRef.current.find((c) =>
+                              caseMatchesThreadId(c, mail.threadId)
                             );
                             if (existing) {
                               setOpenLifecycleCaseRequest({
@@ -2887,7 +2888,9 @@ export default function App() {
                               });
                               setActiveModule('lifecycle');
                               notify(
-                                `Email già tracciata in Lifecycle (${existing.stageLabel}).`,
+                                existing.recordKind === 'project'
+                                  ? `Email già collegata al progetto “${existing.subject}”.`
+                                  : `Email già tracciata in Progetti (${existing.stageLabel}).`,
                                 'success'
                               );
                               return;
@@ -3499,6 +3502,7 @@ export default function App() {
               isMobile={isMobile}
               items={lifecycles}
               templates={lifecycleTemplates}
+              contacts={contacts}
               openCaseRequest={openLifecycleCaseRequest}
               onClearOpenCaseRequest={() => setOpenLifecycleCaseRequest(null)}
               onOpenTemplateStudio={(initialTemplateId) => {

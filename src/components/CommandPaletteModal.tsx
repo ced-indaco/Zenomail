@@ -8,6 +8,7 @@ import {
   FileText,
   Filter,
   FolderArchive,
+  FolderKanban,
   FolderOpen,
   HardDrive,
   Headset,
@@ -53,6 +54,7 @@ export type PaletteModuleId =
   | 'meet'
   | 'rules'
   | 'threads'
+  | 'lifecycle'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -401,6 +403,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         subtitle: 'Condivisione email e commenti interni del team',
         keywords: 'threads condivisione commenti interni team clienti discussione',
         icon: <MessagesSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
+      },
+      {
+        id: 'lifecycle',
+        title: 'Vai a Progetti',
+        subtitle: 'Progetti multi-email, documenti Drive ed Email Lifecycle',
+        keywords: 'progetti commesse lifecycle pratiche offerte stato aperto chiuso',
+        icon: <FolderKanban className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {
         id: 'chat',

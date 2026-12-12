@@ -39,8 +39,10 @@ import {
   LIFECYCLE_PRIORITY_META,
   linkLifecycleDriveFile,
   linkLifecycleTask,
+  PROJECT_TEMPLATE,
   subscribeLifecycleEvents,
   syncLifecyclesWithGmail,
+  toggleProjectStatus,
   transitionLifecycleStage,
   updateLifecycleDetails,
   type LifecycleEventKind,
@@ -50,9 +52,19 @@ import {
   type ZenoLifecycleEvent,
   type ZenoLifecycleTemplate,
 } from '../lib/lifecycleService';
-import { createTask, listDriveFiles, listTaskLists, type DriveFile } from '../lib/workspaceApis';
+import {
+  createTask,
+  listDriveFiles,
+  listTaskLists,
+  type DriveFile,
+  type WorkspaceContact,
+} from '../lib/workspaceApis';
+import type { WorkspaceDocLink } from '../lib/workspaceLinks';
 import type { ComposeInitialState } from './ComposeModal';
 import { LifecycleIcon } from './LifecycleIcon';
+import { LifecycleStartModal } from './LifecycleStartModal';
+import { ProjectDetailDrawer } from './ProjectDetailDrawer';
+import { WorkspaceQuickEditDrawer } from './WorkspaceQuickEditDrawer';
 
 interface LifecycleViewProps {
   token: string;
@@ -60,6 +72,7 @@ interface LifecycleViewProps {
   isMobile: boolean;
   items: ZenoEmailLifecycle[];
   templates: ZenoLifecycleTemplate[];
+  contacts?: WorkspaceContact[];
   openCaseRequest?: { caseId: string; nonce: number } | null;
   onClearOpenCaseRequest?: () => void;
   onOpenTemplateStudio: (initialTemplateId?: string) => void;
@@ -126,6 +139,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   isMobile,
   items,
   templates,
+  contacts = [],
   openCaseRequest,
   onClearOpenCaseRequest,
   onOpenTemplateStudio,
@@ -135,14 +149,16 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   onAuthExpired,
   onNotify,
 }) => {
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('offerta');
-  const [displayMode, setDisplayMode] = useState<'kanban' | 'list'>('kanban');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('all');
+  const [displayMode, setDisplayMode] = useState<'kanban' | 'list'>('list');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [searchText, setSearchText] = useState<string>('');
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [draggedCaseId, setDraggedCaseId] = useState<string | null>(null);
   const [dropStageId, setDropStageId] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [quickEditDoc, setQuickEditDoc] = useState<WorkspaceDocLink | null>(null);
 
   // Outcome confirmation dialog when transitioning into a terminal stage
   const [pendingClose, setPendingClose] = useState<{
@@ -181,19 +197,28 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
 
   const templateMap = useMemo(() => {
     const m = new Map<string, ZenoLifecycleTemplate>();
+    m.set(PROJECT_TEMPLATE.id, PROJECT_TEMPLATE);
     templates.forEach((t) => m.set(t.id, t));
     return m;
   }, [templates]);
 
-  // If user enters with open cases in multiple templates and none in 'offerta', pick 'all' once
+  // Smart default tab selection once records arrive
   useEffect(() => {
     if (initializedTabRef.current || items.length === 0) return;
     initializedTabRef.current = true;
-    const hasOfferta = items.some((i) => !i.isClosed && i.templateId === 'offerta');
-    if (!hasOfferta) {
+    const hasOpenProjects = items.some((i) => i.recordKind === 'project' && !i.isClosed);
+    const hasOpenLifecycles = items.some((i) => i.recordKind !== 'project' && !i.isClosed);
+    if (hasOpenProjects && !hasOpenLifecycles) {
+      setSelectedTemplateId('project');
+      setDisplayMode('kanban');
+    } else if (hasOpenProjects && hasOpenLifecycles) {
+      setSelectedTemplateId('all');
+      setDisplayMode('list');
+    } else {
       const firstOpen = items.find((i) => !i.isClosed);
       if (firstOpen && templateMap.has(firstOpen.templateId)) {
         setSelectedTemplateId(firstOpen.templateId);
+        setDisplayMode('kanban');
       } else {
         setSelectedTemplateId('all');
         setDisplayMode('list');
@@ -207,7 +232,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     const found = items.find((i) => i.id === openCaseRequest.caseId);
     setSelectedCaseId(openCaseRequest.caseId);
     if (found) {
-      if (templateMap.has(found.templateId)) {
+      if (found.recordKind === 'project') {
+        setSelectedTemplateId('project');
+      } else if (templateMap.has(found.templateId)) {
         setSelectedTemplateId(found.templateId);
       } else {
         setSelectedTemplateId('all');
@@ -221,7 +248,12 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   }, [openCaseRequest, items, templateMap, onClearOpenCaseRequest]);
 
   const activeTemplate = useMemo(
-    () => (selectedTemplateId === 'all' ? null : templateMap.get(selectedTemplateId) || templates[0] || null),
+    () =>
+      selectedTemplateId === 'all'
+        ? null
+        : selectedTemplateId === 'project'
+        ? PROJECT_TEMPLATE
+        : templateMap.get(selectedTemplateId) || templates[0] || null,
     [selectedTemplateId, templateMap, templates]
   );
 
@@ -233,7 +265,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const selectedCaseTemplate = useMemo(
     () =>
       selectedCase
-        ? templateMap.get(selectedCase.templateId) || templates[0] || null
+        ? selectedCase.recordKind === 'project'
+          ? PROJECT_TEMPLATE
+          : templateMap.get(selectedCase.templateId) || templates[0] || null
         : null,
     [selectedCase, templateMap, templates]
   );
@@ -263,16 +297,16 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     selectedCase?.notes,
   ]);
 
-  // Subscribe to timeline events for the open drawer only
+  // Subscribe to timeline events for open Email Lifecycle drawer only (ProjectDetailDrawer subscribes itself)
   useEffect(() => {
-    if (!selectedCase?.id) return;
+    if (!selectedCase?.id || selectedCase.recordKind === 'project') return;
     const unsub = subscribeLifecycleEvents(
       selectedCase.id,
       (evs) => setTimelineEvents(evs),
       () => {}
     );
     return () => unsub();
-  }, [selectedCase?.id]);
+  }, [selectedCase?.id, selectedCase?.recordKind]);
 
   // Escape closes pendingClose or detail drawer
   useEffect(() => {
@@ -293,6 +327,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const metrics = useMemo(() => {
     const now = Date.now();
     let active = 0;
+    let projectsOpen = 0;
     let waiting = 0;
     let replied = 0;
     let overdue = 0;
@@ -303,6 +338,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         continue;
       }
       active += 1;
+      if (item.recordKind === 'project') {
+        projectsOpen += 1;
+      }
       if (item.replyStatus === 'replied') {
         replied += 1;
       } else if (
@@ -314,14 +352,15 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         waiting += 1;
       }
     }
-    return { active, waiting, replied, overdue, closed };
+    return { active, projectsOpen, waiting, replied, overdue, closed };
   }, [items]);
 
   const openCountByTemplate = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of items) {
       if (!item.isClosed) {
-        counts.set(item.templateId, (counts.get(item.templateId) || 0) + 1);
+        const key = item.recordKind === 'project' ? 'project' : item.templateId;
+        counts.set(key, (counts.get(key) || 0) + 1);
       }
     }
     return counts;
@@ -331,8 +370,12 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     const now = Date.now();
     const q = searchText.trim().toLowerCase();
     return items.filter((item) => {
-      if (selectedTemplateId !== 'all' && item.templateId !== selectedTemplateId) {
-        return false;
+      if (selectedTemplateId === 'project') {
+        if (item.recordKind !== 'project') return false;
+      } else if (selectedTemplateId !== 'all') {
+        if (item.recordKind === 'project' || item.templateId !== selectedTemplateId) {
+          return false;
+        }
       }
       if (statusFilter === 'active' && item.isClosed) return false;
       if (statusFilter === 'closed' && !item.isClosed) return false;
@@ -383,6 +426,29 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const requestStageMove = useCallback(
     async (item: ZenoEmailLifecycle, tpl: ZenoLifecycleTemplate, targetStage: LifecycleStageDef) => {
       if (transitioningId === item.id) return;
+
+      if (item.recordKind === 'project') {
+        const nextClosed = targetStage.id === 'chiuso' || targetStage.isTerminal;
+        if (nextClosed === item.isClosed) return;
+        setTransitioningId(item.id);
+        try {
+          await toggleProjectStatus({
+            project: item,
+            nextClosed,
+            outcome: nextClosed ? 'Completato' : '',
+          });
+          onNotify(
+            nextClosed ? `Progetto “${item.subject}” chiuso.` : `Progetto “${item.subject}” riaperto.`,
+            'success'
+          );
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : 'Errore stato progetto.', 'error');
+        } finally {
+          setTransitioningId(null);
+        }
+        return;
+      }
+
       if (item.templateId === tpl.id && item.stageId === targetStage.id) return;
 
       if (!item.isClosed && targetStage.isTerminal) {
@@ -661,12 +727,26 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <Workflow className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <FolderKanban className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
               <h1 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Email Lifecycle
+                Progetti ed Email Lifecycle
               </h1>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTemplateId('project');
+                  setStatusFilter('active');
+                }}
+                className="hover:text-slate-900 dark:hover:text-white"
+              >
+                <span className="font-mono font-semibold text-[#0F6CBD] tabular-nums dark:text-[#479EF5]">
+                  {metrics.projectsOpen}
+                </span>{' '}
+                progetti aperti
+              </button>
+              <span className="text-slate-300 dark:text-slate-700">·</span>
               <button
                 type="button"
                 onClick={() => setStatusFilter('active')}
@@ -674,7 +754,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                   statusFilter === 'active' ? 'font-semibold text-slate-900 dark:text-white' : ''
                 }`}
               >
-                <span className="font-mono tabular-nums">{metrics.active}</span> attive
+                <span className="font-mono tabular-nums">{metrics.active}</span> attivi
               </button>
               <span className="text-slate-300 dark:text-slate-700">·</span>
               <span>
@@ -711,12 +791,20 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                   statusFilter === 'closed' ? 'font-semibold text-slate-900 dark:text-white' : ''
                 }`}
               >
-                <span className="font-mono tabular-nums">{metrics.closed}</span> concluse
+                <span className="font-mono tabular-nums">{metrics.closed}</span> chiusi
               </button>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCreateProjectOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+            >
+              <FolderKanban className="h-3.5 w-3.5" />
+              <span>+ Nuovo Progetto</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleSyncReplies()}
@@ -730,9 +818,13 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
             <button
               type="button"
               onClick={() =>
-                onOpenTemplateStudio(selectedTemplateId === 'all' ? undefined : selectedTemplateId)
+                onOpenTemplateStudio(
+                  selectedTemplateId === 'all' || selectedTemplateId === 'project'
+                    ? undefined
+                    : selectedTemplateId
+                )
               }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
               <span>Personalizza cicli</span>
@@ -740,7 +832,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
           </div>
         </div>
 
-        {/* Process Template Tabs */}
+        {/* Process & Projects Filter Tabs */}
         <div className="zeno-scroll mt-3 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           <button
             type="button"
@@ -754,9 +846,31 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                 : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
             }`}
           >
-            <span>Tutti i processi</span>
+            <span>Tutti</span>
             <span className="font-mono text-[11px] opacity-75 tabular-nums">{metrics.active}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedTemplateId('project');
+              setDisplayMode('kanban');
+            }}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition-colors ${
+              selectedTemplateId === 'project'
+                ? 'bg-sky-50 font-semibold text-[#0F6CBD] ring-1 ring-[#0F6CBD]/30 dark:bg-sky-950/60 dark:text-[#479EF5] dark:ring-[#479EF5]/40'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FolderKanban className="h-3.5 w-3.5 shrink-0" />
+            <span>Progetti</span>
+            {(openCountByTemplate.get('project') || 0) > 0 && (
+              <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                {openCountByTemplate.get('project')}
+              </span>
+            )}
+          </button>
+
           {templates.map((tpl) => {
             const active = selectedTemplateId === tpl.id;
             const count = openCountByTemplate.get(tpl.id) || 0;
@@ -871,22 +985,19 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div className="zeno-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
           {items.length === 0 ? (
-            /* Clean onboarding state when user has no tracked lifecycles yet */
+            /* Clean onboarding state when user has no Projects or Lifecycles yet */
             <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-5 py-10">
               <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 sm:p-8">
                 <div className="flex items-center gap-2.5">
                   <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
-                    <LifecycleIcon
-                      iconKey={(activeTemplate || templates[0]).iconKey}
-                      className="h-4.5 w-4.5"
-                    />
+                    <FolderKanban className="h-4.5 w-4.5" />
                   </span>
                   <div>
                     <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                      Segui ogni email fino alla conclusione reale
+                      Organizza Progetti multi-email e processi Email Lifecycle
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {(activeTemplate || templates[0]).description}
+                      Riunisci conversazioni Gmail, allegati, documenti Google Drive, contatti, attività e appuntamenti in un solo spazio, oppure segui pratiche a fasi fino alla chiusura.
                     </p>
                   </div>
                 </div>
@@ -919,20 +1030,21 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
 
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Apri una mail e premi <strong>Avvia Lifecycle</strong>, usa il tasto destro su un messaggio oppure trascinalo su <strong>Lifecycle</strong> nella barra laterale.
+                    Crea un <strong>Nuovo Progetto</strong> qui oppure apri una mail e usa <strong>Aggiungi a progetto</strong> o trascinala su <strong>Progetti</strong>.
                   </p>
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onOpenTemplateStudio((activeTemplate || templates[0]).id)}
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      onClick={() => setCreateProjectOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                     >
-                      Modifica fasi
+                      <FolderKanban className="h-3.5 w-3.5" />
+                      Nuovo Progetto
                     </button>
                     <button
                       type="button"
                       onClick={onGoToMail}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
                       <Mail className="h-3.5 w-3.5" />
                       Vai a Mail
@@ -1090,14 +1202,24 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
 
                               <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 dark:border-slate-800">
                                 <div className="flex min-w-0 items-center gap-2">
-                                  {replyCue || (
-                                    <span className="truncate text-[11px] text-slate-400">
-                                      {item.linkedTaskId
-                                        ? 'Attività collegata'
-                                        : item.driveFileId
-                                        ? 'Documento collegato'
-                                        : 'Apri scheda'}
+                                  {item.recordKind === 'project' ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                      <Mail className="h-3 w-3 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                      <span className="font-mono tabular-nums">
+                                        {item.linkedThreadIds.length}
+                                      </span>{' '}
+                                      email
                                     </span>
+                                  ) : (
+                                    replyCue || (
+                                      <span className="truncate text-[11px] text-slate-400">
+                                        {item.linkedTaskId
+                                          ? 'Attività collegata'
+                                          : item.driveFileId
+                                          ? 'Documento collegato'
+                                          : 'Apri scheda'}
+                                      </span>
+                                    )
                                   )}
                                 </div>
 
@@ -1112,18 +1234,40 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                                       <FileText className="h-3 w-3 text-amber-600 dark:text-amber-400" />
                                     </span>
                                   )}
-                                  {nextStage && !item.isClosed && (
+                                  {item.recordKind === 'project' ? (
                                     <button
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        void requestStageMove(item, activeTemplate, nextStage);
+                                        const targetStage = item.isClosed
+                                          ? PROJECT_TEMPLATE.stages[0]
+                                          : PROJECT_TEMPLATE.stages[1];
+                                        void requestStageMove(item, PROJECT_TEMPLATE, targetStage);
                                       }}
-                                      title={`Sposta in ${nextStage.label}`}
+                                      title={item.isClosed ? 'Riapri progetto' : 'Chiudi progetto'}
                                       className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] opacity-90 hover:bg-sky-50 group-hover:opacity-100 dark:text-[#479EF5] dark:hover:bg-sky-950/60"
                                     >
-                                      <ArrowRight className="h-3 w-3" />
+                                      {item.isClosed ? (
+                                        <RotateCcw className="h-3 w-3" />
+                                      ) : (
+                                        <CheckCircle2 className="h-3 w-3" />
+                                      )}
                                     </button>
+                                  ) : (
+                                    nextStage &&
+                                    !item.isClosed && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void requestStageMove(item, activeTemplate, nextStage);
+                                        }}
+                                        title={`Sposta in ${nextStage.label}`}
+                                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] opacity-90 hover:bg-sky-50 group-hover:opacity-100 dark:text-[#479EF5] dark:hover:bg-sky-950/60"
+                                      >
+                                        <ArrowRight className="h-3 w-3" />
+                                      </button>
+                                    )
                                   )}
                                 </div>
                               </div>
@@ -1141,18 +1285,25 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
             <div className="p-4">
               {filteredItems.length === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-                  Nessuna email corrisponde ai filtri selezionati.
+                  Nessun elemento corrisponde ai filtri selezionati.
                 </div>
               ) : (
                 <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
                   <div className="divide-y divide-slate-100 dark:divide-slate-800">
                     {filteredItems.map((item) => {
-                      const tpl = templateMap.get(item.templateId);
+                      const isProject = item.recordKind === 'project';
+                      const tpl = isProject ? PROJECT_TEMPLATE : templateMap.get(item.templateId);
                       const stageCount = tpl ? tpl.stages.length : Math.max(item.stageIndex + 1, 5);
                       const stColor = LIFECYCLE_COLOR_STYLES[item.stageColor];
                       const prio = LIFECYCLE_PRIORITY_META[item.priority];
                       const isSelected = selectedCaseId === item.id;
                       const replyCue = renderReplyIndicator(item);
+                      const firstThreadId = isProject
+                        ? item.linkedThreadIds[0] ||
+                          (item.gmailThreadId && !item.gmailThreadId.startsWith('none_')
+                            ? item.gmailThreadId
+                            : '')
+                        : item.gmailThreadId;
                       return (
                         <div
                           key={item.id}
@@ -1169,14 +1320,20 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                                 className={`h-2 w-2 shrink-0 rounded-full ${prio.dot}`}
                                 title={`Priorità ${prio.label}`}
                               />
+                              {isProject && (
+                                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                                  <FolderKanban className="h-2.5 w-2.5" />
+                                  Progetto
+                                </span>
+                              )}
                               <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                                 {item.subject}
                               </p>
                             </div>
                             <p className="mt-0.5 truncate pl-4 text-[11px] text-slate-500 dark:text-slate-400">
-                              {item.counterpartyName || item.counterpartyEmail}
+                              {item.counterpartyName || item.counterpartyEmail || 'Nessun referente'}
                               <span className="mx-1.5 text-slate-300 dark:text-slate-700">·</span>
-                              <span>{tpl?.name || item.templateName}</span>
+                              <span>{isProject ? `${item.linkedThreadIds.length} email collegate` : tpl?.name || item.templateName}</span>
                               {item.projectRef && (
                                 <>
                                   <span className="mx-1.5 text-slate-300 dark:text-slate-700">·</span>
@@ -1196,46 +1353,62 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                             </p>
                           </div>
 
-                          {/* Compact segmented lifecycle progress bar */}
-                          <div className="flex w-full shrink-0 flex-col gap-1 sm:w-48">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className={`truncate font-semibold ${stColor.softText}`}>
-                                {item.stageLabel}
-                              </span>
-                              <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                                {Math.min(item.stageIndex + 1, stageCount)}/{stageCount}
+                          {/* Status pill for Progetto OR segmented lifecycle progress bar */}
+                          {isProject ? (
+                            <div className="flex w-full shrink-0 items-center gap-2 sm:w-48">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                  item.isClosed
+                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                    : 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                                }`}
+                              >
+                                {item.isClosed ? 'Chiuso' : 'Aperto'}
                               </span>
                             </div>
-                            <div className="flex gap-1">
-                              {Array.from({ length: stageCount }).map((_, idx) => (
-                                <span
-                                  key={idx}
-                                  className={`h-1.5 flex-1 rounded-xs ${
-                                    idx <= item.stageIndex
-                                      ? stColor.bar
-                                      : 'bg-slate-200 dark:bg-slate-700'
-                                  }`}
-                                />
-                              ))}
+                          ) : (
+                            <div className="flex w-full shrink-0 flex-col gap-1 sm:w-48">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className={`truncate font-semibold ${stColor.softText}`}>
+                                  {item.stageLabel}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                                  {Math.min(item.stageIndex + 1, stageCount)}/{stageCount}
+                                </span>
+                              </div>
+                              <div className="flex gap-1">
+                                {Array.from({ length: stageCount }).map((_, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={`h-1.5 flex-1 rounded-xs ${
+                                      idx <= item.stageIndex
+                                        ? stColor.bar
+                                        : 'bg-slate-200 dark:bg-slate-700'
+                                    }`}
+                                  />
+                                ))}
+                              </div>
                             </div>
-                          </div>
+                          )}
 
                           <div className="flex shrink-0 items-center justify-between gap-3 sm:w-44 sm:justify-end">
-                            <div>{replyCue}</div>
+                            <div>{!isProject && replyCue}</div>
                             <span className="font-mono text-[11px] text-slate-400 tabular-nums">
                               {formatDaysInStage(item.stageEnteredAtMs)}
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onOpenThreadInMail(item.gmailThreadId);
-                              }}
-                              title="Apri conversazione in Mail"
-                              className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-[#0F6CBD] dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
-                            >
-                              <Mail className="h-3.5 w-3.5" />
-                            </button>
+                            {firstThreadId && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenThreadInMail(firstThreadId);
+                                }}
+                                title="Apri conversazione in Mail"
+                                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-[#0F6CBD] dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                              >
+                                <Mail className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -1247,8 +1420,24 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
           )}
         </div>
 
-        {/* Slide-Over Detail Drawer */}
-        {selectedCase && selectedCaseTemplate && (
+        {/* Slide-Over Detail Drawer (Project Workspace OR Email Lifecycle) */}
+        {selectedCase && selectedCase.recordKind === 'project' ? (
+          <ProjectDetailDrawer
+            project={selectedCase}
+            token={token}
+            userEmail={userEmail}
+            isMobile={isMobile}
+            contacts={contacts}
+            onClose={() => setSelectedCaseId(null)}
+            onOpenThreadInMail={onOpenThreadInMail}
+            onComposeReply={onComposeReply}
+            onOpenQuickEditDoc={(link) => setQuickEditDoc(link)}
+            onAuthExpired={onAuthExpired}
+            onNotify={onNotify}
+          />
+        ) : (
+          selectedCase &&
+          selectedCaseTemplate && (
           <aside
             aria-label="Dettaglio Email Lifecycle"
             className={`${
@@ -1789,8 +1978,35 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
               </div>
             </div>
           </aside>
+          )
         )}
       </div>
+
+      {/* Standalone New Project Modal */}
+      <LifecycleStartModal
+        open={createProjectOpen}
+        thread={null}
+        token={token}
+        userEmail={userEmail}
+        templates={templates}
+        contacts={contacts}
+        initialMode="project"
+        onClose={() => setCreateProjectOpen(false)}
+        onCreated={(caseId) => {
+          setCreateProjectOpen(false);
+          setSelectedTemplateId('project');
+          setSelectedCaseId(caseId);
+          onNotify('Progetto creato (stato: Aperto).', 'success');
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* In-Place Workspace Quick Edit Drawer for Project Docs/Sheets/Slides */}
+      <WorkspaceQuickEditDrawer
+        token={token}
+        link={quickEditDoc}
+        onClose={() => setQuickEditDoc(null)}
+      />
 
       {/* Closure Outcome Dialog */}
       {pendingClose && (
