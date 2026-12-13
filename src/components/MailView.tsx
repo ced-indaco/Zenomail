@@ -10553,6 +10553,8 @@ export const MailView: React.FC<MailViewProps> = ({
         token={token}
         link={quickEditWorkspaceLink}
         onClose={() => setQuickEditWorkspaceLink(null)}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
       />
     </div>
   );

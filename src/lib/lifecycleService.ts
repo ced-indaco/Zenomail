@@ -3,7 +3,6 @@ import {
   doc,
   getDoc,
   getDocs,
-  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -21,7 +20,6 @@ import {
   commitRestWrites,
   getDocumentRest,
   REST_SERVER_TIMESTAMP,
-  restIncrement,
   runQueryRest,
   type RestWriteOp,
 } from './firestoreRest';
@@ -816,6 +814,10 @@ function toNonNegInt(val: unknown, fallback = 0): number {
     return Math.max(0, Math.round(val));
   }
   return Math.max(0, Math.round(fallback));
+}
+
+function nextLifecycleHistoryCount(current: unknown): number {
+  return Math.min(2000, toNonNegInt(current, 0) + 1);
 }
 
 function sanitizeDocId(raw: string, prefix: string): string {
@@ -1615,6 +1617,7 @@ export async function transitionLifecycleStage(params: {
       fromStageLabel: clampText(params.item.stageLabel, 40),
       toStageLabel: safeStageLabel,
     };
+    const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
     const updateFields = {
       stageId: safeStageId,
       stageLabel: safeStageLabel,
@@ -1625,13 +1628,13 @@ export async function transitionLifecycleStage(params: {
       monitorsReply: false,
       replyStatus: 'none' as const,
       stageEnteredAtMs: nowMs,
+      historyCount: nextHistoryCount,
     };
     await commitBatchWithFallback(
       () => {
         const batch = writeBatch(db);
         batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
           ...updateFields,
-          historyCount: increment(1),
           updatedAt: serverTimestamp(),
         });
         batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -1646,7 +1649,6 @@ export async function transitionLifecycleStage(params: {
           path: docPath,
           data: {
             ...updateFields,
-            historyCount: restIncrement(1),
             updatedAt: REST_SERVER_TIMESTAMP,
           },
         },
@@ -1689,6 +1691,7 @@ export async function transitionLifecycleStage(params: {
       fromStageLabel: clampText(params.item.stageLabel, 40),
       toStageLabel: safeStageLabel,
     };
+    const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
     const updateFields = {
       stageId: safeStageId,
       stageLabel: safeStageLabel,
@@ -1700,13 +1703,13 @@ export async function transitionLifecycleStage(params: {
       replyStatus,
       stageEnteredAtMs: nowMs,
       dueAtMs: nextDue,
+      historyCount: nextHistoryCount,
     };
     await commitBatchWithFallback(
       () => {
         const batch = writeBatch(db);
         batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
           ...updateFields,
-          historyCount: increment(1),
           updatedAt: serverTimestamp(),
         });
         batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -1721,7 +1724,6 @@ export async function transitionLifecycleStage(params: {
           path: docPath,
           data: {
             ...updateFields,
-            historyCount: restIncrement(1),
             updatedAt: REST_SERVER_TIMESTAMP,
           },
         },
@@ -1776,6 +1778,7 @@ export async function transitionLifecycleStage(params: {
     toStageLabel: safeStageLabel,
   };
 
+  const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
   const updateFields = {
     templateId: clampText(params.template.id, 128, 'offerta'),
     templateName: clampText(params.template.name, 80, 'Ciclo'),
@@ -1789,6 +1792,7 @@ export async function transitionLifecycleStage(params: {
     stageEnteredAtMs: nowMs,
     lastOutboundAtMs,
     lastInboundAtMs: params.item.lastInboundAtMs,
+    historyCount: nextHistoryCount,
   };
 
   await commitBatchWithFallback(
@@ -1796,7 +1800,6 @@ export async function transitionLifecycleStage(params: {
       const batch = writeBatch(db);
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
         ...updateFields,
-        historyCount: increment(1),
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -1811,7 +1814,6 @@ export async function transitionLifecycleStage(params: {
         path: docPath,
         data: {
           ...updateFields,
-          historyCount: restIncrement(1),
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -1950,11 +1952,13 @@ export async function addLifecycleTimelineNote(
     toStageLabel: clampText(item.stageLabel, 40),
   };
 
+  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
+
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        historyCount: increment(1),
+        historyCount: nextHistoryCount,
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -1968,7 +1972,7 @@ export async function addLifecycleTimelineNote(
         type: 'update',
         path: docPath,
         data: {
-          historyCount: restIncrement(1),
+          historyCount: nextHistoryCount,
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -1998,6 +2002,7 @@ export async function linkLifecycleTask(
   const eventId = makeEventId('tk');
   const linkedTaskId = task ? clampText(task.id, 128) : '';
   const linkedTaskTitle = task ? clampText(task.title, 200) : '';
+  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
   const ev = task
     ? {
         id: eventId,
@@ -2017,7 +2022,7 @@ export async function linkLifecycleTask(
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
         linkedTaskId,
         linkedTaskTitle,
-        ...(ev ? { historyCount: increment(1) } : {}),
+        ...(ev ? { historyCount: nextHistoryCount } : {}),
         updatedAt: serverTimestamp(),
       });
       if (ev) {
@@ -2035,7 +2040,7 @@ export async function linkLifecycleTask(
         data: {
           linkedTaskId,
           linkedTaskTitle,
-          ...(ev ? { historyCount: restIncrement(1) } : {}),
+          ...(ev ? { historyCount: nextHistoryCount } : {}),
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -2069,7 +2074,11 @@ export async function linkLifecycleDriveFile(
   const eventId = makeEventId('dr');
   const driveFileId = file ? clampText(file.id, 128) : '';
   const driveFileName = file ? clampText(file.name, 200) : '';
-  const driveFileUrl = file ? clampText(file.webViewLink || '', 512) : '';
+  const driveFileUrl = file
+    ? sanitizeHttpsUrl(file.webViewLink) ||
+      (driveFileId ? `https://drive.google.com/file/d/${encodeURIComponent(driveFileId)}/view` : '')
+    : '';
+  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
   const ev = file
     ? {
         id: eventId,
@@ -2090,7 +2099,7 @@ export async function linkLifecycleDriveFile(
         driveFileId,
         driveFileName,
         driveFileUrl,
-        ...(ev ? { historyCount: increment(1) } : {}),
+        ...(ev ? { historyCount: nextHistoryCount } : {}),
         updatedAt: serverTimestamp(),
       });
       if (ev) {
@@ -2109,7 +2118,7 @@ export async function linkLifecycleDriveFile(
           driveFileId,
           driveFileName,
           driveFileUrl,
-          ...(ev ? { historyCount: restIncrement(1) } : {}),
+          ...(ev ? { historyCount: nextHistoryCount } : {}),
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -2177,12 +2186,14 @@ export async function recordLifecycleOutboundReply(params: {
     toStageLabel: updateFields.stageLabel,
   };
 
+  const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
+
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
         ...updateFields,
-        historyCount: increment(1),
+        historyCount: nextHistoryCount,
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -2197,7 +2208,7 @@ export async function recordLifecycleOutboundReply(params: {
         path: docPath,
         data: {
           ...updateFields,
-          historyCount: restIncrement(1),
+          historyCount: nextHistoryCount,
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -2246,6 +2257,7 @@ export async function syncLifecyclesWithGmail(
         const repliedAtMs = toNonNegInt(replyInfo.repliedAt ?? nowMs, nowMs);
         const eventId = makeEventId('rep');
         const snippet = clampText(thread.snippet || thread.lastMessage?.snippet || item.snippet, 300);
+        const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
         const ev = {
           id: eventId,
           caseId: safeCaseId,
@@ -2263,7 +2275,7 @@ export async function syncLifecyclesWithGmail(
               replyStatus: 'replied',
               lastInboundAtMs: repliedAtMs,
               snippet,
-              historyCount: increment(1),
+              historyCount: nextHistoryCount,
               updatedAt: serverTimestamp(),
             });
             batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -2280,7 +2292,7 @@ export async function syncLifecyclesWithGmail(
                 replyStatus: 'replied',
                 lastInboundAtMs: repliedAtMs,
                 snippet,
-                historyCount: restIncrement(1),
+                historyCount: nextHistoryCount,
                 updatedAt: REST_SERVER_TIMESTAMP,
               },
             },
@@ -3358,6 +3370,8 @@ export async function toggleProjectStatus(params: {
   const nowMs = Date.now();
   const noteText = clampText(params.note || '', 1000);
 
+  const nextHistoryCount = nextLifecycleHistoryCount(params.project.historyCount);
+
   if (params.nextClosed && !params.project.isClosed) {
     const cleanOutcome = clampText(params.outcome || 'Completato', 60);
     const updateFields = {
@@ -3370,6 +3384,7 @@ export async function toggleProjectStatus(params: {
       monitorsReply: false,
       replyStatus: 'none' as const,
       stageEnteredAtMs: nowMs,
+      historyCount: nextHistoryCount,
     };
     const ev = {
       id: eventId,
@@ -3386,7 +3401,6 @@ export async function toggleProjectStatus(params: {
         const batch = writeBatch(db);
         batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
           ...updateFields,
-          historyCount: increment(1),
           updatedAt: serverTimestamp(),
         });
         batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -3401,7 +3415,6 @@ export async function toggleProjectStatus(params: {
           path: docPath,
           data: {
             ...updateFields,
-            historyCount: restIncrement(1),
             updatedAt: REST_SERVER_TIMESTAMP,
           },
         },
@@ -3428,6 +3441,7 @@ export async function toggleProjectStatus(params: {
       replyStatus: 'none' as const,
       stageEnteredAtMs: nowMs,
       dueAtMs: params.project.dueAtMs,
+      historyCount: nextHistoryCount,
     };
     const ev = {
       id: eventId,
@@ -3444,7 +3458,6 @@ export async function toggleProjectStatus(params: {
         const batch = writeBatch(db);
         batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
           ...updateFields,
-          historyCount: increment(1),
           updatedAt: serverTimestamp(),
         });
         batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -3459,7 +3472,6 @@ export async function toggleProjectStatus(params: {
           path: docPath,
           data: {
             ...updateFields,
-            historyCount: restIncrement(1),
             updatedAt: REST_SERVER_TIMESTAMP,
           },
         },
@@ -3643,13 +3655,15 @@ export async function addThreadToProject(params: {
     300
   );
 
+  const nextHistoryCount = nextLifecycleHistoryCount(params.project.historyCount);
+
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
         linkedThreadIds: nextThreadIds,
         snippet: nextSnippet,
-        historyCount: increment(1),
+        historyCount: nextHistoryCount,
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -3672,7 +3686,7 @@ export async function addThreadToProject(params: {
         data: {
           linkedThreadIds: nextThreadIds,
           snippet: nextSnippet,
-          historyCount: restIncrement(1),
+          historyCount: nextHistoryCount,
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -3723,6 +3737,7 @@ export async function removeThreadFromProject(
   );
   const nextThreadIds = (project.linkedThreadIds || []).filter((id) => id !== gmailThreadId);
   const eventId = makeEventId('nt');
+  const nextHistoryCount = nextLifecycleHistoryCount(project.historyCount);
   const ev = {
     id: eventId,
     caseId: safeCaseId,
@@ -3739,7 +3754,7 @@ export async function removeThreadFromProject(
       const batch = writeBatch(db);
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
         linkedThreadIds: nextThreadIds,
-        historyCount: increment(1),
+        historyCount: nextHistoryCount,
         updatedAt: serverTimestamp(),
       });
       batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', targetItemId));
@@ -3755,7 +3770,7 @@ export async function removeThreadFromProject(
         path: docPath,
         data: {
           linkedThreadIds: nextThreadIds,
-          historyCount: restIncrement(1),
+          historyCount: nextHistoryCount,
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
@@ -3847,6 +3862,7 @@ export async function addProjectItem(
     note: 'note',
   };
   const eventId = makeEventId('pi');
+  const nextHistoryCount = nextLifecycleHistoryCount(project.historyCount);
   const ev = {
     id: eventId,
     caseId: safeCaseId,
@@ -3867,7 +3883,7 @@ export async function addProjectItem(
         updatedAt: serverTimestamp(),
       });
       batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        historyCount: increment(1),
+        historyCount: nextHistoryCount,
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
@@ -3891,7 +3907,7 @@ export async function addProjectItem(
         type: 'update',
         path: docPath,
         data: {
-          historyCount: restIncrement(1),
+          historyCount: nextHistoryCount,
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   FileSpreadsheet,
@@ -14,15 +14,23 @@ import { getDriveFileTitle } from '../lib/workspaceApis';
 import {
   buildWorkspaceEmbedUrl,
   buildWorkspaceExternalUrl,
+  isMicrosoftEdgeBrowser,
   WORKSPACE_EMBED_META,
   type WorkspaceDocLink,
   type WorkspaceEmbedKind,
 } from '../lib/workspaceLinks';
+import {
+  NativeDocEditor,
+  NativePresentationPreview,
+  NativeSheetEditor,
+} from './WorkspaceNativeEditors';
 
 interface WorkspaceQuickEditDrawerProps {
   token: string;
   link: WorkspaceDocLink | null;
   onClose: () => void;
+  onAuthExpired?: () => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 const resolvedTitleCache = new Map<string, string>();
@@ -37,17 +45,48 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
   token,
   link,
   onClose,
+  onAuthExpired,
+  onNotify,
 }) => {
-  const [embedMode, setEmbedMode] = useState<'compact' | 'full'>('compact');
+  const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
+  const [embedMode, setEmbedMode] = useState<'native' | 'compact' | 'full'>(() =>
+    isMicrosoftEdgeBrowser() ? 'native' : 'compact'
+  );
   const [expanded, setExpanded] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoading, setIframeLoading] = useState(true);
   const [resolvedTitle, setResolvedTitle] = useState<string>('');
+  const [localBanner, setLocalBanner] = useState<{ msg: string; type: 'success' | 'error' } | null>(
+    null
+  );
+
+  const handleAuthExpired = useCallback(() => {
+    if (onAuthExpired) {
+      onAuthExpired();
+    } else {
+      setLocalBanner({
+        msg: 'Sessione Google scaduta: esci e riaccedi con Google per continuare.',
+        type: 'error',
+      });
+    }
+  }, [onAuthExpired]);
+
+  const handleNotify = useCallback(
+    (msg: string, type: 'success' | 'error' = 'success') => {
+      if (onNotify) {
+        onNotify(msg, type);
+      } else {
+        setLocalBanner({ msg, type });
+      }
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
     if (!link) return;
     setIframeLoading(true);
     setReloadNonce(0);
+    setLocalBanner(null);
 
     const cached = resolvedTitleCache.get(link.fileId);
     if (cached) {
@@ -84,8 +123,9 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
 
   const meta = WORKSPACE_EMBED_META[link.kind];
   const displayTitle = resolvedTitle || link.label || meta.name;
-  const iframeSrc = buildWorkspaceEmbedUrl(link, embedMode);
   const externalUrl = buildWorkspaceExternalUrl(link);
+  const iframeSrc =
+    embedMode === 'native' ? 'about:blank' : buildWorkspaceEmbedUrl(link, embedMode);
 
   return (
     <div
@@ -116,13 +156,27 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
                 {displayTitle}
               </p>
               <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                {meta.name} · modifica rapida interna (salvataggio automatico su Drive)
+                {meta.name} ·{' '}
+                {embedMode === 'native'
+                  ? 'apertura interna via API Google Workspace'
+                  : 'modifica rapida interna (salvataggio automatico su Drive)'}
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
             <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setEmbedMode('native')}
+                className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                  embedMode === 'native'
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                Editor Zeno
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -160,7 +214,7 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
             <button
               type="button"
               onClick={() => {
-                setIframeLoading(true);
+                if (embedMode !== 'native') setIframeLoading(true);
                 setReloadNonce((n) => n + 1);
               }}
               title="Ricarica documento"
@@ -204,26 +258,107 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
           </div>
         </div>
 
-        <div className="relative flex-1 bg-white">
-          {iframeLoading && (
-            <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-slate-600 dark:bg-slate-900/90 dark:text-slate-300">
-              <Loader2 className="h-6 w-6 animate-spin text-[#0F6CBD]" />
-              <span className="text-xs font-medium">Caricamento {meta.name}…</span>
-            </div>
+        {localBanner && (
+          <div
+            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3.5 py-2 text-xs ${
+              localBanner.type === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200'
+            }`}
+          >
+            <span>{localBanner.msg}</span>
+            <button
+              type="button"
+              onClick={() => setLocalBanner(null)}
+              className="rounded p-0.5 hover:bg-black/5"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="relative flex min-h-0 flex-1 flex-col bg-white dark:bg-slate-950">
+          {embedMode === 'native' ? (
+            link.kind === 'spreadsheets' ? (
+              <NativeSheetEditor
+                token={token}
+                spreadsheetId={link.fileId}
+                spreadsheetTitle={displayTitle}
+                initialGid={link.gid}
+                externalUrl={externalUrl}
+                refreshNonce={reloadNonce}
+                isEdgeNotice={isEdge}
+                onSwitchToGoogleIframe={() => {
+                  setIframeLoading(true);
+                  setEmbedMode('compact');
+                }}
+                onTitleResolved={(t) => {
+                  resolvedTitleCache.set(link.fileId, t);
+                  setResolvedTitle(t);
+                }}
+                onAuthExpired={handleAuthExpired}
+                onNotify={handleNotify}
+              />
+            ) : link.kind === 'document' ? (
+              <NativeDocEditor
+                token={token}
+                documentId={link.fileId}
+                documentTitle={displayTitle}
+                externalUrl={externalUrl}
+                refreshNonce={reloadNonce}
+                isEdgeNotice={isEdge}
+                onSwitchToGoogleIframe={() => {
+                  setIframeLoading(true);
+                  setEmbedMode('compact');
+                }}
+                onTitleResolved={(t) => {
+                  resolvedTitleCache.set(link.fileId, t);
+                  setResolvedTitle(t);
+                }}
+                onAuthExpired={handleAuthExpired}
+                onNotify={handleNotify}
+              />
+            ) : (
+              <NativePresentationPreview
+                token={token}
+                fileId={link.fileId}
+                title={displayTitle}
+                externalUrl={externalUrl}
+                refreshNonce={reloadNonce}
+                isEdgeNotice={isEdge}
+                onSwitchToGoogleIframe={() => {
+                  setIframeLoading(true);
+                  setEmbedMode('compact');
+                }}
+                onAuthExpired={handleAuthExpired}
+              />
+            )
+          ) : (
+            <>
+              {iframeLoading && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-slate-600 dark:bg-slate-900/90 dark:text-slate-300">
+                  <Loader2 className="h-6 w-6 animate-spin text-[#0F6CBD]" />
+                  <span className="text-xs font-medium">Caricamento {meta.name}…</span>
+                </div>
+              )}
+              <iframe
+                key={`${link.key}-${embedMode}-${reloadNonce}`}
+                src={iframeSrc}
+                title={displayTitle}
+                onLoad={() => setIframeLoading(false)}
+                className="h-full w-full border-0"
+                allow="clipboard-read; clipboard-write"
+                referrerPolicy="strict-origin-when-cross-origin"
+              />
+            </>
           )}
-          <iframe
-            key={`${link.key}-${embedMode}-${reloadNonce}`}
-            src={iframeSrc}
-            title={displayTitle}
-            onLoad={() => setIframeLoading(false)}
-            className="h-full w-full border-0"
-            allow="clipboard-read; clipboard-write"
-          />
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3.5 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
           <span className="truncate">
-            Se il browser blocca l’editor incorporato o richiede l’accesso Google, usa «Apri in Google».
+            {embedMode === 'native'
+              ? 'Editor Zeno attivo — se preferisci tutte le funzioni Google usa «Apri in Google».'
+              : 'Se l’iframe Google mostra errore 400 (tipico su Edge), seleziona «Editor Zeno» o «Apri in Google».'}
           </span>
           <span className="shrink-0 font-mono text-[10px] opacity-75">ESC per chiudere</span>
         </div>

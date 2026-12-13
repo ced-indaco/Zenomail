@@ -2006,6 +2006,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         token={token}
         link={quickEditDoc}
         onClose={() => setQuickEditDoc(null)}
+        onNotify={onNotify}
       />
 
       {/* Closure Outcome Dialog */}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   FileSpreadsheet,
@@ -20,8 +20,10 @@ import {
   listGoogleSpreadsheets,
   WorkspaceContact,
 } from '../lib/workspaceApis';
+import { isMicrosoftEdgeBrowser } from '../lib/workspaceLinks';
 import { DriveShareModal } from './DriveShareModal';
 import { MailMergeModal } from './MailMergeModal';
+import { NativeSheetEditor } from './WorkspaceNativeEditors';
 
 interface SheetsViewProps {
   token: string;
@@ -49,10 +51,13 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
 
+  const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
   const [localSearch, setLocalSearch] = useState('');
   const [selectedSheet, setSelectedSheet] = useState<GoogleSpreadsheetSummary | null>(null);
   const [sheetTabNames, setSheetTabNames] = useState<string[]>([]);
-  const [iframeMode, setIframeMode] = useState<'full' | 'compact'>('full');
+  const [iframeMode, setIframeMode] = useState<'native' | 'full' | 'compact'>(() =>
+    isMicrosoftEdgeBrowser() ? 'native' : 'full'
+  );
   const [iframeTick, setIframeTick] = useState(0);
 
   const [showCreateBox, setShowCreateBox] = useState(false);
@@ -204,6 +209,17 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
           {selectedSheet && (
             <>
               <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIframeMode('native')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    iframeMode === 'native'
+                      ? 'bg-white text-emerald-700 shadow-sm dark:bg-slate-900 dark:text-emerald-400'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  Editor Zeno
+                </button>
                 <button
                   type="button"
                   onClick={() => setIframeMode('full')}
@@ -441,14 +457,36 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
                 Crea il primo foglio
               </button>
             </div>
+          ) : iframeMode === 'native' ? (
+            <NativeSheetEditor
+              token={token}
+              spreadsheetId={selectedSheet.id}
+              spreadsheetTitle={selectedSheet.name}
+              externalUrl={directGoogleUrl}
+              refreshNonce={iframeTick}
+              isEdgeNotice={isEdge}
+              onSwitchToGoogleIframe={() => setIframeMode('full')}
+              onAuthExpired={onAuthExpired}
+              onNotify={onNotify}
+            />
           ) : (
             <>
-              <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
                 <span>
                   Editor ufficiale Google Sheets attivo — il salvataggio è automatico su Google Drive.
                 </span>
-                <span>
-                  Se il browser blocca i cookie Google di terze parti nell’iframe, usa{' '}
+                <span className="flex items-center gap-2">
+                  <span>
+                    Se l’iframe mostra errore 400 (tipico su Edge), passa a
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIframeMode('native')}
+                    className="font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    Editor Zeno
+                  </button>
+                  <span>oppure</span>
                   <a
                     href={directGoogleUrl}
                     target="_blank"
@@ -466,6 +504,7 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
                 title={selectedSheet.name}
                 className="h-full w-full flex-1 border-0 bg-white"
                 allow="clipboard-read; clipboard-write"
+                referrerPolicy="strict-origin-when-cross-origin"
               />
             </>
           )}

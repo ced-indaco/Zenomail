@@ -108,17 +108,25 @@ function buildWorkspaceExternalUrlParts(
   return gid && GID_RE.test(gid) ? `${base}#gid=${encodeURIComponent(gid)}` : base;
 }
 
+export function isMicrosoftEdgeBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /\bEdg(?:A|iOS)?\//i.test(navigator.userAgent || '');
+}
+
 export function buildWorkspaceEmbedUrl(
   link: WorkspaceDocLink,
-  mode: 'compact' | 'full' = 'compact'
+  mode: 'compact' | 'full' | 'preview' = 'compact'
 ): string {
   if (!FILE_ID_RE.test(link.fileId)) return 'about:blank';
-  const base = `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/edit`;
-  const query = mode === 'compact' ? '?embedded=true&rm=minimal' : '?embedded=true';
   const gidSuffix =
     link.kind === 'spreadsheets' && link.gid && GID_RE.test(link.gid)
       ? `#gid=${encodeURIComponent(link.gid)}`
       : '';
+  if (mode === 'preview') {
+    return `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/preview${gidSuffix}`;
+  }
+  const base = `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/edit`;
+  const query = mode === 'compact' ? '?embedded=true&rm=minimal' : '?embedded=true';
   return `${base}${query}${gidSuffix}`;
 }
 

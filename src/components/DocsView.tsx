@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   FileText,
@@ -19,7 +19,9 @@ import {
   listGoogleDocs,
   WorkspaceContact,
 } from '../lib/workspaceApis';
+import { isMicrosoftEdgeBrowser } from '../lib/workspaceLinks';
 import { DriveShareModal } from './DriveShareModal';
+import { NativeDocEditor } from './WorkspaceNativeEditors';
 
 interface DocsViewProps {
   token: string;
@@ -43,10 +45,13 @@ export const DocsView: React.FC<DocsViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
 
+  const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
   const [localSearch, setLocalSearch] = useState('');
   const [selectedDoc, setSelectedDoc] = useState<GoogleDocSummary | null>(null);
   const [docMetaTitle, setDocMetaTitle] = useState<string | null>(null);
-  const [iframeMode, setIframeMode] = useState<'full' | 'compact'>('full');
+  const [iframeMode, setIframeMode] = useState<'native' | 'full' | 'compact'>(() =>
+    isMicrosoftEdgeBrowser() ? 'native' : 'full'
+  );
   const [iframeTick, setIframeTick] = useState(0);
 
   const [showCreateBox, setShowCreateBox] = useState(false);
@@ -187,6 +192,17 @@ export const DocsView: React.FC<DocsViewProps> = ({
           {selectedDoc && (
             <>
               <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIframeMode('native')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    iframeMode === 'native'
+                      ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  Editor Zeno
+                </button>
                 <button
                   type="button"
                   onClick={() => setIframeMode('full')}
@@ -419,14 +435,37 @@ export const DocsView: React.FC<DocsViewProps> = ({
                 Crea il primo documento
               </button>
             </div>
+          ) : iframeMode === 'native' ? (
+            <NativeDocEditor
+              token={token}
+              documentId={selectedDoc.id}
+              documentTitle={docMetaTitle || selectedDoc.name}
+              externalUrl={directGoogleUrl}
+              refreshNonce={iframeTick}
+              isEdgeNotice={isEdge}
+              onSwitchToGoogleIframe={() => setIframeMode('full')}
+              onTitleResolved={(t) => setDocMetaTitle(t)}
+              onAuthExpired={onAuthExpired}
+              onNotify={onNotify}
+            />
           ) : (
             <>
-              <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
                 <span>
                   Editor ufficiale Google Docs attivo — il salvataggio è automatico su Google Drive.
                 </span>
-                <span>
-                  Se il browser blocca i cookie Google di terze parti nell’iframe, usa{' '}
+                <span className="flex items-center gap-2">
+                  <span>
+                    Se l’iframe mostra errore 400 (tipico su Edge), passa a
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIframeMode('native')}
+                    className="font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                  >
+                    Editor Zeno
+                  </button>
+                  <span>oppure</span>
                   <a
                     href={directGoogleUrl}
                     target="_blank"
@@ -444,6 +483,7 @@ export const DocsView: React.FC<DocsViewProps> = ({
                 title={selectedDoc.name}
                 className="h-full w-full flex-1 border-0 bg-white"
                 allow="clipboard-read; clipboard-write"
+                referrerPolicy="strict-origin-when-cross-origin"
               />
             </>
           )}

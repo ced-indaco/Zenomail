@@ -1954,25 +1954,38 @@ export async function createGoogleSpreadsheet(
 export async function getGoogleSpreadsheetMetadata(
   token: string,
   spreadsheetId: string
-): Promise<{ id: string; title: string; spreadsheetUrl: string; sheetTitles: string[] }> {
+): Promise<{
+  id: string;
+  title: string;
+  spreadsheetUrl: string;
+  sheetTitles: string[];
+  sheets: Array<{ sheetId: number; title: string }>;
+}> {
   const res = await googleApiFetch<{
     spreadsheetId: string;
     properties?: { title?: string };
     spreadsheetUrl?: string;
-    sheets?: Array<{ properties?: { title?: string } }>;
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
   }>(
     token,
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
-    )}?fields=spreadsheetId,properties.title,spreadsheetUrl,sheets.properties.title`
+    )}?fields=spreadsheetId,properties.title,spreadsheetUrl,sheets.properties(sheetId,title)`
   );
+  const sheets = (res.sheets || [])
+    .map((s) => ({
+      sheetId: Number(s.properties?.sheetId ?? 0),
+      title: s.properties?.title || '',
+    }))
+    .filter((s) => Boolean(s.title));
   return {
     id: res.spreadsheetId,
     title: res.properties?.title || 'Foglio senza titolo',
     spreadsheetUrl:
       res.spreadsheetUrl ||
       `https://docs.google.com/spreadsheets/d/${encodeURIComponent(res.spreadsheetId)}/edit`,
-    sheetTitles: (res.sheets || []).map((s) => s.properties?.title || '').filter(Boolean),
+    sheetTitles: sheets.map((s) => s.title),
+    sheets,
   };
 }
 
@@ -2237,6 +2250,326 @@ export async function getGoogleDocMetadata(
     documentUrl: `https://docs.google.com/document/d/${encodeURIComponent(res.documentId)}/edit`,
     revisionId: res.revisionId,
   };
+}
+
+interface DocsParagraphElement {
+  textRun?: {
+    content?: string;
+    textStyle?: {
+      bold?: boolean;
+      italic?: boolean;
+      underline?: boolean;
+      strikethrough?: boolean;
+      link?: { url?: string };
+    };
+  };
+}
+
+interface DocsStructuralElement {
+  startIndex?: number;
+  endIndex?: number;
+  paragraph?: {
+    elements?: DocsParagraphElement[];
+    paragraphStyle?: { namedStyleType?: string };
+    bullet?: { listId?: string; nestingLevel?: number };
+  };
+  table?: {
+    tableRows?: Array<{
+      tableCells?: Array<{
+        content?: DocsStructuralElement[];
+      }>;
+    }>;
+  };
+  tableOfContents?: {
+    content?: DocsStructuralElement[];
+  };
+}
+
+interface DocsDocumentResponse {
+  documentId: string;
+  title?: string;
+  revisionId?: string;
+  body?: {
+    content?: DocsStructuralElement[];
+  };
+}
+
+export interface GoogleDocContent {
+  id: string;
+  title: string;
+  documentUrl: string;
+  revisionId?: string;
+  plainText: string;
+  semanticHtml: string;
+  endIndex: number;
+  hasRichElements: boolean;
+}
+
+function escapeDocHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeDocLinkUrl(raw?: string): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function renderParagraphToHtmlAndText(
+  paragraph: NonNullable<DocsStructuralElement['paragraph']>
+): { text: string; html: string; formatted: boolean } {
+  const elements = paragraph.elements || [];
+  let text = '';
+  let innerHtml = '';
+  let formatted = false;
+
+  for (const el of elements) {
+    const run = el.textRun;
+    if (!run?.content) continue;
+    text += run.content;
+    const rawVisible = run.content.replace(/\n$/, '');
+    if (!rawVisible) continue;
+    let piece = escapeDocHtml(rawVisible).replace(/\n/g, '<br/>');
+    const style = run.textStyle;
+    if (style?.bold) {
+      piece = `<strong>${piece}</strong>`;
+      formatted = true;
+    }
+    if (style?.italic) {
+      piece = `<em>${piece}</em>`;
+      formatted = true;
+    }
+    if (style?.underline) {
+      piece = `<u>${piece}</u>`;
+      formatted = true;
+    }
+    if (style?.strikethrough) {
+      piece = `<s>${piece}</s>`;
+      formatted = true;
+    }
+    const safeHref = sanitizeDocLinkUrl(style?.link?.url);
+    if (safeHref) {
+      piece = `<a href="${escapeDocHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${piece}</a>`;
+      formatted = true;
+    }
+    innerHtml += piece;
+  }
+
+  const named = paragraph.paragraphStyle?.namedStyleType || 'NORMAL_TEXT';
+  let tag = 'p';
+  if (named === 'TITLE') tag = 'h1';
+  else if (named === 'SUBTITLE') tag = 'p';
+  else if (named === 'HEADING_1') tag = 'h1';
+  else if (named === 'HEADING_2') tag = 'h2';
+  else if (named === 'HEADING_3') tag = 'h3';
+  else if (named === 'HEADING_4' || named === 'HEADING_5' || named === 'HEADING_6') tag = 'h4';
+
+  if (tag !== 'p' || paragraph.bullet) {
+    formatted = true;
+  }
+
+  if (!innerHtml) {
+    return { text, html: '<p><br/></p>', formatted };
+  }
+
+  if (paragraph.bullet) {
+    return { text, html: `<li>${innerHtml}</li>`, formatted: true };
+  }
+
+  return {
+    text,
+    html: `<${tag}>${innerHtml}</${tag}>`,
+    formatted,
+  };
+}
+
+function extractDocsBody(content: DocsStructuralElement[]): {
+  plainText: string;
+  semanticHtml: string;
+  endIndex: number;
+  hasRichElements: boolean;
+} {
+  let plainText = '';
+  const htmlParts: string[] = [];
+  let inList = false;
+  let endIndex = 1;
+  let hasRichElements = false;
+
+  const closeListIfOpen = () => {
+    if (inList) {
+      htmlParts.push('</ul>');
+      inList = false;
+    }
+  };
+
+  for (const el of content) {
+    if (typeof el.endIndex === 'number' && el.endIndex > endIndex) {
+      endIndex = el.endIndex;
+    }
+
+    if (el.paragraph) {
+      const { text, html, formatted } = renderParagraphToHtmlAndText(el.paragraph);
+      if (formatted) hasRichElements = true;
+      plainText += text;
+      if (el.paragraph.bullet) {
+        if (!inList) {
+          htmlParts.push('<ul>');
+          inList = true;
+        }
+        htmlParts.push(html);
+      } else {
+        closeListIfOpen();
+        htmlParts.push(html);
+      }
+      continue;
+    }
+
+    if (el.table) {
+      closeListIfOpen();
+      hasRichElements = true;
+      const rows = el.table.tableRows || [];
+      const rowHtml: string[] = [];
+      for (const row of rows) {
+        const cells = row.tableCells || [];
+        const cellTexts: string[] = [];
+        const cellHtmls: string[] = [];
+        for (const cell of cells) {
+          const nested = extractDocsBody(cell.content || []);
+          cellTexts.push(nested.plainText.replace(/\n+/g, ' ').trim());
+          cellHtmls.push(`<td>${nested.semanticHtml || '<p><br/></p>'}</td>`);
+        }
+        plainText += `${cellTexts.join('\t')}\n`;
+        rowHtml.push(`<tr>${cellHtmls.join('')}</tr>`);
+      }
+      htmlParts.push(`<table><tbody>${rowHtml.join('')}</tbody></table>`);
+      continue;
+    }
+
+    if (el.tableOfContents?.content) {
+      closeListIfOpen();
+      const toc = extractDocsBody(el.tableOfContents.content);
+      if (toc.plainText) plainText += toc.plainText;
+      if (toc.semanticHtml) htmlParts.push(toc.semanticHtml);
+    }
+  }
+
+  closeListIfOpen();
+
+  // Google Docs bodies always terminate with a mandatory trailing newline at endIndex - 1
+  const cleanPlainText = plainText.endsWith('\n') ? plainText.slice(0, -1) : plainText;
+  return {
+    plainText: cleanPlainText,
+    semanticHtml: htmlParts.join(''),
+    endIndex,
+    hasRichElements,
+  };
+}
+
+export async function getGoogleDocContent(
+  token: string,
+  documentId: string
+): Promise<GoogleDocContent> {
+  const res = await googleApiFetch<DocsDocumentResponse>(
+    token,
+    `https://docs.googleapis.com/v1/documents/${encodeURIComponent(documentId)}`
+  );
+  const extracted = extractDocsBody(res.body?.content || []);
+  return {
+    id: res.documentId,
+    title: res.title || 'Documento senza titolo',
+    documentUrl: `https://docs.google.com/document/d/${encodeURIComponent(res.documentId)}/edit`,
+    revisionId: res.revisionId,
+    plainText: extracted.plainText,
+    semanticHtml: extracted.semanticHtml,
+    endIndex: Math.max(1, extracted.endIndex),
+    hasRichElements: extracted.hasRichElements,
+  };
+}
+
+export async function updateGoogleDocPlainText(
+  token: string,
+  documentId: string,
+  nextText: string
+): Promise<void> {
+  const meta = await googleApiFetch<DocsDocumentResponse>(
+    token,
+    `https://docs.googleapis.com/v1/documents/${encodeURIComponent(
+      documentId
+    )}?fields=documentId,body.content(startIndex,endIndex)`
+  );
+  const content = meta.body?.content || [];
+  let docEndIndex = 1;
+  for (const item of content) {
+    if (typeof item.endIndex === 'number' && item.endIndex > docEndIndex) {
+      docEndIndex = item.endIndex;
+    }
+  }
+
+  const requests: Array<Record<string, unknown>> = [];
+  // Final character at (docEndIndex - 1) is the immutable trailing newline
+  if (docEndIndex > 2) {
+    requests.push({
+      deleteContentRange: {
+        range: {
+          startIndex: 1,
+          endIndex: docEndIndex - 1,
+        },
+      },
+    });
+  }
+
+  const normalized = nextText.replace(/\r\n/g, '\n');
+  if (normalized.length > 0) {
+    requests.push({
+      insertText: {
+        location: { index: 1 },
+        text: normalized,
+      },
+    });
+  }
+
+  if (requests.length === 0) return;
+
+  await googleApiFetch(
+    token,
+    `https://docs.googleapis.com/v1/documents/${encodeURIComponent(documentId)}:batchUpdate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ requests }),
+    }
+  );
+}
+
+export async function exportPresentationAsPdfBlob(
+  token: string,
+  fileId: string
+): Promise<Blob> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=application/pdf`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    throw new Error(`Impossibile esportare l’anteprima della presentazione (${res.status}).`);
+  }
+  return res.blob();
 }
 
 // ==========================================
