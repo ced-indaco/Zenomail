@@ -771,6 +771,113 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
 
 const SDK_WRITE_TIMEOUT_ERR = 'SDK_WRITE_TIMEOUT';
 
+const LIFECYCLE_REQUIRED_KEYS = [
+  'id',
+  'gmailThreadId',
+  'subject',
+  'counterpartyName',
+  'counterpartyEmail',
+  'snippet',
+  'templateId',
+  'templateName',
+  'stageId',
+  'stageLabel',
+  'stageIndex',
+  'stageColor',
+  'isClosed',
+  'outcome',
+  'priority',
+  'projectRef',
+  'estimatedValue',
+  'driveFileId',
+  'driveFileName',
+  'driveFileUrl',
+  'linkedTaskId',
+  'linkedTaskTitle',
+  'suggestedAction',
+  'notes',
+  'dueAtMs',
+  'monitorsReply',
+  'replyStatus',
+  'lastOutboundAtMs',
+  'lastInboundAtMs',
+  'stageEnteredAtMs',
+  'historyCount',
+  'ownerUid',
+  'ownerEmail',
+  'ownerEmailHash',
+  'createdAt',
+  'updatedAt',
+];
+
+const LIFECYCLE_ALLOWED_KEYS = new Set([
+  ...LIFECYCLE_REQUIRED_KEYS,
+  'recordKind',
+  'linkedThreadIds',
+]);
+
+async function diagnoseLifecyclePermissionError(
+  path: string,
+  restOps: RestWriteOp[],
+  restErrMsg?: string
+): Promise<string> {
+  try {
+    const parts = path.split('/').filter(Boolean);
+    const parentPath =
+      parts[0] === LIFECYCLES_COLLECTION && parts[1]
+        ? `${LIFECYCLES_COLLECTION}/${parts[1]}`
+        : path;
+    const opsSummary = restOps
+      .map((op) => {
+        const segs = op.path.split('/').filter(Boolean);
+        return `${op.type}:${segs.length >= 3 ? segs[segs.length - 2] : 'doc'}`;
+      })
+      .join(',');
+    const parentOp = restOps.find((op) => op.path === parentPath && op.type !== 'delete');
+    const sentKeys =
+      parentOp && 'data' in parentOp ? Object.keys(parentOp.data).join('+') : 'none';
+    const sentHc =
+      parentOp && 'data' in parentOp && typeof parentOp.data.historyCount === 'number'
+        ? parentOp.data.historyCount
+        : '?';
+
+    let restStatus = 'ok';
+    let docData: Record<string, unknown> | null = null;
+    try {
+      const res = await getDocumentRest(parentPath, 4000);
+      if (!res) {
+        restStatus = 'not_found';
+      } else {
+        docData = res.data;
+      }
+    } catch (e) {
+      restStatus = `err(${e instanceof Error ? e.message.slice(0, 60) : 'fail'})`;
+    }
+
+    const host = typeof window !== 'undefined' ? window.location.host : 'ssr';
+    if (!docData) {
+      return `diag[host=${host} parent=${restStatus} ops=${opsSummary} sent=${sentKeys} rest=${restErrMsg || 'n/a'}]`;
+    }
+
+    const missingKeys = LIFECYCLE_REQUIRED_KEYS.filter((k) => !(k in docData!));
+    const extraKeys = Object.keys(docData).filter((k) => !LIFECYCLE_ALLOWED_KEYS.has(k));
+    const badInts = ['stageIndex', 'dueAtMs', 'lastOutboundAtMs', 'lastInboundAtMs', 'stageEnteredAtMs', 'historyCount'].filter(
+      (k) => typeof docData![k] !== 'number' || !Number.isInteger(docData![k]) || (docData![k] as number) < 0
+    );
+    const uidMatch = String(docData.ownerUid || '') === String(auth.currentUser?.uid || '');
+    const emailMatch =
+      String(docData.ownerEmail || '').toLowerCase() ===
+      String(auth.currentUser?.email || '').trim().toLowerCase();
+    const isClosed = String(docData.isClosed);
+    const existingHc = typeof docData.historyCount === 'number' ? docData.historyCount : '?';
+    const recordKind = 'recordKind' in docData ? String(docData.recordKind) : 'missing';
+
+    return `diag[host=${host} uidMatch=${uidMatch} emailMatch=${emailMatch} closed=${isClosed} rk=${recordKind} hc=${existingHc}->${sentHc} miss=${missingKeys.join('+') || 'none'} extra=${extraKeys.join('+') || 'none'} badInt=${badInts.join('+') || 'none'} ops=${opsSummary} sent=${sentKeys} rest=${restErrMsg || 'n/a'}]`;
+  } catch {
+    return 'diag[unavailable]';
+  }
+}
+
 async function commitBatchWithFallback(
   buildBatch: () => WriteBatch,
   restOps: RestWriteOp[],
@@ -782,11 +889,30 @@ async function commitBatchWithFallback(
     try {
       await withTimeout(buildBatch().commit(), 7000, SDK_WRITE_TIMEOUT_ERR);
     } catch (sdkErr) {
-      if (sdkErr instanceof Error && sdkErr.message === SDK_WRITE_TIMEOUT_ERR) {
+      const sdkMsg = sdkErr instanceof Error ? sdkErr.message : String(sdkErr || '');
+      const isTimeout = sdkMsg === SDK_WRITE_TIMEOUT_ERR;
+      const isPermDenied =
+        sdkMsg.toLowerCase().includes('permission') ||
+        sdkMsg.toLowerCase().includes('insufficient');
+
+      if (isTimeout) {
         await commitRestWrites(restOps, 15000, timeoutMessage);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent(eventName));
         }
+      } else if (isPermDenied && path.startsWith(LIFECYCLES_COLLECTION)) {
+        let restErrMsg = '';
+        try {
+          await commitRestWrites(restOps, 10000, timeoutMessage);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(eventName));
+          }
+          return;
+        } catch (restErr) {
+          restErrMsg = restErr instanceof Error ? restErr.message.slice(0, 120) : 'rest_fail';
+        }
+        const diag = await diagnoseLifecyclePermissionError(path, restOps, restErrMsg);
+        throw new Error(`${sdkMsg} (${diag})`);
       } else {
         throw sdkErr;
       }
