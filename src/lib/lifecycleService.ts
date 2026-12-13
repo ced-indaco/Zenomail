@@ -881,9 +881,70 @@ function asProjectItemKind(raw: unknown): ProjectItemKind {
 }
 
 function sanitizeHttpsUrl(raw: string | undefined): string {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return '';
-  return /^https:\/\//i.test(trimmed) ? trimmed.slice(0, 512) : '';
+  const cleaned = (raw || '').replace(/[\r\n\t]+/g, '').trim();
+  if (!cleaned) return '';
+  if (!/^https:\/\//i.test(cleaned)) return '';
+  return `https://${cleaned.slice(8)}`.slice(0, 512);
+}
+
+async function readLiveLifecycleParent(
+  safeCaseId: string,
+  fallback: ZenoEmailLifecycle
+): Promise<{
+  historyCount: number;
+  isClosed: boolean;
+  linkedThreadIds: string[];
+  stageLabel: string;
+  snippet: string;
+  dueAtMs: number;
+  lastOutboundAtMs: number;
+  lastInboundAtMs: number;
+  stageEnteredAtMs: number;
+}> {
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  let raw: Record<string, unknown> | null = null;
+  try {
+    const rest = await getDocumentRest(docPath, 4500);
+    if (rest) raw = rest.data;
+  } catch {
+    try {
+      const snap = await withTimeout(
+        getDoc(doc(db, LIFECYCLES_COLLECTION, safeCaseId)),
+        3500,
+        'SDK_GET_TIMEOUT'
+      );
+      if (snap.exists()) {
+        raw = snap.data() as Record<string, unknown>;
+      }
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw) {
+    return {
+      historyCount: toNonNegInt(fallback.historyCount, 0),
+      isClosed: Boolean(fallback.isClosed),
+      linkedThreadIds: Array.isArray(fallback.linkedThreadIds) ? fallback.linkedThreadIds : [],
+      stageLabel: fallback.stageLabel || '',
+      snippet: fallback.snippet || '',
+      dueAtMs: toNonNegInt(fallback.dueAtMs, 0),
+      lastOutboundAtMs: toNonNegInt(fallback.lastOutboundAtMs, 0),
+      lastInboundAtMs: toNonNegInt(fallback.lastInboundAtMs, 0),
+      stageEnteredAtMs: toNonNegInt(fallback.stageEnteredAtMs, Date.now()),
+    };
+  }
+  const mapped = mapLifecycleDoc(safeCaseId, raw);
+  return {
+    historyCount: mapped.historyCount,
+    isClosed: mapped.isClosed,
+    linkedThreadIds: mapped.linkedThreadIds,
+    stageLabel: mapped.stageLabel,
+    snippet: mapped.snippet,
+    dueAtMs: mapped.dueAtMs,
+    lastOutboundAtMs: mapped.lastOutboundAtMs,
+    lastInboundAtMs: mapped.lastInboundAtMs,
+    stageEnteredAtMs: mapped.stageEnteredAtMs,
+  };
 }
 
 function requireVerifiedUser(): { uid: string; email: string } {
@@ -1601,8 +1662,15 @@ export async function transitionLifecycleStage(params: {
   const isSwitchingTemplate = params.template.id !== params.item.templateId;
   const noteText = clampText(params.note || '', 1000);
 
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.item);
+  const effectiveIsClosed = liveParent.isClosed;
+  const effectiveStageLabel = liveParent.stageLabel || params.item.stageLabel;
+  const effectiveDueAtMs = liveParent.dueAtMs;
+  const effectiveLastOutbound = liveParent.lastOutboundAtMs;
+  const effectiveLastInbound = liveParent.lastInboundAtMs;
+
   // Branch A: Close open lifecycle into terminal stage
-  if (!params.item.isClosed && target.isTerminal) {
+  if (!effectiveIsClosed && target.isTerminal) {
     const cleanOutcome = clampText(
       params.outcome || params.template.outcomeOptions[0] || 'Conclusa',
       60
@@ -1614,10 +1682,10 @@ export async function transitionLifecycleStage(params: {
       kind: 'closed' as const,
       title: clampText(`Pratica conclusa · Esito: ${cleanOutcome}`, 160),
       detail: noteText,
-      fromStageLabel: clampText(params.item.stageLabel, 40),
+      fromStageLabel: clampText(effectiveStageLabel, 40),
       toStageLabel: safeStageLabel,
     };
-    const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
+    const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
     const updateFields = {
       stageId: safeStageId,
       stageLabel: safeStageLabel,
@@ -1667,7 +1735,7 @@ export async function transitionLifecycleStage(params: {
   }
 
   // Branch B: Reopen closed lifecycle into a non-terminal stage
-  if (params.item.isClosed) {
+  if (effectiveIsClosed) {
     if (target.isTerminal) return;
     const monitorsReply = Boolean(target.monitorsReply);
     const nextDue =
@@ -1675,7 +1743,7 @@ export async function transitionLifecycleStage(params: {
         ? toNonNegInt(params.customDueAtMs, 0)
         : monitorsReply
         ? addBusinessDaysAtNine(params.template.defaultFollowUpDays || 3, nowMs)
-        : params.item.dueAtMs;
+        : effectiveDueAtMs;
     const replyStatus: LifecycleReplyStatus = monitorsReply
       ? nextDue > 0 && nextDue <= nowMs
         ? 'overdue'
@@ -1688,10 +1756,10 @@ export async function transitionLifecycleStage(params: {
       kind: 'reopened' as const,
       title: clampText(`Pratica riaperta in fase ${safeStageLabel}`, 160),
       detail: noteText,
-      fromStageLabel: clampText(params.item.stageLabel, 40),
+      fromStageLabel: clampText(effectiveStageLabel, 40),
       toStageLabel: safeStageLabel,
     };
-    const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
+    const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
     const updateFields = {
       stageId: safeStageId,
       stageLabel: safeStageLabel,
@@ -1749,21 +1817,21 @@ export async function transitionLifecycleStage(params: {
   const nextDue =
     params.customDueAtMs !== undefined
       ? toNonNegInt(params.customDueAtMs, 0)
-      : monitorsReply && params.item.dueAtMs <= nowMs
+      : monitorsReply && effectiveDueAtMs <= nowMs
       ? addBusinessDaysAtNine(params.template.defaultFollowUpDays || 3, nowMs)
-      : params.item.dueAtMs;
+      : effectiveDueAtMs;
   const replyStatus: LifecycleReplyStatus = monitorsReply
     ? nextDue > 0 && nextDue <= nowMs
       ? 'overdue'
       : 'waiting'
     : 'none';
   const lastOutboundAtMs = target.autoOnOutbound
-    ? Math.max(params.item.lastOutboundAtMs, nowMs)
-    : params.item.lastOutboundAtMs;
+    ? Math.max(effectiveLastOutbound, nowMs)
+    : effectiveLastOutbound;
 
   const evTitle = isSwitchingTemplate
     ? clampText(`Ciclo cambiato in "${params.template.name}" → ${safeStageLabel}`, 160)
-    : clampText(`Spostata da ${params.item.stageLabel} a ${safeStageLabel}`, 160);
+    : clampText(`Spostata da ${effectiveStageLabel} a ${safeStageLabel}`, 160);
   const ev = {
     id: eventId,
     caseId: safeCaseId,
@@ -1774,11 +1842,11 @@ export async function transitionLifecycleStage(params: {
       noteText || (monitorsReply ? 'Monitoraggio risposta cliente attivato.' : ''),
       1000
     ),
-    fromStageLabel: clampText(params.item.stageLabel, 40),
+    fromStageLabel: clampText(effectiveStageLabel, 40),
     toStageLabel: safeStageLabel,
   };
 
-  const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
   const updateFields = {
     templateId: clampText(params.template.id, 128, 'offerta'),
     templateName: clampText(params.template.name, 80, 'Ciclo'),
@@ -1791,7 +1859,7 @@ export async function transitionLifecycleStage(params: {
     dueAtMs: nextDue,
     stageEnteredAtMs: nowMs,
     lastOutboundAtMs,
-    lastInboundAtMs: params.item.lastInboundAtMs,
+    lastInboundAtMs: effectiveLastInbound,
     historyCount: nextHistoryCount,
   };
 
@@ -1940,6 +2008,10 @@ export async function addLifecycleTimelineNote(
   if (!cleanBody) return;
   const safeCaseId = sanitizeDocId(item.id, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, item);
+  if (liveParent.isClosed) {
+    throw new Error('Riapri la pratica per aggiungere una nota alla cronologia.');
+  }
   const eventId = makeEventId('nt');
   const ev = {
     id: eventId,
@@ -1949,10 +2021,10 @@ export async function addLifecycleTimelineNote(
     title: 'Nota operativa',
     detail: cleanBody,
     fromStageLabel: '',
-    toStageLabel: clampText(item.stageLabel, 40),
+    toStageLabel: clampText(liveParent.stageLabel || item.stageLabel, 40),
   };
 
-  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
   await commitBatchWithFallback(
     () => {
@@ -1999,10 +2071,14 @@ export async function linkLifecycleTask(
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, item);
+  if (liveParent.isClosed) {
+    throw new Error('Riapri la pratica per collegare un’attività.');
+  }
   const eventId = makeEventId('tk');
   const linkedTaskId = task ? clampText(task.id, 128) : '';
   const linkedTaskTitle = task ? clampText(task.title, 200) : '';
-  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
   const ev = task
     ? {
         id: eventId,
@@ -2012,7 +2088,7 @@ export async function linkLifecycleTask(
         title: 'Attività collegata a Google Tasks',
         detail: clampText(linkedTaskTitle, 1000),
         fromStageLabel: '',
-        toStageLabel: clampText(item.stageLabel, 40),
+        toStageLabel: clampText(liveParent.stageLabel || item.stageLabel, 40),
       }
     : null;
 
@@ -2071,6 +2147,10 @@ export async function linkLifecycleDriveFile(
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, item);
+  if (liveParent.isClosed) {
+    throw new Error('Riapri la pratica per collegare un documento.');
+  }
   const eventId = makeEventId('dr');
   const driveFileId = file ? clampText(file.id, 128) : '';
   const driveFileName = file ? clampText(file.name, 200) : '';
@@ -2078,7 +2158,7 @@ export async function linkLifecycleDriveFile(
     ? sanitizeHttpsUrl(file.webViewLink) ||
       (driveFileId ? `https://drive.google.com/file/d/${encodeURIComponent(driveFileId)}/view` : '')
     : '';
-  const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
   const ev = file
     ? {
         id: eventId,
@@ -2088,7 +2168,7 @@ export async function linkLifecycleDriveFile(
         title: 'Documento Google Drive collegato',
         detail: clampText(driveFileName, 1000),
         fromStageLabel: '',
-        toStageLabel: clampText(item.stageLabel, 40),
+        toStageLabel: clampText(liveParent.stageLabel || item.stageLabel, 40),
       }
     : null;
 
@@ -2148,29 +2228,31 @@ export async function recordLifecycleOutboundReply(params: {
   if (params.item.isClosed) return { advancedToLabel: null };
   const actor = requireVerifiedUser();
   const sentAtMs = toNonNegInt(params.sentAtMs ?? Date.now(), Date.now());
+  const safeCaseId = sanitizeDocId(params.item.id, 'lc');
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.item);
+  if (liveParent.isClosed) return { advancedToLabel: null };
   const outboundIdx = params.template.stages.findIndex((s) => s.autoOnOutbound && !s.isTerminal);
   const shouldAdvance = outboundIdx !== -1 && outboundIdx > params.item.stageIndex;
   const target = shouldAdvance ? params.template.stages[outboundIdx] : null;
   const nextMonitors = target ? Boolean(target.monitorsReply) : params.item.monitorsReply;
   const nextDue =
-    nextMonitors && params.item.dueAtMs <= sentAtMs
+    nextMonitors && liveParent.dueAtMs <= sentAtMs
       ? addBusinessDaysAtNine(params.template.defaultFollowUpDays || 3, sentAtMs)
-      : params.item.dueAtMs;
-  const safeCaseId = sanitizeDocId(params.item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+      : liveParent.dueAtMs;
   const eventId = makeEventId('out');
 
   const updateFields = {
     stageId: target ? sanitizeStageId(target.id, outboundIdx) : params.item.stageId,
-    stageLabel: target ? clampText(target.label, 40) : params.item.stageLabel,
+    stageLabel: target ? clampText(target.label, 40) : (liveParent.stageLabel || params.item.stageLabel),
     stageIndex: target ? outboundIdx : params.item.stageIndex,
     stageColor: target ? asColor(target.color, 'indigo') : params.item.stageColor,
     monitorsReply: nextMonitors,
     replyStatus: (nextMonitors ? 'waiting' : 'none') as LifecycleReplyStatus,
     lastOutboundAtMs: sentAtMs,
-    stageEnteredAtMs: target ? sentAtMs : params.item.stageEnteredAtMs,
+    stageEnteredAtMs: target ? sentAtMs : liveParent.stageEnteredAtMs,
     dueAtMs: nextDue,
-    snippet: params.snippet ? clampText(params.snippet, 300) : params.item.snippet,
+    snippet: params.snippet ? clampText(params.snippet, 300) : (liveParent.snippet || params.item.snippet),
   };
 
   const ev = {
@@ -2182,11 +2264,11 @@ export async function recordLifecycleOutboundReply(params: {
       ? clampText(`Risposta inviata · avanzata automaticamente a ${updateFields.stageLabel}`, 160)
       : 'Risposta email inviata',
     detail: nextMonitors ? 'Monitoraggio risposta della controparte attivo.' : '',
-    fromStageLabel: target ? clampText(params.item.stageLabel, 40) : '',
+    fromStageLabel: target ? clampText(liveParent.stageLabel || params.item.stageLabel, 40) : '',
     toStageLabel: updateFields.stageLabel,
   };
 
-  const nextHistoryCount = nextLifecycleHistoryCount(params.item.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
   await commitBatchWithFallback(
     () => {
@@ -2257,7 +2339,9 @@ export async function syncLifecyclesWithGmail(
         const repliedAtMs = toNonNegInt(replyInfo.repliedAt ?? nowMs, nowMs);
         const eventId = makeEventId('rep');
         const snippet = clampText(thread.snippet || thread.lastMessage?.snippet || item.snippet, 300);
-        const nextHistoryCount = nextLifecycleHistoryCount(item.historyCount);
+        const liveParent = await readLiveLifecycleParent(safeCaseId, item);
+        if (liveParent.isClosed) continue;
+        const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
         const ev = {
           id: eventId,
           caseId: safeCaseId,
@@ -2266,7 +2350,7 @@ export async function syncLifecyclesWithGmail(
           title: clampText(`Risposta ricevuta da ${replyInfo.repliedFrom || item.counterpartyName || 'contatto'}`, 160),
           detail: snippet,
           fromStageLabel: '',
-          toStageLabel: clampText(item.stageLabel, 40),
+          toStageLabel: clampText(liveParent.stageLabel || item.stageLabel, 40),
         };
         await commitBatchWithFallback(
           () => {
@@ -3031,23 +3115,93 @@ function buildProjectItemPayload(params: {
   };
 }
 
-async function listExistingProjectItemIds(caseId: string): Promise<Set<string>> {
+async function listExistingProjectItemIds(
+  caseId: string
+): Promise<{ ids: Set<string>; complete: boolean }> {
   const safeCaseId = sanitizeDocId(caseId, 'lc');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   try {
-    const snap = await withTimeout(
-      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
-      3500,
-      'SDK_LIST_TIMEOUT'
-    );
-    return new Set(snap.docs.map((d) => d.id));
-  } catch {
     const rows = await runQueryRest({
       parentPath: docPath,
       collectionId: 'items',
       limit: 250,
-    }).catch(() => []);
-    return new Set(rows.map((r) => r.id));
+    });
+    return {
+      ids: new Set(rows.map((r) => r.id)),
+      complete: rows.length < 250,
+    };
+  } catch {
+    try {
+      const snap = await withTimeout(
+        getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
+        3500,
+        'SDK_LIST_TIMEOUT'
+      );
+      return {
+        ids: new Set(snap.docs.map((d) => d.id)),
+        complete: snap.docs.length < 250,
+      };
+    } catch {
+      return { ids: new Set<string>(), complete: false };
+    }
+  }
+}
+
+async function projectItemExists(safeCaseId: string, safeItemId: string): Promise<boolean> {
+  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+  try {
+    const rest = await getDocumentRest(itemPath, 4000);
+    return Boolean(rest);
+  } catch {
+    try {
+      const snap = await withTimeout(
+        getDoc(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId)),
+        3000,
+        'SDK_GET_TIMEOUT'
+      );
+      return snap.exists();
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function commitProjectItemChunks(
+  safeCaseId: string,
+  items: Array<{ id: string; payload: Record<string, unknown> }>,
+  timeoutMessage: string
+): Promise<void> {
+  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  // Firestore rules allow max 20 get/exists/getAfter/existsAfter calls across a multi-doc batch;
+  // each item create evaluates up to 3 parent checks, so keep each follow-up batch <= 5 items.
+  for (let i = 0; i < items.length; i += 5) {
+    const chunk = items.slice(i, i + 5);
+    await commitBatchWithFallback(
+      () => {
+        const batch = writeBatch(db);
+        for (const it of chunk) {
+          batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+            ...it.payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return batch;
+      },
+      chunk.map((it) => ({
+        type: 'set' as const,
+        path: `${docPath}/items/${it.id}`,
+        exists: false,
+        data: {
+          ...it.payload,
+          createdAt: REST_SERVER_TIMESTAMP,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      })),
+      `${docPath}/items/${chunk[0].id}`,
+      LIFECYCLES_MUTATED_EVENT,
+      timeoutMessage
+    );
   }
 }
 
@@ -3282,6 +3436,10 @@ export async function createProjectCard(params: {
       }
     : null;
 
+  const firstBatchItemCount = taskEvent ? 3 : 4;
+  const initialSubItems = subItems.slice(0, firstBatchItemCount);
+  const remainingSubItems = subItems.slice(firstBatchItemCount);
+
   const restOps: RestWriteOp[] = [
     {
       type: 'set',
@@ -3309,7 +3467,7 @@ export async function createProjectCard(params: {
           },
         ]
       : []),
-    ...subItems.map((it) => ({
+    ...initialSubItems.map((it) => ({
       type: 'set' as const,
       path: `${docPath}/items/${it.id}`,
       exists: false,
@@ -3339,7 +3497,7 @@ export async function createProjectCard(params: {
           createdAt: serverTimestamp(),
         });
       }
-      for (const it of subItems) {
+      for (const it of initialSubItems) {
         batch.set(doc(db, LIFECYCLES_COLLECTION, caseId, 'items', it.id), {
           ...it.payload,
           createdAt: serverTimestamp(),
@@ -3354,6 +3512,14 @@ export async function createProjectCard(params: {
     'Creazione progetto scaduta: verifica la connessione e riprova.'
   );
 
+  if (remainingSubItems.length > 0) {
+    await commitProjectItemChunks(
+      caseId,
+      remainingSubItems,
+      'Salvataggio risorse iniziali del progetto scaduto: riprova.'
+    );
+  }
+
   return { caseId };
 }
 
@@ -3366,13 +3532,14 @@ export async function toggleProjectStatus(params: {
   const actor = requireVerifiedUser();
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project);
   const eventId = makeEventId(params.nextClosed ? 'cls' : 'rop');
   const nowMs = Date.now();
   const noteText = clampText(params.note || '', 1000);
 
-  const nextHistoryCount = nextLifecycleHistoryCount(params.project.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
-  if (params.nextClosed && !params.project.isClosed) {
+  if (params.nextClosed && !liveParent.isClosed) {
     const cleanOutcome = clampText(params.outcome || 'Completato', 60);
     const updateFields = {
       stageId: 'chiuso',
@@ -3429,7 +3596,7 @@ export async function toggleProjectStatus(params: {
       LIFECYCLES_MUTATED_EVENT,
       'Chiusura progetto scaduta: riprova.'
     );
-  } else if (!params.nextClosed && params.project.isClosed) {
+  } else if (!params.nextClosed && liveParent.isClosed) {
     const updateFields = {
       stageId: 'aperto',
       stageLabel: 'Aperto',
@@ -3440,7 +3607,7 @@ export async function toggleProjectStatus(params: {
       monitorsReply: false,
       replyStatus: 'none' as const,
       stageEnteredAtMs: nowMs,
-      dueAtMs: params.project.dueAtMs,
+      dueAtMs: liveParent.dueAtMs,
       historyCount: nextHistoryCount,
     };
     const ev = {
@@ -3512,7 +3679,16 @@ export async function addThreadToProject(params: {
     throw new Error('Thread email non valido.');
   }
 
-  const existingIds = new Set(params.project.linkedThreadIds || []);
+  const [liveParent, listing] = await Promise.all([
+    readLiveLifecycleParent(safeCaseId, params.project),
+    listExistingProjectItemIds(safeCaseId),
+  ]);
+
+  if (liveParent.isClosed) {
+    throw new Error('Riapri il progetto prima di aggiungere nuove email.');
+  }
+
+  const existingIds = new Set(liveParent.linkedThreadIds || params.project.linkedThreadIds || []);
   if (
     params.project.gmailThreadId &&
     !params.project.gmailThreadId.startsWith('none_')
@@ -3520,7 +3696,12 @@ export async function addThreadToProject(params: {
     existingIds.add(params.project.gmailThreadId);
   }
   const threadItemId = buildProjectItemId('thread', cleanThreadId);
-  const existingSubIds = await listExistingProjectItemIds(safeCaseId);
+  const existingSubIds = listing.ids;
+  if (!listing.complete && !existingSubIds.has(threadItemId)) {
+    if (await projectItemExists(safeCaseId, threadItemId)) {
+      existingSubIds.add(threadItemId);
+    }
+  }
 
   if (existingIds.has(cleanThreadId) && existingSubIds.has(threadItemId)) {
     return {
@@ -3534,12 +3715,17 @@ export async function addThreadToProject(params: {
   const nextThreadIds = Array.from(new Set([...existingIds, cleanThreadId])).slice(0, 80);
   const nowMs = Date.now();
   const last = params.thread.lastMessage;
-  const subCreates: Array<{ id: string; payload: Record<string, unknown> }> = [];
+  const candidateSubCreates: Array<{
+    id: string;
+    kind: ProjectItemKind;
+    payload: Record<string, unknown>;
+  }> = [];
 
   if (!existingSubIds.has(threadItemId)) {
     existingSubIds.add(threadItemId);
-    subCreates.push({
+    candidateSubCreates.push({
       id: threadItemId,
+      kind: 'thread',
       payload: buildProjectItemPayload({
         id: threadItemId,
         caseId: safeCaseId,
@@ -3556,10 +3742,6 @@ export async function addThreadToProject(params: {
     });
   }
 
-  let addedAttachments = 0;
-  let addedDriveLinks = 0;
-  let addedContacts = 0;
-
   if (params.includeResources !== false) {
     const extracted = extractThreadResourcesForProject(
       params.thread,
@@ -3568,9 +3750,9 @@ export async function addThreadToProject(params: {
     for (const c of extracted.contacts) {
       if (existingSubIds.has(c.id)) continue;
       existingSubIds.add(c.id);
-      addedContacts += 1;
-      subCreates.push({
+      candidateSubCreates.push({
         id: c.id,
+        kind: 'contact',
         payload: buildProjectItemPayload({
           id: c.id,
           caseId: safeCaseId,
@@ -3587,9 +3769,9 @@ export async function addThreadToProject(params: {
     for (const att of extracted.attachments) {
       if (existingSubIds.has(att.id)) continue;
       existingSubIds.add(att.id);
-      addedAttachments += 1;
-      subCreates.push({
+      candidateSubCreates.push({
         id: att.id,
+        kind: 'attachment',
         payload: buildProjectItemPayload({
           id: att.id,
           caseId: safeCaseId,
@@ -3609,9 +3791,9 @@ export async function addThreadToProject(params: {
     for (const drv of extracted.driveLinks) {
       if (existingSubIds.has(drv.id)) continue;
       existingSubIds.add(drv.id);
-      addedDriveLinks += 1;
-      subCreates.push({
+      candidateSubCreates.push({
         id: drv.id,
+        kind: 'drive',
         payload: buildProjectItemPayload({
           id: drv.id,
           caseId: safeCaseId,
@@ -3627,6 +3809,21 @@ export async function addThreadToProject(params: {
       });
     }
   }
+
+  let subCreates = candidateSubCreates.slice(0, 35);
+  if (!listing.complete && subCreates.length > 0) {
+    const existenceChecks = await Promise.all(
+      subCreates.map(async (it) => ({
+        it,
+        exists: it.id === threadItemId ? false : await projectItemExists(safeCaseId, it.id),
+      }))
+    );
+    subCreates = existenceChecks.filter((entry) => !entry.exists).map((entry) => entry.it);
+  }
+
+  const addedAttachments = subCreates.filter((s) => s.kind === 'attachment').length;
+  const addedDriveLinks = subCreates.filter((s) => s.kind === 'drive').length;
+  const addedContacts = subCreates.filter((s) => s.kind === 'contact').length;
 
   const eventId = makeEventId('th');
   const ev = {
@@ -3647,15 +3844,19 @@ export async function addThreadToProject(params: {
       1000
     ),
     fromStageLabel: '',
-    toStageLabel: clampText(params.project.stageLabel || 'Aperto', 40),
+    toStageLabel: clampText(liveParent.stageLabel || params.project.stageLabel || 'Aperto', 40),
   };
 
   const nextSnippet = clampText(
-    params.thread.snippet || last.snippet || params.project.snippet,
+    params.thread.snippet || last.snippet || liveParent.snippet || params.project.snippet,
     300
   );
 
-  const nextHistoryCount = nextLifecycleHistoryCount(params.project.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
+
+  // Batch 1: parent update + 1 event + up to 4 item creates (max 5 sub-writes <= 15 rule lookups < 20 limit).
+  const initialItems = subCreates.slice(0, 4);
+  const remainingItems = subCreates.slice(4);
 
   await commitBatchWithFallback(
     () => {
@@ -3670,7 +3871,7 @@ export async function addThreadToProject(params: {
         ...ev,
         createdAt: serverTimestamp(),
       });
-      for (const it of subCreates.slice(0, 35)) {
+      for (const it of initialItems) {
         batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
           ...it.payload,
           createdAt: serverTimestamp(),
@@ -3696,7 +3897,7 @@ export async function addThreadToProject(params: {
         exists: false,
         data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
       },
-      ...subCreates.slice(0, 35).map((it) => ({
+      ...initialItems.map((it) => ({
         type: 'set' as const,
         path: `${docPath}/items/${it.id}`,
         exists: false,
@@ -3711,6 +3912,14 @@ export async function addThreadToProject(params: {
     LIFECYCLES_MUTATED_EVENT,
     'Collegamento conversazione al progetto scaduto: riprova.'
   );
+
+  if (remainingItems.length > 0) {
+    await commitProjectItemChunks(
+      safeCaseId,
+      remainingItems,
+      'Salvataggio risorse collegate alla conversazione scaduto: riprova.'
+    );
+  }
 
   return {
     alreadyLinked: false,
@@ -3731,13 +3940,19 @@ export async function removeThreadFromProject(
   }
   const safeCaseId = sanitizeDocId(project.id, 'prj');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, project);
+  if (liveParent.isClosed) {
+    throw new Error('Riapri il progetto per scollegare una conversazione.');
+  }
   const targetItemId = sanitizeDocId(
     itemDocId || buildProjectItemId('thread', gmailThreadId),
     'th'
   );
-  const nextThreadIds = (project.linkedThreadIds || []).filter((id) => id !== gmailThreadId);
+  const nextThreadIds = (liveParent.linkedThreadIds || project.linkedThreadIds || []).filter(
+    (id) => id !== gmailThreadId
+  );
   const eventId = makeEventId('nt');
-  const nextHistoryCount = nextLifecycleHistoryCount(project.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
   const ev = {
     id: eventId,
     caseId: safeCaseId,
@@ -3746,7 +3961,7 @@ export async function removeThreadFromProject(
     title: 'Conversazione scollegata dal progetto',
     detail: clampText(gmailThreadId, 1000),
     fromStageLabel: '',
-    toStageLabel: clampText(project.stageLabel || 'Aperto', 40),
+    toStageLabel: clampText(liveParent.stageLabel || project.stageLabel || 'Aperto', 40),
   };
 
   await commitBatchWithFallback(
@@ -3822,13 +4037,13 @@ export async function addProjectItem(
   const itemPath = `${docPath}/items/${itemId}`;
   const itemRef = doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', itemId);
 
-  let exists = false;
-  try {
-    const snap = await withTimeout(getDoc(itemRef), 3000, 'SDK_GET_TIMEOUT');
-    exists = snap.exists();
-  } catch {
-    const rest = await getDocumentRest(itemPath, 4000).catch(() => null);
-    exists = Boolean(rest);
+  const [liveParent, exists] = await Promise.all([
+    readLiveLifecycleParent(safeCaseId, project),
+    projectItemExists(safeCaseId, itemId),
+  ]);
+
+  if (liveParent.isClosed) {
+    throw new Error('Riapri la scheda per aggiungere elementi.');
   }
   if (exists) {
     return { itemId, alreadyExisted: true };
@@ -3862,7 +4077,7 @@ export async function addProjectItem(
     note: 'note',
   };
   const eventId = makeEventId('pi');
-  const nextHistoryCount = nextLifecycleHistoryCount(project.historyCount);
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
   const ev = {
     id: eventId,
     caseId: safeCaseId,
@@ -3871,7 +4086,7 @@ export async function addProjectItem(
     title: clampText(draft.eventTitle || `Aggiunto al progetto: ${draft.title}`, 160),
     detail: clampText(draft.subtitle || draft.notes || '', 1000),
     fromStageLabel: '',
-    toStageLabel: clampText(project.stageLabel || 'Aperto', 40),
+    toStageLabel: clampText(liveParent.stageLabel || project.stageLabel || 'Aperto', 40),
   };
 
   await commitBatchWithFallback(
