@@ -1437,6 +1437,11 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isOpenLifecycleDocOwner(parentDoc) {
+      return parentDoc.data.ownerUid == request.auth.uid
+        && parentDoc.data.isClosed == false;
+    }
+
     match /zeno_lifecycle_templates/{templateId} {
       allow get: if isVerifiedUser()
         && isValidDocId(templateId)
@@ -1514,7 +1519,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().historyCount >= existing().historyCount
-        && incoming().historyCount <= existing().historyCount + 1
+        && incoming().historyCount <= existing().historyCount + 5
         && (
           // Action: Move open lifecycle between stages or switch workflow template
           (
@@ -1671,9 +1676,17 @@ service cloud.firestore {
           && incoming().id == eventId
           && incoming().caseId == caseId
           && incoming().createdAt == request.time
-          && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.updatedAt == request.time;
+          && (
+            (
+              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+            )
+            || (
+              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+            )
+          );
 
         allow update: if false;
 
@@ -1701,9 +1714,17 @@ service cloud.firestore {
           && incoming().caseId == caseId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-          && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false;
+          && (
+            (
+              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && isOpenLifecycleDocOwner(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+            )
+            || (
+              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && isOpenLifecycleDocOwner(getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+            )
+          );
 
         allow update: if isVerifiedUser()
           && isValidDocId(caseId)

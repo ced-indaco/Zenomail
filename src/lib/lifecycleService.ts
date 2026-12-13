@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -907,9 +908,12 @@ async function readLiveLifecycleParent(
     const rest = await getDocumentRest(docPath, 4500);
     if (rest) raw = rest.data;
   } catch {
+    raw = null;
+  }
+  if (!raw) {
     try {
       const snap = await withTimeout(
-        getDoc(doc(db, LIFECYCLES_COLLECTION, safeCaseId)),
+        getDocFromServer(doc(db, LIFECYCLES_COLLECTION, safeCaseId)),
         3500,
         'SDK_GET_TIMEOUT'
       );
@@ -3155,7 +3159,7 @@ async function projectItemExists(safeCaseId: string, safeItemId: string): Promis
   } catch {
     try {
       const snap = await withTimeout(
-        getDoc(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId)),
+        getDocFromServer(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId)),
         3000,
         'SDK_GET_TIMEOUT'
       );
@@ -3172,10 +3176,9 @@ async function commitProjectItemChunks(
   timeoutMessage: string
 ): Promise<void> {
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
-  // Firestore rules allow max 20 get/exists/getAfter/existsAfter calls across a multi-doc batch;
-  // each item create evaluates up to 3 parent checks, so keep each follow-up batch <= 5 items.
-  for (let i = 0; i < items.length; i += 5) {
-    const chunk = items.slice(i, i + 5);
+  // Keep each follow-up batch <= 3 items (<= 9 rule lookups) to stay safely under both 10 and 20 lookup caps.
+  for (let i = 0; i < items.length; i += 3) {
+    const chunk = items.slice(i, i + 3);
     await commitBatchWithFallback(
       () => {
         const batch = writeBatch(db);
@@ -3436,7 +3439,7 @@ export async function createProjectCard(params: {
       }
     : null;
 
-  const firstBatchItemCount = taskEvent ? 3 : 4;
+  const firstBatchItemCount = hasTask ? 1 : 2;
   const initialSubItems = subItems.slice(0, firstBatchItemCount);
   const remainingSubItems = subItems.slice(firstBatchItemCount);
 
@@ -3854,9 +3857,9 @@ export async function addThreadToProject(params: {
 
   const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
-  // Batch 1: parent update + 1 event + up to 4 item creates (max 5 sub-writes <= 15 rule lookups < 20 limit).
-  const initialItems = subCreates.slice(0, 4);
-  const remainingItems = subCreates.slice(4);
+  // Batch 1: parent update + 1 event + up to 2 item creates (<= 8 rule lookups total).
+  const initialItems = subCreates.slice(0, 2);
+  const remainingItems = subCreates.slice(2);
 
   await commitBatchWithFallback(
     () => {
