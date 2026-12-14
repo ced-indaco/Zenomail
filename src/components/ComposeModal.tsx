@@ -398,7 +398,16 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   } | null>(null);
 
   const mainContentRef = useRef<HTMLDivElement>(null);
+  const editorWrapRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
+  const selectedImageRef = useRef<HTMLImageElement | null>(null);
+  const [selectedImageBox, setSelectedImageBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    displayWidth: number;
+  } | null>(null);
   const subjectInputRef = useRef<HTMLInputElement>(null);
   const textColorBtnRef = useRef<HTMLButtonElement>(null);
   const textColorPopoverRef = useRef<HTMLDivElement>(null);
@@ -777,6 +786,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     if (!open || !initial) return;
     closedOrSentRef.current = false;
     dragFilesCounterRef.current = 0;
+    selectedImageRef.current = null;
+    setSelectedImageBox(null);
     setDragOverType('none');
     setActiveDraftId(initial.draftId);
     activeDraftIdRef.current = initial.draftId;
@@ -1665,7 +1676,179 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
+  const clearSelectedImage = useCallback(() => {
+    selectedImageRef.current = null;
+    setSelectedImageBox(null);
+  }, []);
+
+  const syncSelectedImageOverlay = useCallback(() => {
+    const img = selectedImageRef.current;
+    const wrap = editorWrapRef.current;
+    const editor = editorRef.current;
+    if (!img || !wrap || !editor || !img.isConnected || !editor.contains(img)) {
+      selectedImageRef.current = null;
+      setSelectedImageBox(null);
+      return;
+    }
+    const imgRect = img.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    if (imgRect.width <= 0 || imgRect.height <= 0) return;
+    setSelectedImageBox({
+      left: imgRect.left - wrapRect.left,
+      top: imgRect.top - wrapRect.top,
+      width: imgRect.width,
+      height: imgRect.height,
+      displayWidth: Math.round(imgRect.width),
+    });
+  }, []);
+
+  const selectEditorImage = useCallback(
+    (img: HTMLImageElement) => {
+      if (isCollabReadOnly) return;
+      if (img.closest('[data-zeno-quote="1"]')) return;
+      selectedImageRef.current = img;
+      syncSelectedImageOverlay();
+      if (!img.complete) {
+        img.addEventListener(
+          'load',
+          () => {
+            if (mountedRef.current && selectedImageRef.current === img) {
+              syncSelectedImageOverlay();
+            }
+          },
+          { once: true }
+        );
+      }
+    },
+    [isCollabReadOnly, syncSelectedImageOverlay]
+  );
+
+  const applySelectedImageWidth = useCallback(
+    (widthPx: number | null, triggerSave = true) => {
+      const img = selectedImageRef.current;
+      const editor = editorRef.current;
+      if (!img || !editor || !img.isConnected || !editor.contains(img)) return;
+      const maxEditorWidth = Math.max(120, editor.clientWidth || 560);
+      if (widthPx === null) {
+        img.removeAttribute('width');
+        img.style.width = '';
+        img.style.maxWidth = '100%';
+        img.style.height = 'auto';
+      } else {
+        const clamped = Math.max(48, Math.min(maxEditorWidth, Math.round(widthPx)));
+        img.setAttribute('width', String(clamped));
+        img.style.width = `${clamped}px`;
+        img.style.maxWidth = '100%';
+        img.style.height = 'auto';
+      }
+      syncSelectedImageOverlay();
+      if (triggerSave) {
+        setBodyVersion((v) => v + 1);
+      }
+    },
+    [syncSelectedImageOverlay]
+  );
+
+  const applySelectedImagePercent = useCallback(
+    (ratio: number | null) => {
+      if (ratio === null) {
+        applySelectedImageWidth(null, true);
+        return;
+      }
+      const editor = editorRef.current;
+      const editorWidth = Math.max(120, editor?.clientWidth || 560);
+      applySelectedImageWidth(Math.round(editorWidth * ratio), true);
+    },
+    [applySelectedImageWidth]
+  );
+
+  const removeSelectedImage = useCallback(() => {
+    const img = selectedImageRef.current;
+    if (img && img.isConnected) {
+      img.remove();
+      setBodyVersion((v) => v + 1);
+    }
+    clearSelectedImage();
+    editorRef.current?.focus({ preventScroll: true });
+  }, [clearSelectedImage]);
+
+  const handleImageResizeMouseDown = useCallback(
+    (e: React.MouseEvent, corner: 'nw' | 'ne' | 'sw' | 'se') => {
+      e.preventDefault();
+      e.stopPropagation();
+      const img = selectedImageRef.current;
+      const editor = editorRef.current;
+      if (!img || !editor || isCollabReadOnly) return;
+
+      const ownerWin = editor.ownerDocument.defaultView || window;
+      const startX = e.clientX;
+      const startWidth = img.getBoundingClientRect().width;
+      const maxEditorWidth = Math.max(120, editor.clientWidth || 560);
+      const isLeft = corner === 'nw' || corner === 'sw';
+      let latestWidth = Math.round(startWidth);
+
+      const onMove = (ev: MouseEvent) => {
+        const delta = isLeft ? startX - ev.clientX : ev.clientX - startX;
+        latestWidth = Math.max(48, Math.min(maxEditorWidth, Math.round(startWidth + delta)));
+        applySelectedImageWidth(latestWidth, false);
+      };
+
+      const onUp = () => {
+        ownerWin.removeEventListener('mousemove', onMove);
+        ownerWin.removeEventListener('mouseup', onUp);
+        applySelectedImageWidth(latestWidth, true);
+      };
+
+      ownerWin.addEventListener('mousemove', onMove);
+      ownerWin.addEventListener('mouseup', onUp);
+    },
+    [applySelectedImageWidth, isCollabReadOnly]
+  );
+
+  useEffect(() => {
+    if (!selectedImageBox) return;
+    const doc = editorRef.current?.ownerDocument || document;
+    const win = doc.defaultView || window;
+
+    const handleDocMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('[data-zeno-img-overlay="1"]')) return;
+      if (target instanceof HTMLImageElement && editorRef.current?.contains(target)) return;
+      clearSelectedImage();
+    };
+    const handleWinResize = () => syncSelectedImageOverlay();
+
+    doc.addEventListener('mousedown', handleDocMouseDown);
+    win.addEventListener('resize', handleWinResize);
+    return () => {
+      doc.removeEventListener('mousedown', handleDocMouseDown);
+      win.removeEventListener('resize', handleWinResize);
+    };
+  }, [selectedImageBox, clearSelectedImage, syncSelectedImageOverlay]);
+
+  useEffect(() => {
+    if (selectedImageRef.current) {
+      syncSelectedImageOverlay();
+    }
+  }, [bodyVersion, windowSize.w, windowSize.h, isExpanded, collabPanelOpen, syncSelectedImageOverlay]);
+
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (selectedImageRef.current) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        clearSelectedImage();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        removeSelectedImage();
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+        clearSelectedImage();
+      }
+    }
     const hasMod = (e.ctrlKey || e.metaKey) && !e.altKey;
     if (!hasMod || e.shiftKey) return;
     const key = e.key.toLowerCase();
@@ -1716,7 +1899,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     });
     if (!dataUrl.startsWith('data:image/') || !editorRef.current) return;
 
-    const img = document.createElement('img');
+    const doc = editorRef.current.ownerDocument;
+    const win = doc.defaultView || window;
+    const img = doc.createElement('img');
     img.src = dataUrl;
     img.alt = file.name || 'Immagine';
     img.style.maxWidth = '100%';
@@ -1725,8 +1910,6 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     img.style.margin = '8px 0';
     img.style.display = 'block';
 
-    const doc = editorRef.current.ownerDocument;
-    const win = doc.defaultView || window;
     const sel = win.getSelection();
     if (
       sel &&
@@ -1751,6 +1934,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       }
     }
     setBodyVersion((v) => v + 1);
+    win.requestAnimationFrame(() => selectEditorImage(img));
   };
 
   const attachFiles = async (files: File[]) => {
@@ -3923,13 +4107,29 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
         {/* Editor Area */}
         <div className="zeno-scroll relative flex-1 overflow-y-auto bg-white p-5 dark:bg-slate-900">
-          <div className="relative">
+          <div ref={editorWrapRef} className="relative">
             <div
               ref={editorRef}
               contentEditable={!isCollabReadOnly}
               onFocus={() => {
                 lastFocusedFieldRef.current = 'editor';
                 broadcastCollabCursor('editor', true);
+              }}
+              onMouseDown={(e) => {
+                const target = e.target as HTMLElement | null;
+                if (
+                  target instanceof HTMLImageElement &&
+                  !isCollabReadOnly &&
+                  !target.closest('[data-zeno-quote="1"]')
+                ) {
+                  e.preventDefault();
+                  editorRef.current?.focus({ preventScroll: true });
+                  selectEditorImage(target);
+                  return;
+                }
+                if (selectedImageRef.current) {
+                  clearSelectedImage();
+                }
               }}
               onKeyDown={handleEditorKeyDown}
               onKeyUp={() => {
@@ -3946,12 +4146,91 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               }}
               onInput={() => {
                 saveEditorSelection();
+                if (selectedImageRef.current) {
+                  clearSelectedImage();
+                }
                 setBodyVersion((v) => v + 1);
                 broadcastCollabCursor('editor');
               }}
               onPaste={handleEditorPaste}
-              className="zeno-compose-editor min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100"
+              className="zeno-compose-editor min-h-[240px] text-sm leading-relaxed text-slate-900 focus:outline-none dark:text-slate-100 [&_img]:cursor-pointer"
             />
+            {selectedImageBox && !isCollabReadOnly && (
+              <div
+                data-zeno-img-overlay="1"
+                className="pointer-events-none absolute z-30 rounded border-2 border-[#0F6CBD] shadow-[0_0_0_1px_rgba(255,255,255,0.85)]"
+                style={{
+                  left: `${selectedImageBox.left}px`,
+                  top: `${selectedImageBox.top}px`,
+                  width: `${selectedImageBox.width}px`,
+                  height: `${selectedImageBox.height}px`,
+                }}
+              >
+                <div
+                  data-zeno-img-overlay="1"
+                  onMouseDown={(e) => e.preventDefault()}
+                  className={`pointer-events-auto absolute left-0 flex flex-nowrap items-center gap-0.5 rounded-md border border-slate-200 bg-white/95 px-1.5 py-1 text-[11px] font-medium text-slate-700 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-200 ${
+                    selectedImageBox.top < 44 ? 'top-2 left-2' : '-top-10'
+                  }`}
+                >
+                  <span className="mr-1 whitespace-nowrap font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                    {selectedImageBox.displayWidth} px
+                  </span>
+                  {[
+                    { label: '25%', ratio: 0.25 },
+                    { label: '50%', ratio: 0.5 },
+                    { label: '75%', ratio: 0.75 },
+                    { label: 'Orig.', ratio: null },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        applySelectedImagePercent(preset.ratio);
+                      }}
+                      className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-blue-50 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <div className="mx-0.5 h-3.5 w-px bg-slate-200 dark:bg-slate-700" />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeSelectedImage();
+                    }}
+                    title="Rimuovi immagine"
+                    className="rounded p-1 text-slate-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:text-slate-400 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Four corner resize handles */}
+                <div
+                  onMouseDown={(e) => handleImageResizeMouseDown(e, 'nw')}
+                  title="Trascina per ridimensionare"
+                  className="pointer-events-auto absolute -top-1.5 -left-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-white bg-[#0F6CBD] shadow"
+                />
+                <div
+                  onMouseDown={(e) => handleImageResizeMouseDown(e, 'ne')}
+                  title="Trascina per ridimensionare"
+                  className="pointer-events-auto absolute -top-1.5 -right-1.5 h-3 w-3 cursor-nesw-resize rounded-sm border border-white bg-[#0F6CBD] shadow"
+                />
+                <div
+                  onMouseDown={(e) => handleImageResizeMouseDown(e, 'sw')}
+                  title="Trascina per ridimensionare"
+                  className="pointer-events-auto absolute -bottom-1.5 -left-1.5 h-3 w-3 cursor-nesw-resize rounded-sm border border-white bg-[#0F6CBD] shadow"
+                />
+                <div
+                  onMouseDown={(e) => handleImageResizeMouseDown(e, 'se')}
+                  title="Trascina per ridimensionare"
+                  className="pointer-events-auto absolute -right-1.5 -bottom-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-white bg-[#0F6CBD] shadow"
+                />
+              </div>
+            )}
             {/* Real-time collaborator caret flags */}
             {remoteEditorMarkers.map(({ cursor, x, y, height }) => (
               <div
@@ -3974,7 +4253,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           </div>
           {attachments.length === 0 && (
             <p className="pointer-events-none mt-4 text-[11px] text-slate-400">
-              Suggerimento: puoi incollare screenshot (Ctrl/Cmd+V), trascinare immagini nel testo, allegare file, trascinarli da Drive o inserire blocchi vivi.
+              Suggerimento: puoi incollare screenshot (Ctrl/Cmd+V), trascinare immagini nel testo (clicca per ridimensionarle), allegare file, trascinarli da Drive o inserire blocchi vivi.
             </p>
           )}
         </div>

@@ -1009,18 +1009,18 @@ export const MailView: React.FC<MailViewProps> = ({
     allGroupsRef.current = allGroups;
   }, [allGroups]);
 
-  const folderCacheKey = useMemo(
-    () =>
-      `${activeFolder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|${searchQuery.trim()}`,
-    [activeFolder, mailViewMode, mailConversationView, activeGmailCategory, searchQuery]
-  );
+  const folderCacheKey = useMemo(() => {
+    const base = `${activeFolder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|${searchQuery.trim()}`;
+    return filterMode === 'unread' ? `${base}|unread` : base;
+  }, [activeFolder, mailViewMode, mailConversationView, activeGmailCategory, searchQuery, filterMode]);
 
   const buildFolderQueryParams = useCallback(
     (
       folder: string,
       mode: MailViewMode,
       category: GmailCategory,
-      search: string
+      search: string,
+      unreadOnly = false
     ): { labelIds?: string[]; q: string } => {
       let labelIds: string[] | undefined = undefined;
       const queryParts: string[] = [];
@@ -1049,6 +1049,10 @@ export const MailView: React.FC<MailViewProps> = ({
         if (mode === 'gmail' && folder === 'INBOX') {
           queryParts.push(`category:${category}`);
         }
+      }
+
+      if (unreadOnly) {
+        queryParts.push('is:unread');
       }
 
       if (search.trim()) {
@@ -1316,18 +1320,23 @@ export const MailView: React.FC<MailViewProps> = ({
           }
         }
 
+        const unreadOnly = filterMode === 'unread';
         const { labelIds, q } = buildFolderQueryParams(
           activeFolder,
           mailViewMode,
           activeGmailCategory,
-          searchQuery
+          searchQuery,
+          unreadOnly
         );
 
-        const [res, profileHid] = await Promise.all([
-          (mailConversationView ? listThreads : listMessages)(token, {
+        const pageLimit = unreadOnly ? 50 : activeFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20;
+        const fetcher = mailConversationView ? listThreads : listMessages;
+
+        const [firstRes, profileHid] = await Promise.all([
+          fetcher(token, {
             labelIds,
             q,
-            maxResults: activeFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
+            maxResults: pageLimit,
             pageToken,
             signal: controller.signal,
           }),
@@ -1343,22 +1352,58 @@ export const MailView: React.FC<MailViewProps> = ({
           ])
         ).filter(Boolean);
 
-        const filteredThreads =
+        const applyFolderScopeFilter = (rawList: ThreadSummary[]) =>
           activeFolder === GROUP_ALL_ID
-            ? res.threads.filter((t) =>
+            ? rawList.filter((t) =>
                 isMessageRealGroupThread(t.lastMessage, { userEmail, knownGroupEmails })
               )
             : activeFolder === SOLE_TO_ME_FOLDER_ID
-            ? res.threads.filter((t) => isThreadSoleToMe(t, userEmail))
-            : res.threads;
-        const loadedThreads = sortThreadsNewestFirst(filteredThreads);
+            ? rawList.filter((t) => isThreadSoleToMe(t, userEmail))
+            : rawList;
+
+        let accumulatedThreads = applyFolderScopeFilter(firstRes.threads);
+        let finalNextPageToken = firstRes.nextPageToken;
+        let maxBatchHid = firstRes.latestHistoryId;
+
+        if (!pageToken && unreadOnly && finalNextPageToken) {
+          // Stream first 50 unread immediately, then auto-load remaining pages up to 8 pages (400 unread threads)
+          setThreads(sortThreadsNewestFirst(accumulatedThreads));
+          let pagesLoaded = 1;
+          const MAX_UNREAD_PAGES = 8;
+          while (finalNextPageToken && pagesLoaded < MAX_UNREAD_PAGES && !controller.signal.aborted) {
+            const nextRes = await fetcher(token, {
+              labelIds,
+              q,
+              maxResults: 50,
+              pageToken: finalNextPageToken,
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) return;
+            accumulatedThreads = [
+              ...accumulatedThreads,
+              ...applyFolderScopeFilter(nextRes.threads),
+            ];
+            finalNextPageToken = nextRes.nextPageToken;
+            if (
+              nextRes.latestHistoryId &&
+              (!maxBatchHid || Number(nextRes.latestHistoryId) > Number(maxBatchHid))
+            ) {
+              maxBatchHid = nextRes.latestHistoryId;
+            }
+            pagesLoaded += 1;
+            setThreads(sortThreadsNewestFirst(accumulatedThreads));
+          }
+          if (controller.signal.aborted) return;
+        }
+
+        const loadedThreads = sortThreadsNewestFirst(accumulatedThreads);
 
         const mailboxHid =
-          profileHid && res.latestHistoryId
-            ? Number(profileHid) >= Number(res.latestHistoryId)
+          profileHid && maxBatchHid
+            ? Number(profileHid) >= Number(maxBatchHid)
               ? profileHid
-              : res.latestHistoryId
-            : profileHid || res.latestHistoryId;
+              : maxBatchHid
+            : profileHid || maxBatchHid;
         if (mailboxHid) {
           latestMailboxHistoryIdRef.current = mailboxHid;
         }
@@ -1370,7 +1415,7 @@ export const MailView: React.FC<MailViewProps> = ({
             const combined = sortThreadsNewestFirst([...prev, ...loadedThreads]);
             const nextEntry = {
               threads: combined,
-              nextPageToken: res.nextPageToken,
+              nextPageToken: finalNextPageToken,
               historyId: mailboxHid || cachedEntry?.historyId,
               ts: Date.now(),
             };
@@ -1382,7 +1427,7 @@ export const MailView: React.FC<MailViewProps> = ({
           setThreads(loadedThreads);
           const nextEntry = {
             threads: loadedThreads,
-            nextPageToken: res.nextPageToken,
+            nextPageToken: finalNextPageToken,
             historyId: mailboxHid,
             ts: Date.now(),
           };
@@ -1427,7 +1472,7 @@ export const MailView: React.FC<MailViewProps> = ({
             }
           }
         }
-        setNextPageToken(res.nextPageToken);
+        setNextPageToken(finalNextPageToken);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (err instanceof WorkspaceAuthError) {
@@ -1450,6 +1495,7 @@ export const MailView: React.FC<MailViewProps> = ({
       mailViewMode,
       mailConversationView,
       searchQuery,
+      filterMode,
       folderCacheKey,
       buildFolderQueryParams,
       onAuthExpired,
@@ -1511,18 +1557,20 @@ export const MailView: React.FC<MailViewProps> = ({
           }
         }
 
+        const unreadOnly = filterMode === 'unread';
         const { labelIds, q } = buildFolderQueryParams(
           targetFolder,
           mailViewMode,
           activeGmailCategory,
-          searchQuery
+          searchQuery,
+          unreadOnly
         );
 
         const [res, profileHid] = await Promise.all([
           (mailConversationView ? listThreads : listMessages)(token, {
             labelIds,
             q,
-            maxResults: targetFolder === SOLE_TO_ME_FOLDER_ID ? 45 : 20,
+            maxResults: targetFolder === SOLE_TO_ME_FOLDER_ID ? 45 : unreadOnly ? 50 : 20,
           }),
           getMailboxHistoryId(token).catch(() => undefined),
         ]);
@@ -1568,6 +1616,8 @@ export const MailView: React.FC<MailViewProps> = ({
           const oldestFreshTs =
             freshThreads.length > 0
               ? Math.min(...freshThreads.map((t) => t.lastMessage?.internalDate || 0))
+              : res.threads.length === 0
+              ? 0
               : Infinity;
 
           setThreads((prev) => {
@@ -1693,6 +1743,7 @@ export const MailView: React.FC<MailViewProps> = ({
       mailViewMode,
       mailConversationView,
       searchQuery,
+      filterMode,
       folderCacheKey,
       loadingList,
       loadingMore,
@@ -8261,6 +8312,12 @@ export const MailView: React.FC<MailViewProps> = ({
                 </div>
               ) : (
                 <>
+                  {loadingList && filterMode === 'unread' && (
+                    <div className="flex items-center gap-2 border-b border-slate-100 bg-blue-50/70 px-3 py-2 text-[11px] font-medium text-[#0F6CBD] dark:border-slate-800 dark:bg-blue-950/30 dark:text-[#479EF5]">
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      <span>Caricamento di tutti i messaggi non letti...</span>
+                    </div>
+                  )}
                   {visibleThreads.map((t) => {
                     const last = t.lastMessage;
                     const isSelected = selectedThreadId === t.id && !openedMsgEmail;

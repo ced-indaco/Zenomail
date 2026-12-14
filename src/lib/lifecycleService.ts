@@ -865,14 +865,22 @@ async function diagnoseLifecyclePermissionError(
       (k) => typeof docData![k] !== 'number' || !Number.isInteger(docData![k]) || (docData![k] as number) < 0
     );
     const uidMatch = String(docData.ownerUid || '') === String(auth.currentUser?.uid || '');
-    const emailMatch =
-      String(docData.ownerEmail || '').toLowerCase() ===
-      String(auth.currentUser?.email || '').trim().toLowerCase();
+    const emailLower = String(auth.currentUser?.email || '').trim().toLowerCase();
+    const emailMatch = String(docData.ownerEmail || '').toLowerCase() === emailLower;
+    let hashMatch = 'n/a';
+    try {
+      const expectedHash = emailLower ? await emailToPresenceId(emailLower) : '';
+      hashMatch = String(String(docData.ownerEmailHash || '') === expectedHash);
+    } catch {
+      hashMatch = 'err';
+    }
     const isClosed = String(docData.isClosed);
     const existingHc = typeof docData.historyCount === 'number' ? docData.historyCount : '?';
     const recordKind = 'recordKind' in docData ? String(docData.recordKind) : 'missing';
+    const subjLen = typeof docData.subject === 'string' ? docData.subject.length : -1;
+    const notesLen = typeof docData.notes === 'string' ? docData.notes.length : -1;
 
-    return `diag[host=${host} uidMatch=${uidMatch} emailMatch=${emailMatch} closed=${isClosed} rk=${recordKind} hc=${existingHc}->${sentHc} miss=${missingKeys.join('+') || 'none'} extra=${extraKeys.join('+') || 'none'} badInt=${badInts.join('+') || 'none'} ops=${opsSummary} sent=${sentKeys} rest=${restErrMsg || 'n/a'}]`;
+    return `diag[host=${host} uidMatch=${uidMatch} emailMatch=${emailMatch} hashMatch=${hashMatch} closed=${isClosed} rk=${recordKind} hc=${existingHc}->${sentHc} subjLen=${subjLen} notesLen=${notesLen} miss=${missingKeys.join('+') || 'none'} extra=${extraKeys.join('+') || 'none'} badInt=${badInts.join('+') || 'none'} ops=${opsSummary} sent=${sentKeys} rest=${restErrMsg || 'n/a'}]`;
   } catch {
     return 'diag[unavailable]';
   }
@@ -919,6 +927,63 @@ async function commitBatchWithFallback(
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+async function commitParentUpdateThenEvents(params: {
+  safeCaseId: string;
+  updateFields: Record<string, unknown>;
+  events?: Array<{ id: string; data: Record<string, unknown> }>;
+  timeoutMessage: string;
+}): Promise<void> {
+  const docPath = `${LIFECYCLES_COLLECTION}/${params.safeCaseId}`;
+  await commitBatchWithFallback(
+    () => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, LIFECYCLES_COLLECTION, params.safeCaseId), {
+        ...params.updateFields,
+        updatedAt: serverTimestamp(),
+      });
+      return batch;
+    },
+    [
+      {
+        type: 'update',
+        path: docPath,
+        data: {
+          ...params.updateFields,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      },
+    ],
+    docPath,
+    LIFECYCLES_MUTATED_EVENT,
+    params.timeoutMessage
+  );
+
+  for (const ev of params.events || []) {
+    const evPath = `${docPath}/events/${ev.id}`;
+    await commitBatchWithFallback(
+      () => {
+        const batch = writeBatch(db);
+        batch.set(doc(db, LIFECYCLES_COLLECTION, params.safeCaseId, 'events', ev.id), {
+          ...ev.data,
+          createdAt: serverTimestamp(),
+        });
+        return batch;
+      },
+      [
+        {
+          type: 'set',
+          path: evPath,
+          exists: false,
+          data: { ...ev.data, createdAt: REST_SERVER_TIMESTAMP },
+        },
+      ],
+      evPath,
+      LIFECYCLES_MUTATED_EVENT,
+      params.timeoutMessage
+    );
   }
 }
 
@@ -1828,39 +1893,12 @@ export async function transitionLifecycleStage(params: {
       stageEnteredAtMs: nowMs,
       historyCount: nextHistoryCount,
     };
-    await commitBatchWithFallback(
-      () => {
-        const batch = writeBatch(db);
-        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-          ...updateFields,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-        return batch;
-      },
-      [
-        {
-          type: 'update',
-          path: docPath,
-          data: {
-            ...updateFields,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-        {
-          type: 'set',
-          path: `${docPath}/events/${eventId}`,
-          exists: false,
-          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-        },
-      ],
-      docPath,
-      LIFECYCLES_MUTATED_EVENT,
-      'Chiusura ciclo scaduta: riprova.'
-    );
+    await commitParentUpdateThenEvents({
+      safeCaseId,
+      updateFields,
+      events: [{ id: eventId, data: ev }],
+      timeoutMessage: 'Chiusura ciclo scaduta: riprova.',
+    });
     return;
   }
 
@@ -1903,39 +1941,12 @@ export async function transitionLifecycleStage(params: {
       dueAtMs: nextDue,
       historyCount: nextHistoryCount,
     };
-    await commitBatchWithFallback(
-      () => {
-        const batch = writeBatch(db);
-        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-          ...updateFields,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-        return batch;
-      },
-      [
-        {
-          type: 'update',
-          path: docPath,
-          data: {
-            ...updateFields,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-        {
-          type: 'set',
-          path: `${docPath}/events/${eventId}`,
-          exists: false,
-          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-        },
-      ],
-      docPath,
-      LIFECYCLES_MUTATED_EVENT,
-      'Riapertura ciclo scaduta: riprova.'
-    );
+    await commitParentUpdateThenEvents({
+      safeCaseId,
+      updateFields,
+      events: [{ id: eventId, data: ev }],
+      timeoutMessage: 'Riapertura ciclo scaduta: riprova.',
+    });
     return;
   }
 
@@ -1993,39 +2004,12 @@ export async function transitionLifecycleStage(params: {
     historyCount: nextHistoryCount,
   };
 
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        ...updateFields,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
-      return batch;
-    },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          ...updateFields,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Aggiornamento fase scaduto: riprova.'
-  );
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields,
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Aggiornamento fase scaduto: riprova.',
+  });
 }
 
 export async function updateLifecycleDetails(
@@ -2156,39 +2140,12 @@ export async function addLifecycleTimelineNote(
 
   const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        historyCount: nextHistoryCount,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
-      return batch;
-    },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          historyCount: nextHistoryCount,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Salvataggio nota scaduto: riprova.'
-  );
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: { historyCount: nextHistoryCount },
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Salvataggio nota scaduto: riprova.',
+  });
 }
 
 export async function linkLifecycleTask(
@@ -2200,7 +2157,6 @@ export async function linkLifecycleTask(
     throw new Error('Riapri la pratica per collegare un’attività.');
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   const liveParent = await readLiveLifecycleParent(safeCaseId, item);
   if (liveParent.isClosed) {
     throw new Error('Riapri la pratica per collegare un’attività.');
@@ -2222,49 +2178,16 @@ export async function linkLifecycleTask(
       }
     : null;
 
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        linkedTaskId,
-        linkedTaskTitle,
-        ...(ev ? { historyCount: nextHistoryCount } : {}),
-        updatedAt: serverTimestamp(),
-      });
-      if (ev) {
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-      }
-      return batch;
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      linkedTaskId,
+      linkedTaskTitle,
+      ...(ev ? { historyCount: nextHistoryCount } : {}),
     },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          linkedTaskId,
-          linkedTaskTitle,
-          ...(ev ? { historyCount: nextHistoryCount } : {}),
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      ...(ev
-        ? [
-            {
-              type: 'set' as const,
-              path: `${docPath}/events/${eventId}`,
-              exists: false,
-              data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-            },
-          ]
-        : []),
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Collegamento attività scaduto: riprova.'
-  );
+    events: ev ? [{ id: eventId, data: ev }] : [],
+    timeoutMessage: 'Collegamento attività scaduto: riprova.',
+  });
 }
 
 export async function linkLifecycleDriveFile(
@@ -2276,7 +2199,6 @@ export async function linkLifecycleDriveFile(
     throw new Error('Riapri la pratica per collegare un documento.');
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   const liveParent = await readLiveLifecycleParent(safeCaseId, item);
   if (liveParent.isClosed) {
     throw new Error('Riapri la pratica per collegare un documento.');
@@ -2302,51 +2224,17 @@ export async function linkLifecycleDriveFile(
       }
     : null;
 
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        driveFileId,
-        driveFileName,
-        driveFileUrl,
-        ...(ev ? { historyCount: nextHistoryCount } : {}),
-        updatedAt: serverTimestamp(),
-      });
-      if (ev) {
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-      }
-      return batch;
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      driveFileId,
+      driveFileName,
+      driveFileUrl,
+      ...(ev ? { historyCount: nextHistoryCount } : {}),
     },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          driveFileId,
-          driveFileName,
-          driveFileUrl,
-          ...(ev ? { historyCount: nextHistoryCount } : {}),
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      ...(ev
-        ? [
-            {
-              type: 'set' as const,
-              path: `${docPath}/events/${eventId}`,
-              exists: false,
-              data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-            },
-          ]
-        : []),
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Collegamento file Drive scaduto: riprova.'
-  );
+    events: ev ? [{ id: eventId, data: ev }] : [],
+    timeoutMessage: 'Collegamento file Drive scaduto: riprova.',
+  });
 }
 
 export async function recordLifecycleOutboundReply(params: {
@@ -2359,7 +2247,6 @@ export async function recordLifecycleOutboundReply(params: {
   const actor = requireVerifiedUser();
   const sentAtMs = toNonNegInt(params.sentAtMs ?? Date.now(), Date.now());
   const safeCaseId = sanitizeDocId(params.item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   const liveParent = await readLiveLifecycleParent(safeCaseId, params.item);
   if (liveParent.isClosed) return { advancedToLabel: null };
   const outboundIdx = params.template.stages.findIndex((s) => s.autoOnOutbound && !s.isTerminal);
@@ -2400,41 +2287,15 @@ export async function recordLifecycleOutboundReply(params: {
 
   const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        ...updateFields,
-        historyCount: nextHistoryCount,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
-      return batch;
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      ...updateFields,
+      historyCount: nextHistoryCount,
     },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          ...updateFields,
-          historyCount: nextHistoryCount,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Aggiornamento invio email scaduto.'
-  );
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Aggiornamento invio email scaduto.',
+  });
 
   return { advancedToLabel: target ? updateFields.stageLabel : null };
 }
@@ -2482,45 +2343,17 @@ export async function syncLifecyclesWithGmail(
           fromStageLabel: '',
           toStageLabel: clampText(liveParent.stageLabel || item.stageLabel, 40),
         };
-        await commitBatchWithFallback(
-          () => {
-            const batch = writeBatch(db);
-            batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-              replyStatus: 'replied',
-              lastInboundAtMs: repliedAtMs,
-              snippet,
-              historyCount: nextHistoryCount,
-              updatedAt: serverTimestamp(),
-            });
-            batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-              ...ev,
-              createdAt: serverTimestamp(),
-            });
-            return batch;
+        await commitParentUpdateThenEvents({
+          safeCaseId,
+          updateFields: {
+            replyStatus: 'replied',
+            lastInboundAtMs: repliedAtMs,
+            snippet,
+            historyCount: nextHistoryCount,
           },
-          [
-            {
-              type: 'update',
-              path: docPath,
-              data: {
-                replyStatus: 'replied',
-                lastInboundAtMs: repliedAtMs,
-                snippet,
-                historyCount: nextHistoryCount,
-                updatedAt: REST_SERVER_TIMESTAMP,
-              },
-            },
-            {
-              type: 'set',
-              path: `${docPath}/events/${eventId}`,
-              exists: false,
-              data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-            },
-          ],
-          docPath,
-          LIFECYCLES_MUTATED_EVENT,
-          'Aggiornamento risposta ricevuta scaduto.'
-        );
+          events: [{ id: eventId, data: ev }],
+          timeoutMessage: 'Aggiornamento risposta ricevuta scaduto.',
+        });
         repliedCount += 1;
       } else if (item.dueAtMs > 0 && item.dueAtMs <= nowMs && item.replyStatus === 'waiting') {
         await commitBatchWithFallback(
@@ -3305,32 +3138,66 @@ async function commitProjectItemChunks(
   // Keep each follow-up batch <= 3 items (<= 9 rule lookups) to stay safely under both 10 and 20 lookup caps.
   for (let i = 0; i < items.length; i += 3) {
     const chunk = items.slice(i, i + 3);
-    await commitBatchWithFallback(
-      () => {
-        const batch = writeBatch(db);
-        for (const it of chunk) {
-          batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
-            ...it.payload,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-        return batch;
-      },
-      chunk.map((it) => ({
-        type: 'set' as const,
-        path: `${docPath}/items/${it.id}`,
-        exists: false,
-        data: {
-          ...it.payload,
-          createdAt: REST_SERVER_TIMESTAMP,
-          updatedAt: REST_SERVER_TIMESTAMP,
+    try {
+      await commitBatchWithFallback(
+        () => {
+          const batch = writeBatch(db);
+          for (const it of chunk) {
+            batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+              ...it.payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return batch;
         },
-      })),
-      `${docPath}/items/${chunk[0].id}`,
-      LIFECYCLES_MUTATED_EVENT,
-      timeoutMessage
-    );
+        chunk.map((it) => ({
+          type: 'set' as const,
+          path: `${docPath}/items/${it.id}`,
+          exists: false,
+          data: {
+            ...it.payload,
+            createdAt: REST_SERVER_TIMESTAMP,
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        })),
+        `${docPath}/items/${chunk[0].id}`,
+        LIFECYCLES_MUTATED_EVENT,
+        timeoutMessage
+      );
+    } catch {
+      // Fallback per-item so an already-existing item never blocks new items in the same chunk.
+      for (const it of chunk) {
+        const already = await projectItemExists(safeCaseId, it.id);
+        if (already) continue;
+        await commitBatchWithFallback(
+          () => {
+            const batch = writeBatch(db);
+            batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+              ...it.payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            return batch;
+          },
+          [
+            {
+              type: 'set' as const,
+              path: `${docPath}/items/${it.id}`,
+              exists: false,
+              data: {
+                ...it.payload,
+                createdAt: REST_SERVER_TIMESTAMP,
+                updatedAt: REST_SERVER_TIMESTAMP,
+              },
+            },
+          ],
+          `${docPath}/items/${it.id}`,
+          LIFECYCLES_MUTATED_EVENT,
+          timeoutMessage
+        );
+      }
+    }
   }
 }
 
@@ -3660,7 +3527,6 @@ export async function toggleProjectStatus(params: {
 }): Promise<void> {
   const actor = requireVerifiedUser();
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   const liveParent = await readLiveLifecycleParent(safeCaseId, params.project);
   const eventId = makeEventId(params.nextClosed ? 'cls' : 'rop');
   const nowMs = Date.now();
@@ -3692,39 +3558,12 @@ export async function toggleProjectStatus(params: {
       fromStageLabel: 'Aperto',
       toStageLabel: 'Chiuso',
     };
-    await commitBatchWithFallback(
-      () => {
-        const batch = writeBatch(db);
-        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-          ...updateFields,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-        return batch;
-      },
-      [
-        {
-          type: 'update',
-          path: docPath,
-          data: {
-            ...updateFields,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-        {
-          type: 'set',
-          path: `${docPath}/events/${eventId}`,
-          exists: false,
-          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-        },
-      ],
-      docPath,
-      LIFECYCLES_MUTATED_EVENT,
-      'Chiusura progetto scaduta: riprova.'
-    );
+    await commitParentUpdateThenEvents({
+      safeCaseId,
+      updateFields,
+      events: [{ id: eventId, data: ev }],
+      timeoutMessage: 'Chiusura progetto scaduta: riprova.',
+    });
   } else if (!params.nextClosed && liveParent.isClosed) {
     const updateFields = {
       stageId: 'aperto',
@@ -3749,39 +3588,12 @@ export async function toggleProjectStatus(params: {
       fromStageLabel: 'Chiuso',
       toStageLabel: 'Aperto',
     };
-    await commitBatchWithFallback(
-      () => {
-        const batch = writeBatch(db);
-        batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-          ...updateFields,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-          ...ev,
-          createdAt: serverTimestamp(),
-        });
-        return batch;
-      },
-      [
-        {
-          type: 'update',
-          path: docPath,
-          data: {
-            ...updateFields,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-        {
-          type: 'set',
-          path: `${docPath}/events/${eventId}`,
-          exists: false,
-          data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-        },
-      ],
-      docPath,
-      LIFECYCLES_MUTATED_EVENT,
-      'Riapertura progetto scaduta: riprova.'
-    );
+    await commitParentUpdateThenEvents({
+      safeCaseId,
+      updateFields,
+      events: [{ id: eventId, data: ev }],
+      timeoutMessage: 'Riapertura progetto scaduta: riprova.',
+    });
   }
 }
 
@@ -3983,69 +3795,21 @@ export async function addThreadToProject(params: {
 
   const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
-  // Batch 1: parent update + 1 event + up to 2 item creates (<= 8 rule lookups total).
-  const initialItems = subCreates.slice(0, 2);
-  const remainingItems = subCreates.slice(2);
-
-  await commitBatchWithFallback(
-    () => {
-      const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        linkedThreadIds: nextThreadIds,
-        snippet: nextSnippet,
-        historyCount: nextHistoryCount,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
-      for (const it of initialItems) {
-        batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
-          ...it.payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      return batch;
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      linkedThreadIds: nextThreadIds,
+      snippet: nextSnippet,
+      historyCount: nextHistoryCount,
     },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          linkedThreadIds: nextThreadIds,
-          snippet: nextSnippet,
-          historyCount: nextHistoryCount,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
-      ...initialItems.map((it) => ({
-        type: 'set' as const,
-        path: `${docPath}/items/${it.id}`,
-        exists: false,
-        data: {
-          ...it.payload,
-          createdAt: REST_SERVER_TIMESTAMP,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      })),
-    ],
-    docPath,
-    LIFECYCLES_MUTATED_EVENT,
-    'Collegamento conversazione al progetto scaduto: riprova.'
-  );
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Collegamento conversazione al progetto scaduto: riprova.',
+  });
 
-  if (remainingItems.length > 0) {
+  if (subCreates.length > 0) {
     await commitProjectItemChunks(
       safeCaseId,
-      remainingItems,
+      subCreates,
       'Salvataggio risorse collegate alla conversazione scaduto: riprova.'
     );
   }
@@ -4093,45 +3857,27 @@ export async function removeThreadFromProject(
     toStageLabel: clampText(liveParent.stageLabel || project.stageLabel || 'Aperto', 40),
   };
 
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      linkedThreadIds: nextThreadIds,
+      historyCount: nextHistoryCount,
+    },
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Scollegamento conversazione scaduto: riprova.',
+  });
+
+  const itemPath = `${docPath}/items/${targetItemId}`;
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        linkedThreadIds: nextThreadIds,
-        historyCount: nextHistoryCount,
-        updatedAt: serverTimestamp(),
-      });
       batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', targetItemId));
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
       return batch;
     },
-    [
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          linkedThreadIds: nextThreadIds,
-          historyCount: nextHistoryCount,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'delete',
-        path: `${docPath}/items/${targetItemId}`,
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
-    ],
-    docPath,
+    [{ type: 'delete', path: itemPath }],
+    itemPath,
     LIFECYCLES_MUTATED_EVENT,
-    'Scollegamento conversazione scaduto: riprova.'
+    'Rimozione conversazione scaduta: riprova.'
   );
 }
 
@@ -4226,14 +3972,6 @@ export async function addProjectItem(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
-        historyCount: nextHistoryCount,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eventId), {
-        ...ev,
-        createdAt: serverTimestamp(),
-      });
       return batch;
     },
     [
@@ -4247,25 +3985,18 @@ export async function addProjectItem(
           updatedAt: REST_SERVER_TIMESTAMP,
         },
       },
-      {
-        type: 'update',
-        path: docPath,
-        data: {
-          historyCount: nextHistoryCount,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      },
-      {
-        type: 'set',
-        path: `${docPath}/events/${eventId}`,
-        exists: false,
-        data: { ...ev, createdAt: REST_SERVER_TIMESTAMP },
-      },
     ],
     itemPath,
     LIFECYCLES_MUTATED_EVENT,
     'Salvataggio elemento progetto scaduto: riprova.'
   );
+
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: { historyCount: nextHistoryCount },
+    events: [{ id: eventId, data: ev }],
+    timeoutMessage: 'Aggiornamento cronologia progetto scaduto: riprova.',
+  });
 
   return { itemId, alreadyExisted: false };
 }

@@ -909,78 +909,83 @@ async function batchGetThreadsMetadata(
   const results = new Map<string, BatchThreadMeta>();
   if (threadIds.length === 0) return results;
 
-  const boundary = `zeno_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const bodyLines: string[] = [];
+  const CHUNK_SIZE = 50;
+  for (let offset = 0; offset < threadIds.length; offset += CHUNK_SIZE) {
+    if (signal?.aborted) break;
+    const chunk = threadIds.slice(offset, offset + CHUNK_SIZE);
+    const boundary = `zeno_batch_${Date.now()}_${offset}_${Math.random().toString(36).slice(2)}`;
+    const bodyLines: string[] = [];
 
-  for (let i = 0; i < threadIds.length; i++) {
-    const tid = threadIds[i];
-    bodyLines.push(`--${boundary}`);
-    bodyLines.push('Content-Type: application/http');
-    bodyLines.push(`Content-ID: <item-${i}>`);
-    bodyLines.push('');
-    bodyLines.push(
-      `GET /gmail/v1/users/me/threads/${encodeURIComponent(tid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
-    );
-    bodyLines.push('');
-  }
-  bodyLines.push(`--${boundary}--`);
+    for (let i = 0; i < chunk.length; i++) {
+      const tid = chunk[i];
+      bodyLines.push(`--${boundary}`);
+      bodyLines.push('Content-Type: application/http');
+      bodyLines.push(`Content-ID: <item-${offset + i}>`);
+      bodyLines.push('');
+      bodyLines.push(
+        `GET /gmail/v1/users/me/threads/${encodeURIComponent(tid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
+      );
+      bodyLines.push('');
+    }
+    bodyLines.push(`--${boundary}--`);
 
-  const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
-    method: 'POST',
-    signal,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/mixed; boundary=${boundary}`,
-    },
-    body: bodyLines.join('\r\n'),
-  });
+    const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
+      method: 'POST',
+      signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/mixed; boundary=${boundary}`,
+      },
+      body: bodyLines.join('\r\n'),
+    });
 
-  if (res.status === 401) {
-    throw new WorkspaceAuthError();
-  }
-  if (!res.ok) {
-    throw new Error(`Gmail batch error (${res.status})`);
-  }
-
-  const contentType = res.headers.get('content-type') || '';
-  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
-  if (!boundaryMatch) {
-    throw new Error('Risposta batch non valida.');
-  }
-  const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
-  const rawText = await res.text();
-  const parts = rawText.split(`--${respBoundary}`);
-
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed || trimmed === '--') continue;
-
-    // Inner HTTP response starts after the outer MIME headers (first blank line)
-    const outerSplit = trimmed.split(/\r?\n\r?\n/);
-    if (outerSplit.length < 2) continue;
-
-    const httpPart = outerSplit.slice(1).join('\r\n\r\n');
-    const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
-    if (innerBlankIdx < 0) continue;
-
-    const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
-    const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
-
-    const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
-    const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
-    const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
-    if (statusCode === 401) {
+    if (res.status === 401) {
       throw new WorkspaceAuthError();
     }
-    if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+    if (!res.ok) {
+      throw new Error(`Gmail batch error (${res.status})`);
+    }
 
-    try {
-      const parsed = JSON.parse(httpBodyBlock) as BatchThreadMeta;
-      if (parsed?.id) {
-        results.set(parsed.id, parsed);
+    const contentType = res.headers.get('content-type') || '';
+    const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
+    if (!boundaryMatch) {
+      throw new Error('Risposta batch non valida.');
+    }
+    const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
+    const rawText = await res.text();
+    const parts = rawText.split(`--${respBoundary}`);
+
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed === '--') continue;
+
+      // Inner HTTP response starts after the outer MIME headers (first blank line)
+      const outerSplit = trimmed.split(/\r?\n\r?\n/);
+      if (outerSplit.length < 2) continue;
+
+      const httpPart = outerSplit.slice(1).join('\r\n\r\n');
+      const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
+      if (innerBlankIdx < 0) continue;
+
+      const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
+      const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
+
+      const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
+      const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
+      if (statusCode === 401) {
+        throw new WorkspaceAuthError();
       }
-    } catch {
-      // skip malformed batch entry; fallback will pick it up
+      if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+
+      try {
+        const parsed = JSON.parse(httpBodyBlock) as BatchThreadMeta;
+        if (parsed?.id) {
+          results.set(parsed.id, parsed);
+        }
+      } catch {
+        // skip malformed batch entry; fallback will pick it up
+      }
     }
   }
 
@@ -1220,77 +1225,82 @@ async function batchGetMessagesMetadata(
   const results = new Map<string, RawGmailMessage>();
   if (messageIds.length === 0) return results;
 
-  const boundary = `zeno_msg_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const bodyLines: string[] = [];
+  const CHUNK_SIZE = 50;
+  for (let offset = 0; offset < messageIds.length; offset += CHUNK_SIZE) {
+    if (signal?.aborted) break;
+    const chunk = messageIds.slice(offset, offset + CHUNK_SIZE);
+    const boundary = `zeno_msg_batch_${Date.now()}_${offset}_${Math.random().toString(36).slice(2)}`;
+    const bodyLines: string[] = [];
 
-  for (let i = 0; i < messageIds.length; i++) {
-    const mid = messageIds[i];
-    bodyLines.push(`--${boundary}`);
-    bodyLines.push('Content-Type: application/http');
-    bodyLines.push(`Content-ID: <msg-${i}>`);
-    bodyLines.push('');
-    bodyLines.push(
-      `GET /gmail/v1/users/me/messages/${encodeURIComponent(mid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
-    );
-    bodyLines.push('');
-  }
-  bodyLines.push(`--${boundary}--`);
+    for (let i = 0; i < chunk.length; i++) {
+      const mid = chunk[i];
+      bodyLines.push(`--${boundary}`);
+      bodyLines.push('Content-Type: application/http');
+      bodyLines.push(`Content-ID: <msg-${offset + i}>`);
+      bodyLines.push('');
+      bodyLines.push(
+        `GET /gmail/v1/users/me/messages/${encodeURIComponent(mid)}?format=metadata${metadataHeadersQuery} HTTP/1.1`
+      );
+      bodyLines.push('');
+    }
+    bodyLines.push(`--${boundary}--`);
 
-  const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
-    method: 'POST',
-    signal,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/mixed; boundary=${boundary}`,
-    },
-    body: bodyLines.join('\r\n'),
-  });
+    const res = await fetch('https://gmail.googleapis.com/batch/gmail/v1', {
+      method: 'POST',
+      signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/mixed; boundary=${boundary}`,
+      },
+      body: bodyLines.join('\r\n'),
+    });
 
-  if (res.status === 401) {
-    throw new WorkspaceAuthError();
-  }
-  if (!res.ok) {
-    throw new Error(`Gmail message batch error (${res.status})`);
-  }
-
-  const contentType = res.headers.get('content-type') || '';
-  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
-  if (!boundaryMatch) {
-    throw new Error('Risposta batch messaggi non valida.');
-  }
-  const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
-  const rawText = await res.text();
-  const parts = rawText.split(`--${respBoundary}`);
-
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed || trimmed === '--') continue;
-
-    const outerSplit = trimmed.split(/\r?\n\r?\n/);
-    if (outerSplit.length < 2) continue;
-
-    const httpPart = outerSplit.slice(1).join('\r\n\r\n');
-    const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
-    if (innerBlankIdx < 0) continue;
-
-    const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
-    const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
-
-    const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
-    const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
-    const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
-    if (statusCode === 401) {
+    if (res.status === 401) {
       throw new WorkspaceAuthError();
     }
-    if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+    if (!res.ok) {
+      throw new Error(`Gmail message batch error (${res.status})`);
+    }
 
-    try {
-      const parsed = JSON.parse(httpBodyBlock) as RawGmailMessage;
-      if (parsed?.id) {
-        results.set(parsed.id, parsed);
+    const contentType = res.headers.get('content-type') || '';
+    const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
+    if (!boundaryMatch) {
+      throw new Error('Risposta batch messaggi non valida.');
+    }
+    const respBoundary = boundaryMatch[1].replace(/^"|"$/g, '');
+    const rawText = await res.text();
+    const parts = rawText.split(`--${respBoundary}`);
+
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed === '--') continue;
+
+      const outerSplit = trimmed.split(/\r?\n\r?\n/);
+      if (outerSplit.length < 2) continue;
+
+      const httpPart = outerSplit.slice(1).join('\r\n\r\n');
+      const innerBlankIdx = httpPart.search(/\r?\n\r?\n/);
+      if (innerBlankIdx < 0) continue;
+
+      const httpHeaderBlock = httpPart.slice(0, innerBlankIdx);
+      const httpBodyBlock = httpPart.slice(innerBlankIdx).trim();
+
+      const statusLine = httpHeaderBlock.split(/\r?\n/)[0] || '';
+      const statusMatch = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
+      if (statusCode === 401) {
+        throw new WorkspaceAuthError();
       }
-    } catch {
-      // skip malformed batch entry
+      if (statusCode < 200 || statusCode >= 300 || !httpBodyBlock) continue;
+
+      try {
+        const parsed = JSON.parse(httpBodyBlock) as RawGmailMessage;
+        if (parsed?.id) {
+          results.set(parsed.id, parsed);
+        }
+      } catch {
+        // skip malformed batch entry
+      }
     }
   }
 
