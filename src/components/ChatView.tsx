@@ -16,10 +16,13 @@ import {
   Send,
   Smile,
   Sticker,
+  UserMinus,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import {
+  addChatSpaceMember,
   batchGetPeopleByChatUserIds,
   ChatAppNotConfiguredError,
   ChatAttachmentMeta,
@@ -31,6 +34,7 @@ import {
   listChatMessages,
   listChatSpaces,
   listDirectoryPeople,
+  removeChatSpaceMember,
   sendChatMessage,
   setupDirectMessageSpace,
   setupGroupChatSpace,
@@ -62,6 +66,8 @@ interface ChatViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onDiscoverPresenceEmails?: (emails: string[]) => void;
+  openChatRequest?: { email: string; name?: string; nonce: number } | null;
+  onClearOpenChatRequest?: () => void;
 }
 
 function normalizePersonText(raw: string): string {
@@ -117,6 +123,34 @@ interface PendingLocalAttachment {
   mimeType: string;
   previewUrl?: string;
   isImage: boolean;
+}
+
+interface GroupSpaceMemberItem {
+  membershipName: string;
+  name: string;
+  email?: string;
+  userId?: string;
+  role?: string;
+}
+
+function parseInputEmailList(raw: string): string[] {
+  const tokens = raw
+    .split(/[,;\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const emails: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    const angleMatch = tok.match(/<([^<>\s]+@[^<>\s]+)>/);
+    const candidate = (angleMatch ? angleMatch[1] : tok).trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) continue;
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      emails.push(candidate);
+    }
+  }
+  return emails;
 }
 
 const ChatAttachmentBubble: React.FC<{
@@ -250,6 +284,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onNotify,
   presenceByEmail,
   onDiscoverPresenceEmails,
+  openChatRequest,
+  onClearOpenChatRequest,
 }) => {
   const [spaces, setSpaces] = useState<ChatSpace[]>([]);
   const [spaceLabelMap, setSpaceLabelMap] = useState<Record<string, string>>({});
@@ -258,7 +294,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [chatUserEmailMap, setChatUserEmailMap] = useState<Record<string, string>>({});
   const [chatUserPhotoMap, setChatUserPhotoMap] = useState<Record<string, string>>({});
   const [groupSpaceMembers, setGroupSpaceMembers] = useState<
-    Record<string, { name: string; email?: string; userId?: string }[]>
+    Record<string, GroupSpaceMemberItem[]>
   >({});
   const [myChatUserIds, setMyChatUserIds] = useState<Record<string, string>>({});
   const [activeSpace, setActiveSpace] = useState<ChatSpace | null>(null);
@@ -273,6 +309,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState('');
   const [newSpaceMembers, setNewSpaceMembers] = useState('');
+
+  const [membersModalOpen, setMembersModalOpen] = useState(false);
+  const [loadingGroupMembers, setLoadingGroupMembers] = useState(false);
+  const [addMemberInput, setAddMemberInput] = useState('');
+  const [addingMembers, setAddingMembers] = useState(false);
+  const [confirmRemoveMember, setConfirmRemoveMember] = useState<GroupSpaceMemberItem | null>(
+    null
+  );
+  const [removingMembershipName, setRemovingMembershipName] = useState<string | null>(null);
+  const [memberActionError, setMemberActionError] = useState<string | null>(null);
 
   const [configError, setConfigError] = useState<{ message: string; consoleUrl: string } | null>(
     null
@@ -297,6 +343,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const imageUploadRef = useRef<HTMLInputElement>(null);
   const resizingRef = useRef(false);
   const contactsRef = useRef<WorkspaceContact[]>(contacts);
+  const activeSpaceRef = useRef<ChatSpace | null>(activeSpace);
+  activeSpaceRef.current = activeSpace;
+  const handledChatReqNonceRef = useRef<number>(0);
   const resolvedUserIdsRef = useRef<Set<string>>(new Set());
   const resolvedDmSpacesRef = useRef<Set<string>>(new Set());
 
@@ -497,7 +546,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
       try {
         const list = await listChatSpaces(token);
-        setSpaces(list);
+        setSpaces((prev) => {
+          const ids = new Set(list.map((s) => s.name));
+          const cur = activeSpaceRef.current;
+          const extra =
+            cur && !ids.has(cur.name)
+              ? [prev.find((s) => s.name === cur.name) || cur]
+              : [];
+          return [...extra, ...list];
+        });
         if (list.length > 0) {
           setActiveSpace((prev) => prev || list[0]);
           resolveDmSpaceNames(list);
@@ -564,33 +621,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
     loadSpaces(false);
   }, [loadSpaces]);
 
-  // Resolve Group Space members & their emails so we can show who is online inside Group Spaces
-  useEffect(() => {
-    if (!activeSpace || activeSpace.spaceType === 'DIRECT_MESSAGE' || configError) return;
-    if (groupSpaceMembers[activeSpace.name]) return;
-
-    let cancelled = false;
-    void (async () => {
+  const loadGroupMembers = useCallback(
+    async (spaceName: string, force = false) => {
+      if (!spaceName) return;
+      if (!force && groupSpaceMembers[spaceName]) return;
+      if (force) setLoadingGroupMembers(true);
       try {
-        const members = await listChatMembers(token, activeSpace.name);
+        const members = await listChatMembers(token, spaceName);
         const humans = members.filter((m) => m.member?.type !== 'BOT');
         const currentContacts = contactsRef.current;
         const unresolvedIds: string[] = [];
         const prelim = humans.map((m) => {
-          const dName = m.member?.displayName || 'Collega';
+          const dName = m.member?.displayName || '';
           const uId = m.member?.name || '';
-          const matched = findContactForChatName(dName, currentContacts);
-          if (!matched?.email && uId && !chatUserEmailMap[uId]) {
+          const matched = dName ? findContactForChatName(dName, currentContacts) : undefined;
+          const knownEmail = matched?.email || (uId ? chatUserEmailMap[uId] : undefined);
+          if ((!knownEmail || !dName) && uId) {
             unresolvedIds.push(uId);
           }
           return {
-            name: dName,
+            membershipName: m.name,
+            name: dName || matched?.name || 'Collega Workspace',
             userId: uId || undefined,
-            email: matched?.email || (uId ? chatUserEmailMap[uId] : undefined),
+            email: knownEmail,
+            role: m.role,
           };
         });
 
-        let resolvedPeople: Record<string, { email?: string; photoUrl?: string }> = {};
+        let resolvedPeople: Record<string, { name?: string; email?: string; photoUrl?: string }> =
+          {};
         if (unresolvedIds.length > 0) {
           resolvedPeople = await batchGetPeopleByChatUserIds(token, unresolvedIds);
         }
@@ -598,10 +657,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
         const userEmailUpdates: Record<string, string> = {};
         const userPhotoUpdates: Record<string, string> = {};
         const discovered: string[] = [];
+        let detectedSelfId = '';
+        const cleanSelfEmail = normalizeEmailKey(userEmail);
 
-        const finalMembers = prelim.map((pm) => {
+        const finalMembers: GroupSpaceMemberItem[] = prelim.map((pm) => {
           const p = pm.userId ? resolvedPeople[pm.userId] : undefined;
           const email = pm.email || p?.email;
+          const name =
+            pm.name && pm.name !== 'Collega Workspace'
+              ? pm.name
+              : p?.name || email || 'Collega Workspace';
           if (email && pm.userId) {
             userEmailUpdates[pm.userId] = email;
           }
@@ -609,30 +674,62 @@ export const ChatView: React.FC<ChatViewProps> = ({
             userPhotoUpdates[pm.userId] = p.photoUrl;
           }
           if (email) discovered.push(email);
-          return { ...pm, email };
+          if (
+            !detectedSelfId &&
+            pm.userId &&
+            ((email && cleanSelfEmail && normalizeEmailKey(email) === cleanSelfEmail) ||
+              (userName && normalizePersonText(name) === normalizePersonText(userName)))
+          ) {
+            detectedSelfId = pm.userId;
+          }
+          return {
+            membershipName: pm.membershipName,
+            name,
+            email,
+            userId: pm.userId,
+            role: pm.role,
+          };
         });
 
-        if (!cancelled) {
-          setGroupSpaceMembers((prev) => ({ ...prev, [activeSpace.name]: finalMembers }));
-          if (Object.keys(userEmailUpdates).length > 0) {
-            setChatUserEmailMap((prev) => ({ ...prev, ...userEmailUpdates }));
-          }
-          if (Object.keys(userPhotoUpdates).length > 0) {
-            setChatUserPhotoMap((prev) => ({ ...prev, ...userPhotoUpdates }));
-          }
-          if (discovered.length > 0) {
-            onDiscoverPresenceEmails?.(discovered);
-          }
+        setGroupSpaceMembers((prev) => ({ ...prev, [spaceName]: finalMembers }));
+        if (detectedSelfId) {
+          setMyChatUserIds((prev) =>
+            prev[spaceName] === detectedSelfId ? prev : { ...prev, [spaceName]: detectedSelfId }
+          );
         }
-      } catch {
-        // non-fatal
+        if (Object.keys(userEmailUpdates).length > 0) {
+          setChatUserEmailMap((prev) => ({ ...prev, ...userEmailUpdates }));
+        }
+        if (Object.keys(userPhotoUpdates).length > 0) {
+          setChatUserPhotoMap((prev) => ({ ...prev, ...userPhotoUpdates }));
+        }
+        if (discovered.length > 0) {
+          onDiscoverPresenceEmails?.(discovered);
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        }
+      } finally {
+        if (force) setLoadingGroupMembers(false);
       }
-    })();
+    },
+    [token, groupSpaceMembers, chatUserEmailMap, userEmail, userName, onDiscoverPresenceEmails, onAuthExpired]
+  );
 
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSpace, configError, token, groupSpaceMembers, chatUserEmailMap, onDiscoverPresenceEmails]);
+  // Resolve Group Space members & their emails so we can show who is online inside Group Spaces
+  useEffect(() => {
+    if (!activeSpace || activeSpace.spaceType === 'DIRECT_MESSAGE' || configError) return;
+    if (groupSpaceMembers[activeSpace.name]) return;
+    void loadGroupMembers(activeSpace.name, false);
+  }, [activeSpace, configError, groupSpaceMembers, loadGroupMembers]);
+
+  useEffect(() => {
+    setMembersModalOpen(false);
+    setConfirmRemoveMember(null);
+    setMemberActionError(null);
+    setAddMemberInput('');
+  }, [activeSpace?.name]);
 
   useEffect(() => {
     if (activeSpace && !configError) {
@@ -814,79 +911,88 @@ export const ChatView: React.FC<ChatViewProps> = ({
     });
   };
 
-  const handleOpenOrStartDm = async (email: string, displayName?: string) => {
-    if (!email || startingChatEmail) return;
-    onDiscoverPresenceEmails?.([email]);
-    setStartingChatEmail(email);
-    try {
-      const existing = await findDirectMessageSpace(token, email);
-      if (existing) {
+  const handleOpenOrStartDm = useCallback(
+    async (email: string, displayName?: string) => {
+      if (!email || startingChatEmail) return;
+      onDiscoverPresenceEmails?.([email]);
+      setStartingChatEmail(email);
+      try {
+        const existing = await findDirectMessageSpace(token, email);
+        if (existing) {
+          const enriched: ChatSpace = {
+            ...existing,
+            resolvedDisplayName: displayName || email,
+            partnerEmail: email,
+          };
+          setSpaceLabelMap((prev) => ({
+            ...prev,
+            [existing.name]: displayName || email,
+          }));
+          setSpaceEmailMap((prev) => ({
+            ...prev,
+            [existing.name]: email,
+          }));
+          setSpaces((prev) =>
+            prev.some((s) => s.name === existing.name)
+              ? prev.map((s) => (s.name === existing.name ? enriched : s))
+              : [enriched, ...prev]
+          );
+          setActiveSpace(enriched);
+          setMobileThreadOpen(true);
+          setStartingChatEmail(null);
+          return;
+        }
+
+        const created = await setupDirectMessageSpace(token, email);
         const enriched: ChatSpace = {
-          ...existing,
+          ...created,
           resolvedDisplayName: displayName || email,
           partnerEmail: email,
         };
         setSpaceLabelMap((prev) => ({
           ...prev,
-          [existing.name]: displayName || email,
+          [created.name]: displayName || email,
         }));
         setSpaceEmailMap((prev) => ({
           ...prev,
-          [existing.name]: email,
+          [created.name]: email,
         }));
-        setSpaces((prev) =>
-          prev.some((s) => s.name === existing.name)
-            ? prev.map((s) => (s.name === existing.name ? enriched : s))
-            : [enriched, ...prev]
-        );
+        setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
         setActiveSpace(enriched);
         setMobileThreadOpen(true);
+        onNotify(`Chat avviata con ${displayName || email}.`, 'success');
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (err instanceof ChatAppNotConfiguredError) {
+          setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
+        } else {
+          const rawMsg = err instanceof Error ? err.message : 'Impossibile avviare la conversazione.';
+          const friendly = rawMsg.toLowerCase().includes('permission denied')
+            ? `${rawMsg} — Verifica in Google Cloud Console (Google Chat API > Configurazione > Visibilità) che l'app sia abilitata per tutto il dominio.`
+            : rawMsg;
+          onNotify(friendly, 'error');
+        }
+      } finally {
         setStartingChatEmail(null);
-        return;
       }
+    },
+    [token, startingChatEmail, onDiscoverPresenceEmails, onNotify, onAuthExpired]
+  );
 
-      const created = await setupDirectMessageSpace(token, email);
-      const enriched: ChatSpace = {
-        ...created,
-        resolvedDisplayName: displayName || email,
-        partnerEmail: email,
-      };
-      setSpaceLabelMap((prev) => ({
-        ...prev,
-        [created.name]: displayName || email,
-      }));
-      setSpaceEmailMap((prev) => ({
-        ...prev,
-        [created.name]: email,
-      }));
-      setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
-      setActiveSpace(enriched);
-      setMobileThreadOpen(true);
-      onNotify(`Chat avviata con ${displayName || email}.`, 'success');
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
-      } else if (err instanceof ChatAppNotConfiguredError) {
-        setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
-      } else {
-        const rawMsg = err instanceof Error ? err.message : 'Impossibile avviare la conversazione.';
-        const friendly = rawMsg.toLowerCase().includes('permission denied')
-          ? `${rawMsg} — Verifica in Google Cloud Console (Google Chat API > Configurazione > Visibilità) che l'app sia abilitata per tutto il dominio.`
-          : rawMsg;
-        onNotify(friendly, 'error');
-      }
-    } finally {
-      setStartingChatEmail(null);
-    }
-  };
+  useEffect(() => {
+    if (!openChatRequest?.email) return;
+    if (handledChatReqNonceRef.current === openChatRequest.nonce) return;
+    handledChatReqNonceRef.current = openChatRequest.nonce;
+    const { email: targetEmail, name: targetName } = openChatRequest;
+    onClearOpenChatRequest?.();
+    void handleOpenOrStartDm(targetEmail, targetName);
+  }, [openChatRequest, onClearOpenChatRequest, handleOpenOrStartDm]);
 
   const requestCreateGroupSpace = async () => {
     const cleanName = newSpaceName.trim();
     if (!cleanName || submitting) return;
-    const memberEmails = newSpaceMembers
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.includes('@'));
+    const memberEmails = parseInputEmailList(newSpaceMembers);
 
     setSubmitting(true);
     try {
@@ -898,6 +1004,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setNewSpaceMembers('');
       setNewSpaceOpen(false);
       onNotify(`Spazio "${cleanName}" creato in Google Chat.`, 'success');
+      void loadGroupMembers(created.name, true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
@@ -912,6 +1019,131 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const isMemberSelf = useCallback(
+    (member: GroupSpaceMemberItem, spaceName: string): boolean => {
+      const myId = myChatUserIds[spaceName];
+      if (myId && member.userId && myId === member.userId) return true;
+      const cleanSelf = normalizeEmailKey(userEmail);
+      if (cleanSelf && member.email && normalizeEmailKey(member.email) === cleanSelf) return true;
+      if (userName && member.name && normalizePersonText(member.name) === normalizePersonText(userName)) {
+        return true;
+      }
+      return false;
+    },
+    [myChatUserIds, userEmail, userName]
+  );
+
+  const handleAddMembersToSpace = async () => {
+    if (!activeSpace || addingMembers) return;
+    const candidateEmails = parseInputEmailList(addMemberInput);
+    if (candidateEmails.length === 0) {
+      setMemberActionError('Inserisci almeno un indirizzo email valido.');
+      return;
+    }
+
+    const existingEmails = new Set(
+      (groupSpaceMembers[activeSpace.name] || [])
+        .map((m) => (m.email ? normalizeEmailKey(m.email) : ''))
+        .filter(Boolean)
+    );
+    const toAdd = candidateEmails.filter((em) => !existingEmails.has(normalizeEmailKey(em)));
+    if (toAdd.length === 0) {
+      setMemberActionError('Tutti gli indirizzi inseriti fanno già parte di questo spazio.');
+      return;
+    }
+
+    setAddingMembers(true);
+    setMemberActionError(null);
+    let addedCount = 0;
+    const failed: string[] = [];
+    let lastErrMsg = '';
+
+    try {
+      for (const email of toAdd) {
+        try {
+          await addChatSpaceMember(token, activeSpace.name, email);
+          addedCount++;
+        } catch (err) {
+          if (err instanceof WorkspaceAuthError) {
+            onAuthExpired();
+            return;
+          }
+          if (err instanceof ChatAppNotConfiguredError) {
+            setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
+            return;
+          }
+          failed.push(email);
+          lastErrMsg = err instanceof Error ? err.message : 'Errore sconosciuto';
+        }
+      }
+
+      if (addedCount > 0) {
+        setAddMemberInput(failed.join(', '));
+        await loadGroupMembers(activeSpace.name, true);
+        onNotify(
+          addedCount === 1
+            ? `Membro aggiunto allo spazio.`
+            : `${addedCount} membri aggiunti allo spazio.`,
+          'success'
+        );
+      }
+
+      if (failed.length > 0) {
+        const friendlyErr = lastErrMsg.toLowerCase().includes('permission')
+          ? `${lastErrMsg} (Solo i gestori dello spazio possono aggiungere nuovi membri.)`
+          : lastErrMsg;
+        setMemberActionError(
+          `Impossibile aggiungere ${failed.join(', ')}: ${friendlyErr}`
+        );
+      }
+    } finally {
+      setAddingMembers(false);
+    }
+  };
+
+  const handleConfirmRemoveMember = async () => {
+    if (!activeSpace || !confirmRemoveMember || removingMembershipName) return;
+    const target = confirmRemoveMember;
+    const spaceName = activeSpace.name;
+    const spaceTitle = getSpaceTitle(activeSpace);
+    const removingSelf = isMemberSelf(target, spaceName);
+
+    setRemovingMembershipName(target.membershipName);
+    setMemberActionError(null);
+    try {
+      await removeChatSpaceMember(token, target.membershipName);
+      setConfirmRemoveMember(null);
+
+      if (removingSelf) {
+        setMembersModalOpen(false);
+        setSpaces((prev) => {
+          const next = prev.filter((s) => s.name !== spaceName);
+          setActiveSpace(next[0] || null);
+          return next;
+        });
+        onNotify(`Hai lasciato lo spazio "${spaceTitle}".`, 'success');
+      } else {
+        await loadGroupMembers(spaceName, true);
+        onNotify(`${target.name} rimosso dallo spazio.`, 'success');
+      }
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+      } else if (err instanceof ChatAppNotConfiguredError) {
+        setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
+      } else {
+        const rawMsg = err instanceof Error ? err.message : 'Rimozione non riuscita.';
+        const friendly = rawMsg.toLowerCase().includes('permission')
+          ? `${rawMsg} (Solo i gestori dello spazio possono rimuovere altri membri.)`
+          : rawMsg;
+        setMemberActionError(friendly);
+        onNotify(friendly, 'error');
+      }
+    } finally {
+      setRemovingMembershipName(null);
     }
   };
 
@@ -1506,16 +1738,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </p>
                   </div>
                 </div>
-                {isMobile && (
-                  <button
-                    type="button"
-                    onClick={() => loadMessages(activeSpace, false)}
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                    aria-label="Aggiorna messaggi"
-                  >
-                    <RefreshCw className={`h-4 w-4 ${loadingMsgs ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
+                <div className="flex shrink-0 items-center gap-2">
+                  {activeSpace.spaceType !== 'DIRECT_MESSAGE' && !activeSpace.singleUserBotDm && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMemberActionError(null);
+                        setConfirmRemoveMember(null);
+                        setAddMemberInput('');
+                        setMembersModalOpen(true);
+                        void loadGroupMembers(activeSpace.name, true);
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:text-[#479EF5]"
+                      title="Visualizza, aggiungi o rimuovi membri di questo spazio"
+                    >
+                      <Users className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      <span>
+                        {isMobile
+                          ? groupSpaceMembers[activeSpace.name]?.length ?? 'Membri'
+                          : `Membri (${groupSpaceMembers[activeSpace.name]?.length ?? '…'})`}
+                      </span>
+                    </button>
+                  )}
+                  {isMobile && (
+                    <button
+                      type="button"
+                      onClick={() => loadMessages(activeSpace, false)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      aria-label="Aggiorna messaggi"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${loadingMsgs ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1890,6 +2145,232 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Group Space Members Management Modal */}
+      {membersModalOpen &&
+        activeSpace &&
+        activeSpace.spaceType !== 'DIRECT_MESSAGE' &&
+        !activeSpace.singleUserBotDm && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !addingMembers && !removingMembershipName) {
+                setMembersModalOpen(false);
+              }
+            }}
+          >
+            <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#0F6CBD]/10 text-[#0F6CBD] dark:bg-[#479EF5]/15 dark:text-[#479EF5]">
+                    <Users className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
+                      Membri di «{getSpaceTitle(activeSpace)}»
+                    </h3>
+                    <p className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      {(groupSpaceMembers[activeSpace.name] || []).length} partecipanti
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loadingGroupMembers}
+                    onClick={() => void loadGroupMembers(activeSpace.name, true)}
+                    title="Aggiorna elenco membri"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${loadingGroupMembers ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={addingMembers || Boolean(removingMembershipName)}
+                    onClick={() => setMembersModalOpen(false)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    aria-label="Chiudi gestione membri"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Add member bar */}
+              <div className="border-b border-slate-200 bg-slate-50/70 px-5 py-3.5 dark:border-slate-800 dark:bg-slate-950/50">
+                <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Aggiungi membro allo spazio
+                </label>
+                <div className="flex items-center gap-2">
+                  <EmailContactInput
+                    multiple
+                    value={addMemberInput}
+                    onChange={(val) => {
+                      setAddMemberInput(val);
+                      if (memberActionError) setMemberActionError(null);
+                    }}
+                    contacts={contacts}
+                    excludeEmails={(groupSpaceMembers[activeSpace.name] || [])
+                      .map((m) => m.email || '')
+                      .filter(Boolean)}
+                    placeholder="Nome o email collega (separati da virgola)..."
+                    className="flex-1"
+                    inputClassName="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    disabled={addingMembers || !addMemberInput.trim()}
+                    onClick={() => void handleAddMembersToSpace()}
+                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {addingMembers ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <UserPlus className="h-3.5 w-3.5" />
+                    )}
+                    Aggiungi
+                  </button>
+                </div>
+                {memberActionError && (
+                  <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                    {memberActionError}
+                  </p>
+                )}
+              </div>
+
+              {/* Explicit Removal Confirmation Banner */}
+              {confirmRemoveMember && (
+                <div className="border-b border-rose-200 bg-rose-50/90 px-5 py-3 dark:border-rose-900/60 dark:bg-rose-950/40">
+                  <p className="text-xs font-semibold text-rose-900 dark:text-rose-200">
+                    {isMemberSelf(confirmRemoveMember, activeSpace.name)
+                      ? `Vuoi uscire dallo spazio «${getSpaceTitle(activeSpace)}»?`
+                      : `Rimuovere ${confirmRemoveMember.name}${
+                          confirmRemoveMember.email ? ` (${confirmRemoveMember.email})` : ''
+                        } dallo spazio «${getSpaceTitle(activeSpace)}»?`}
+                  </p>
+                  <div className="mt-2.5 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(removingMembershipName)}
+                      onClick={() => setConfirmRemoveMember(null)}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      Annulla
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(removingMembershipName)}
+                      onClick={() => void handleConfirmRemoveMember()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {removingMembershipName === confirmRemoveMember.membershipName ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <UserMinus className="h-3.5 w-3.5" />
+                      )}
+                      {isMemberSelf(confirmRemoveMember, activeSpace.name)
+                        ? 'Conferma uscita'
+                        : 'Conferma rimozione'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Current Members List */}
+              <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                {loadingGroupMembers && (groupSpaceMembers[activeSpace.name] || []).length === 0 ? (
+                  <div className="space-y-2 p-4">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className="h-11 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800"
+                      />
+                    ))}
+                  </div>
+                ) : (groupSpaceMembers[activeSpace.name] || []).length === 0 ? (
+                  <div className="px-5 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Nessun partecipante trovato per questo spazio.
+                  </div>
+                ) : (
+                  (groupSpaceMembers[activeSpace.name] || []).map((member) => {
+                    const self = isMemberSelf(member, activeSpace.name);
+                    const presence = resolvePresence(member.email) || 'offline';
+                    const presenceMeta = PRESENCE_META[presence];
+                    const isManager = member.role === 'ROLE_MANAGER';
+                    const isPendingConfirm =
+                      confirmRemoveMember?.membershipName === member.membershipName;
+                    return (
+                      <div
+                        key={member.membershipName}
+                        className="flex items-center justify-between gap-3 px-5 py-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <UserAvatar
+                            name={member.name}
+                            email={member.email}
+                            photoUrl={member.userId ? chatUserPhotoMap[member.userId] : undefined}
+                            contacts={contacts}
+                            selfEmail={userEmail}
+                            selfPhotoUrl={selfPhotoUrl}
+                            presenceStatus={presence}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <span className="truncate font-semibold text-slate-900 dark:text-white">
+                                {member.name}
+                              </span>
+                              {self && (
+                                <span className="text-[11px] font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+                                  · Tu
+                                </span>
+                              )}
+                              {isManager && (
+                                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                  · Gestore
+                                </span>
+                              )}
+                            </div>
+                            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {member.email ? `${member.email} · ` : ''}
+                              <span
+                                style={{
+                                  color: presence === 'offline' ? '#64748b' : presenceMeta.dotColor,
+                                }}
+                              >
+                                {presenceMeta.label}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={Boolean(removingMembershipName) || addingMembers}
+                          onClick={() => {
+                            setMemberActionError(null);
+                            setConfirmRemoveMember(isPendingConfirm ? null : member);
+                          }}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-45 ${
+                            isPendingConfirm
+                              ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-rose-900/60 dark:hover:bg-rose-950/40 dark:hover:text-rose-300'
+                          }`}
+                          title={self ? 'Esci da questo spazio' : `Rimuovi ${member.name} dallo spazio`}
+                        >
+                          <UserMinus className="h-3 w-3" />
+                          <span>{self ? 'Esci' : 'Rimuovi'}</span>
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   );
 };

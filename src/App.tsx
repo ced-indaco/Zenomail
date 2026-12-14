@@ -241,6 +241,11 @@ export default function App() {
     threadId: string;
     nonce: number;
   } | null>(null);
+  const [openChatRequest, setOpenChatRequest] = useState<{
+    email: string;
+    name?: string;
+    nonce: number;
+  } | null>(null);
   const [lifecycles, setLifecycles] = useState<ZenoEmailLifecycle[]>([]);
   const lifecyclesRef = useRef<ZenoEmailLifecycle[]>([]);
   const [lifecycleTemplates, setLifecycleTemplates] = useState<ZenoLifecycleTemplate[]>(
@@ -1457,6 +1462,13 @@ export default function App() {
     });
   }, []);
 
+  const handleStartChatWith = useCallback((email: string, name?: string) => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) return;
+    setOpenChatRequest({ email: cleanEmail, name, nonce: Date.now() });
+    setActiveModule('chat');
+  }, []);
+
   useEffect(() => {
     const cleanSelf = normalizeEmailKey(user?.email || '');
     const allEmails = Array.from(
@@ -2499,7 +2511,7 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               setPresenceMenuOpen(false);
-                              setActiveModule('chat');
+                              handleStartChatWith(colleague.email, colleague.name);
                             }}
                             title={`Apri Chat — ${colleague.email}`}
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -3293,6 +3305,8 @@ export default function App() {
               }}
               onContactsChanged={loadWorkspaceContacts}
               presenceByEmail={presenceByEmail}
+              onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
+              onStartChat={handleStartChatWith}
               onOpenRulesModule={() => setActiveModule('rules')}
               onOpenSharedThread={(sharedThreadId) => {
                 setOpenSharedThreadRequest({ threadDocId: sharedThreadId, nonce: Date.now() });
@@ -3346,10 +3360,12 @@ export default function App() {
             <ContactsView
               key={userEmail || 'anon'}
               token={token}
+              userEmail={userEmail}
               isMobile={isMobile}
               contacts={contacts}
               loading={loadingContacts}
               onRefresh={loadWorkspaceContacts}
+              onStartChat={handleStartChatWith}
               onComposeTo={(email, name) => {
                 handleOpenCompose({
                   mode: 'new',
@@ -3553,6 +3569,8 @@ export default function App() {
               }}
               presenceByEmail={presenceByEmail}
               onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
+              openChatRequest={openChatRequest}
+              onClearOpenChatRequest={() => setOpenChatRequest(null)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />

@@ -48,6 +48,7 @@ import {
   Maximize2,
   Menu,
   MessageCircle,
+  MessageSquare,
   MessagesSquare,
   Minimize2,
   MonitorUp,
@@ -323,6 +324,8 @@ interface MailViewProps {
   onFollowUpsChanged?: () => void;
   onContactsChanged?: () => Promise<void> | void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
+  onDiscoverPresenceEmails?: (emails: string[]) => void;
+  onStartChat?: (email: string, name?: string) => void;
   onOpenRulesModule?: () => void;
   onOpenSharedThread?: (sharedThreadId: string) => void;
   lifecycles?: ZenoEmailLifecycle[];
@@ -482,6 +485,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onFollowUpsChanged,
   onContactsChanged,
   presenceByEmail,
+  onDiscoverPresenceEmails,
+  onStartChat,
   onOpenRulesModule,
   onOpenSharedThread,
   lifecycles = [],
@@ -4900,6 +4905,22 @@ export const MailView: React.FC<MailViewProps> = ({
     return key ? presenceByEmail[key] : undefined;
   };
 
+  useEffect(() => {
+    if (!onDiscoverPresenceEmails) return;
+    const candidates: string[] = [];
+    if (activeThread) {
+      for (const m of activeThread.messages) {
+        if (m.fromEmail) candidates.push(m.fromEmail);
+      }
+    }
+    if (openedMsgEmail?.senderEmail) {
+      candidates.push(openedMsgEmail.senderEmail);
+    }
+    if (candidates.length > 0) {
+      onDiscoverPresenceEmails(candidates);
+    }
+  }, [activeThread, openedMsgEmail, onDiscoverPresenceEmails]);
+
   const runPrintDoc = async (docData: PrintableEmailDocument) => {
     try {
       await printEmailDocument(docData);
@@ -6122,29 +6143,50 @@ export const MailView: React.FC<MailViewProps> = ({
                               msg.fromEmail.trim().toLowerCase()
                             );
                             const isPersonal = matched?.source === 'personal';
+                            const isSelfSender =
+                              Boolean(userEmail) &&
+                              normalizeEmailKey(msg.fromEmail) === normalizeEmailKey(userEmail);
+                            const isSenderOnline =
+                              !isSelfSender && resolvePresence(msg.fromEmail) === 'online';
                             return (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openQuickContactEdit(msg.fromEmail, msg.fromName);
-                                }}
-                                title={
-                                  isPersonal
-                                    ? 'Modifica scheda contatto in 1 click'
-                                    : 'Salva o modifica contatto in Google Contacts'
-                                }
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
-                              >
-                                {isPersonal ? (
-                                  <Pencil className="h-3 w-3" />
-                                ) : (
-                                  <UserPlus className="h-3 w-3" />
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openQuickContactEdit(msg.fromEmail, msg.fromName);
+                                  }}
+                                  title={
+                                    isPersonal
+                                      ? 'Modifica scheda contatto in 1 click'
+                                      : 'Salva o modifica contatto in Google Contacts'
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                                >
+                                  {isPersonal ? (
+                                    <Pencil className="h-3 w-3" />
+                                  ) : (
+                                    <UserPlus className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
+                                  </span>
+                                </button>
+                                {isSenderOnline && onStartChat && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onStartChat(msg.fromEmail, msg.fromName);
+                                    }}
+                                    title={`Avvia chat su Google Chat con ${msg.fromName || msg.fromEmail}`}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                                  >
+                                    <MessageSquare className="h-3 w-3" />
+                                    <span>Avvia chat</span>
+                                  </button>
                                 )}
-                                <span>
-                                  {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
-                                </span>
-                              </button>
+                              </>
                             );
                           })()}
                       </div>
@@ -9614,23 +9656,46 @@ export const MailView: React.FC<MailViewProps> = ({
                                 : ''}
                             </span>
                             {openedMsgEmail.senderEmail && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openQuickContactEdit(
-                                    openedMsgEmail.senderEmail,
-                                    openedMsgEmail.senderName
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
-                                title="Modifica o salva questo contatto in Google Contacts"
-                              >
-                                <Pencil className="h-3 w-3" />
-                                {contactByEmail.get(openedMsgEmail.senderEmail.toLowerCase())?.source ===
-                                'personal'
-                                  ? 'Modifica contatto'
-                                  : 'Salva contatto'}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openQuickContactEdit(
+                                      openedMsgEmail.senderEmail,
+                                      openedMsgEmail.senderName
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                                  title="Modifica o salva questo contatto in Google Contacts"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  {contactByEmail.get(openedMsgEmail.senderEmail.toLowerCase())?.source ===
+                                  'personal'
+                                    ? 'Modifica contatto'
+                                    : 'Salva contatto'}
+                                </button>
+                                {onStartChat &&
+                                  normalizeEmailKey(openedMsgEmail.senderEmail) !==
+                                    normalizeEmailKey(userEmail) &&
+                                  resolvePresence(openedMsgEmail.senderEmail) === 'online' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onStartChat(
+                                          openedMsgEmail.senderEmail,
+                                          openedMsgEmail.senderName
+                                        )
+                                      }
+                                      title={`Avvia chat su Google Chat con ${
+                                        openedMsgEmail.senderName || openedMsgEmail.senderEmail
+                                      }`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                                    >
+                                      <MessageSquare className="h-3 w-3" />
+                                      <span>Avvia chat</span>
+                                    </button>
+                                  )}
+                              </>
                             )}
                           </div>
                           <p className="mt-0.5 text-xs text-slate-500">

@@ -1525,16 +1525,76 @@ export async function listChatMembers(
   spaceName: string
 ): Promise<ChatMembership[]> {
   try {
-    const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/members?pageSize=20`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.status === 401) throw new WorkspaceAuthError();
-    if (!res.ok) return [];
-    const data = (await res.json()) as { memberships?: ChatMembership[] };
-    return data.memberships || [];
+    const all: ChatMembership[] = [];
+    let pageToken = '';
+    for (let page = 0; page < 4; page++) {
+      const qs = new URLSearchParams({ pageSize: '100' });
+      if (pageToken) qs.set('pageToken', pageToken);
+      const res = await fetch(
+        `https://chat.googleapis.com/v1/${spaceName}/members?${qs.toString()}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (res.status === 401) throw new WorkspaceAuthError();
+      if (!res.ok) return all;
+      const data = (await res.json()) as {
+        memberships?: ChatMembership[];
+        nextPageToken?: string;
+      };
+      if (Array.isArray(data.memberships)) {
+        all.push(...data.memberships);
+      }
+      if (!data.nextPageToken) break;
+      pageToken = data.nextPageToken;
+    }
+    return all;
   } catch (err) {
     if (err instanceof WorkspaceAuthError) throw err;
     return [];
+  }
+}
+
+export async function addChatSpaceMember(
+  token: string,
+  spaceName: string,
+  email: string
+): Promise<ChatMembership> {
+  const cleanEmail = email.trim();
+  const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/members`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      member: {
+        name: `users/${cleanEmail}`,
+        type: 'HUMAN',
+      },
+    }),
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
+  }
+  return (await res.json()) as ChatMembership;
+}
+
+export async function removeChatSpaceMember(
+  token: string,
+  membershipName: string
+): Promise<void> {
+  const cleanName = membershipName.replace(/^\/+/, '');
+  const res = await fetch(`https://chat.googleapis.com/v1/${cleanName}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    handleChatHttpError(res.status, await res.text());
   }
 }
 

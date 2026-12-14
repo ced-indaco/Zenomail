@@ -8,6 +8,7 @@ import {
   Inbox,
   Loader2,
   Mail,
+  MessageSquare,
   Pencil,
   Phone,
   Plus,
@@ -33,11 +34,13 @@ import { UserAvatar } from './UserAvatar';
 
 interface ContactsViewProps {
   token: string;
+  userEmail?: string;
   isMobile?: boolean;
   contacts: WorkspaceContact[];
   loading: boolean;
   onRefresh: () => Promise<void>;
   onComposeTo: (email: string, name?: string) => void;
+  onStartChat?: (email: string, name?: string) => void;
   onOpenThreadInMail?: (threadId: string) => void;
   onSearchInMail?: (query: string) => void;
   onAuthExpired: () => void;
@@ -47,11 +50,13 @@ interface ContactsViewProps {
 
 export const ContactsView: React.FC<ContactsViewProps> = ({
   token,
+  userEmail = '',
   isMobile = false,
   contacts,
   loading,
   onRefresh,
   onComposeTo,
+  onStartChat,
   onOpenThreadInMail,
   onSearchInMail,
   onAuthExpired,
@@ -663,6 +668,21 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     <Pencil className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                     {selected.source === 'personal' ? 'Modifica' : 'Modifica / Copia'}
                   </button>
+                  {selected.email &&
+                    onStartChat &&
+                    (!userEmail ||
+                      normalizeEmailKey(selected.email) !== normalizeEmailKey(userEmail)) &&
+                    presenceByEmail?.[normalizeEmailKey(selected.email)] === 'online' && (
+                      <button
+                        type="button"
+                        onClick={() => onStartChat(selected.email, selected.name)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                        title={`Avvia chat su Google Chat con ${selected.name || selected.email}`}
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        Avvia chat
+                      </button>
+                    )}
                   {selected.email && (
                     <button
                       type="button"
