@@ -142,6 +142,8 @@ import { ContactsView } from './components/ContactsView';
 import { TasksView } from './components/TasksView';
 import { DriveView } from './components/DriveView';
 import { ChatView } from './components/ChatView';
+import { DetachedChatPopup } from './components/DetachedChatPopup';
+import type { DetachedChatTarget } from './components/chatShared';
 import { MeetView } from './components/MeetView';
 import { RulesView } from './components/RulesView';
 import { NotesView } from './components/NotesView';
@@ -242,10 +244,18 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [openChatRequest, setOpenChatRequest] = useState<{
-    email: string;
+    email?: string;
     name?: string;
+    spaceName?: string;
     nonce: number;
   } | null>(null);
+  const [detachedChat, setDetachedChat] = useState<DetachedChatTarget | null>(null);
+  const [detachedChatMinimized, setDetachedChatMinimized] = useState(false);
+  const [detachedChatUnread, setDetachedChatUnread] = useState(0);
+  const detachedChatRef = useRef<{ spaceName: string; minimized: boolean } | null>(null);
+  detachedChatRef.current = detachedChat
+    ? { spaceName: detachedChat.space.name, minimized: detachedChatMinimized }
+    : null;
   const [lifecycles, setLifecycles] = useState<ZenoEmailLifecycle[]>([]);
   const lifecyclesRef = useRef<ZenoEmailLifecycle[]>([]);
   const [lifecycleTemplates, setLifecycleTemplates] = useState<ZenoLifecycleTemplate[]>(
@@ -1113,8 +1123,15 @@ export default function App() {
                   (selfName && senderNameLower === selfName) ||
                   (selfEmail && newest.sender?.name === `users/${selfEmail}`);
                 if (!isSelf) {
+                  const isViewingInPopup =
+                    detachedChatRef.current?.spaceName === sp.name &&
+                    !detachedChatRef.current.minimized;
                   const isViewingSpace =
-                    activeModuleRef.current === 'chat' && activeChatSpaceRef.current === sp.name;
+                    (activeModuleRef.current === 'chat' && activeChatSpaceRef.current === sp.name) ||
+                    isViewingInPopup;
+                  if (detachedChatRef.current?.spaceName === sp.name && detachedChatRef.current.minimized) {
+                    setDetachedChatUnread((n) => n + 1);
+                  }
                   if (!isViewingSpace) {
                     setChatUnreadBySpace((prev) => ({
                       ...prev,
@@ -1152,6 +1169,9 @@ export default function App() {
         prevInboxHistoryIdRef.current = null;
         setUnreadCount(0);
         setChatUnreadBySpace({});
+        setDetachedChat(null);
+        setDetachedChatMinimized(false);
+        setDetachedChatUnread(0);
         chatLastSeenMsgRef.current = {};
         chatNotifiedMsgNamesRef.current.clear();
         chatUnavailableRef.current = false;
@@ -3571,6 +3591,18 @@ export default function App() {
               onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
               openChatRequest={openChatRequest}
               onClearOpenChatRequest={() => setOpenChatRequest(null)}
+              onDetachChat={(target) => {
+                setDetachedChat(target);
+                setDetachedChatMinimized(false);
+                setDetachedChatUnread(0);
+                setChatUnreadBySpace((prev) => {
+                  if (!prev[target.space.name]) return prev;
+                  const next = { ...prev };
+                  delete next[target.space.name];
+                  return next;
+                });
+              }}
+              detachedSpaceName={detachedChat?.space.name || null}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -4307,6 +4339,58 @@ export default function App() {
         >
           {toast.message}
         </div>
+      )}
+
+      {detachedChat && token && !needsAuth && (
+        <DetachedChatPopup
+          target={detachedChat}
+          token={token}
+          isMobile={isMobile}
+          contacts={contacts}
+          userEmail={userEmail}
+          userName={userName}
+          selfPhotoUrl={user?.photoURL || null}
+          presenceByEmail={presenceByEmail}
+          minimized={detachedChatMinimized}
+          onToggleMinimized={(next) => {
+            setDetachedChatMinimized(next);
+            if (!next) {
+              setDetachedChatUnread(0);
+            }
+          }}
+          unreadWhileMinimized={detachedChatUnread}
+          onClearUnread={() => {
+            setDetachedChatUnread(0);
+            setChatUnreadBySpace((prev) => {
+              if (!prev[detachedChat.space.name]) return prev;
+              const next = { ...prev };
+              delete next[detachedChat.space.name];
+              return next;
+            });
+          }}
+          onIncomingMessage={(sender, text, spaceName) => {
+            if (detachedChatMinimized) {
+              setDetachedChatUnread((n) => n + 1);
+              setChatUnreadBySpace((prev) => ({
+                ...prev,
+                [spaceName]: (prev[spaceName] || 0) + 1,
+              }));
+              triggerChatAlert(sender, text);
+            }
+          }}
+          onOpenInFullChat={(sp) => {
+            setActiveModule('chat');
+            setOpenChatRequest({ spaceName: sp.name, nonce: Date.now() });
+          }}
+          onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
+          onAuthExpired={handleAuthExpired}
+          onNotify={notify}
+          onClose={() => {
+            setDetachedChat(null);
+            setDetachedChatMinimized(false);
+            setDetachedChatUnread(0);
+          }}
+        />
       )}
 
       <OfflineIndicator />

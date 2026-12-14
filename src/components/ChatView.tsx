@@ -2,9 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
-  Download,
   ExternalLink,
-  FileText,
   Hash,
   Image as ImageIcon,
   Loader2,
@@ -25,10 +23,8 @@ import {
   addChatSpaceMember,
   batchGetPeopleByChatUserIds,
   ChatAppNotConfiguredError,
-  ChatAttachmentMeta,
   ChatMessage,
   ChatSpace,
-  fetchChatMediaBlob,
   findDirectMessageSpace,
   listChatMembers,
   listChatMessages,
@@ -47,6 +43,16 @@ import { CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/ch
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
+import {
+  ChatAttachmentBubble,
+  DetachedChatTarget,
+  findContactForChatName,
+  GroupSpaceMemberItem,
+  normalizePersonText,
+  parseInputEmailList,
+  PendingLocalAttachment,
+  PRESENCE_SORT_RANK,
+} from './chatShared';
 
 import { EmailContactInput } from './EmailContactInput';
 
@@ -66,207 +72,11 @@ interface ChatViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
   onDiscoverPresenceEmails?: (emails: string[]) => void;
-  openChatRequest?: { email: string; name?: string; nonce: number } | null;
+  openChatRequest?: { email?: string; name?: string; spaceName?: string; nonce: number } | null;
   onClearOpenChatRequest?: () => void;
+  onDetachChat?: (target: DetachedChatTarget) => void;
+  detachedSpaceName?: string | null;
 }
-
-function normalizePersonText(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\s+/g, ' ');
-}
-
-function findContactForChatName(
-  displayName: string,
-  contacts: WorkspaceContact[]
-): WorkspaceContact | undefined {
-  const norm = normalizePersonText(displayName);
-  if (!norm) return undefined;
-
-  // 1. Exact full name match
-  const exact = contacts.find((c) => normalizePersonText(c.name) === norm);
-  if (exact) return exact;
-
-  // 2. First/Last or swapped Last/First match
-  const tokensNorm = norm.split(' ').filter(Boolean).sort().join(' ');
-  const swapped = contacts.find((c) => {
-    const full = normalizePersonText(c.name);
-    if (full.split(' ').filter(Boolean).sort().join(' ') === tokensNorm) return true;
-    const givenFamily = normalizePersonText(`${c.givenName || ''} ${c.familyName || ''}`);
-    const familyGiven = normalizePersonText(`${c.familyName || ''} ${c.givenName || ''}`);
-    return Boolean(givenFamily && (givenFamily === norm || familyGiven === norm));
-  });
-  if (swapped) return swapped;
-
-  // 3. Local-part email match (e.g. displayName == "fbalboni")
-  return contacts.find((c) => {
-    const local = (c.email || '').split('@')[0]?.toLowerCase() || '';
-    return local && local === norm;
-  });
-}
-
-const PRESENCE_SORT_RANK: Record<ZenoPresenceStatus, number> = {
-  online: 0,
-  busy: 1,
-  vacation: 2,
-  sick: 3,
-  offline: 4,
-};
-
-interface PendingLocalAttachment {
-  id: string;
-  file: File | Blob;
-  filename: string;
-  mimeType: string;
-  previewUrl?: string;
-  isImage: boolean;
-}
-
-interface GroupSpaceMemberItem {
-  membershipName: string;
-  name: string;
-  email?: string;
-  userId?: string;
-  role?: string;
-}
-
-function parseInputEmailList(raw: string): string[] {
-  const tokens = raw
-    .split(/[,;\n]+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const emails: string[] = [];
-  const seen = new Set<string>();
-  for (const tok of tokens) {
-    const angleMatch = tok.match(/<([^<>\s]+@[^<>\s]+)>/);
-    const candidate = (angleMatch ? angleMatch[1] : tok).trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) continue;
-    const key = candidate.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      emails.push(candidate);
-    }
-  }
-  return emails;
-}
-
-const ChatAttachmentBubble: React.FC<{
-  token: string;
-  att: ChatAttachmentMeta;
-  isSelf: boolean;
-}> = ({ token, att, isSelf }) => {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const resourceName = att.attachmentDataRef?.resourceName || '';
-  const isImage = (att.contentType || '').startsWith('image/');
-  const filename = att.contentName || 'allegato';
-
-  useEffect(() => {
-    if (!resourceName || !isImage) return;
-    let active = true;
-    let createdUrl = '';
-    setLoading(true);
-    fetchChatMediaBlob(token, resourceName)
-      .then((blob) => {
-        if (!active) return;
-        createdUrl = URL.createObjectURL(blob);
-        setObjectUrl(createdUrl);
-      })
-      .catch(() => {
-        // ignore preview failure
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
-    };
-  }, [token, resourceName, isImage]);
-
-  const handleDownload = async () => {
-    try {
-      if (objectUrl) {
-        const a = document.createElement('a');
-        a.href = objectUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return;
-      }
-      if (resourceName) {
-        const blob = await fetchChatMediaBlob(token, resourceName);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-      } else if (att.downloadUri) {
-        const a = document.createElement('a');
-        a.href = att.downloadUri;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  if (isImage) {
-    return (
-      <div className="mt-2 overflow-hidden rounded-lg border border-black/10 bg-white/95 dark:border-white/10 dark:bg-slate-950">
-        {objectUrl ? (
-          <img
-            src={objectUrl}
-            alt={filename}
-            onClick={handleDownload}
-            className="max-h-60 w-auto cursor-pointer rounded-md object-contain p-1"
-            title="Fai clic per scaricare"
-          />
-        ) : loading ? (
-          <div className="flex h-24 w-44 items-center justify-center text-xs text-slate-400">
-            <Loader2 className="h-4 w-4 animate-spin" />
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={handleDownload}
-            className="flex items-center gap-2 px-3 py-2 text-xs text-slate-700 dark:text-slate-200"
-          >
-            <ImageIcon className="h-4 w-4" />
-            <span className="truncate">{filename}</span>
-            <Download className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={handleDownload}
-      className={`mt-2 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
-        isSelf
-          ? 'border-white/25 bg-white/15 text-white hover:bg-white/25'
-          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200'
-      }`}
-    >
-      <FileText className="h-3.5 w-3.5 shrink-0" />
-      <span className="max-w-[200px] truncate">{filename}</span>
-      <Download className="h-3.5 w-3.5 shrink-0 opacity-80" />
-    </button>
-  );
-};
 
 export const ChatView: React.FC<ChatViewProps> = ({
   token,
@@ -286,6 +96,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDiscoverPresenceEmails,
   openChatRequest,
   onClearOpenChatRequest,
+  onDetachChat,
+  detachedSpaceName,
 }) => {
   const [spaces, setSpaces] = useState<ChatSpace[]>([]);
   const [spaceLabelMap, setSpaceLabelMap] = useState<Record<string, string>>({});
@@ -981,13 +793,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
   );
 
   useEffect(() => {
-    if (!openChatRequest?.email) return;
+    if (!openChatRequest) return;
     if (handledChatReqNonceRef.current === openChatRequest.nonce) return;
+
+    if (openChatRequest.spaceName) {
+      const targetSp = spaces.find((s) => s.name === openChatRequest.spaceName);
+      if (targetSp) {
+        handledChatReqNonceRef.current = openChatRequest.nonce;
+        onClearOpenChatRequest?.();
+        setActiveSpace(targetSp);
+        setMobileThreadOpen(true);
+        onSpaceRead?.(targetSp.name);
+      }
+      return;
+    }
+
+    if (!openChatRequest.email) return;
     handledChatReqNonceRef.current = openChatRequest.nonce;
     const { email: targetEmail, name: targetName } = openChatRequest;
     onClearOpenChatRequest?.();
     void handleOpenOrStartDm(targetEmail, targetName);
-  }, [openChatRequest, onClearOpenChatRequest, handleOpenOrStartDm]);
+  }, [openChatRequest, spaces, onClearOpenChatRequest, handleOpenOrStartDm, onSpaceRead]);
 
   const requestCreateGroupSpace = async () => {
     const cleanName = newSpaceName.trim();
@@ -1758,6 +1584,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           ? groupSpaceMembers[activeSpace.name]?.length ?? 'Membri'
                           : `Membri (${groupSpaceMembers[activeSpace.name]?.length ?? '…'})`}
                       </span>
+                    </button>
+                  )}
+                  {onDetachChat && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const partnerUid = spacePartnerUserIds[activeSpace.name];
+                        onDetachChat({
+                          space: activeSpace,
+                          title: getSpaceTitle(activeSpace),
+                          partnerEmail: getSpaceEmail(activeSpace) || undefined,
+                          partnerUserId: partnerUid,
+                          partnerPhotoUrl: partnerUid ? chatUserPhotoMap[partnerUid] : undefined,
+                          myChatUserId: myChatUserIds[activeSpace.name],
+                          knownUserEmails: chatUserEmailMap,
+                          knownUserPhotos: chatUserPhotoMap,
+                          memberCount: groupSpaceMembers[activeSpace.name]?.length,
+                        });
+                      }}
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        detachedSpaceName === activeSpace.name
+                          ? 'border-[#0F6CBD]/40 bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5]/50 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:text-[#479EF5]'
+                      }`}
+                      title="Apri questa chat in un popup separato per rimanere in chat mentre lavori su email, documenti o attività"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      {!isMobile && (
+                        <span>
+                          {detachedSpaceName === activeSpace.name ? 'Popup aperto' : 'Popup'}
+                        </span>
+                      )}
                     </button>
                   )}
                   {isMobile && (
