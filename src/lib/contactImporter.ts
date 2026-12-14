@@ -1,6 +1,6 @@
 import { parseEmailAddress } from './gmailApi';
-import { parsePstBuffer, PstFolderNode } from './pstReader';
-import { listSavedPstArchives, loadSavedPstArchive } from './pstStorage';
+import { PstFolderNode } from './pstReader';
+import { listSavedPstArchives, loadHydratedPstArchive } from './pstStorage';
 
 export interface ImportableContact {
   id: string;
@@ -241,10 +241,9 @@ export async function extractContactsFromSavedPstArchives(): Promise<ImportableC
 
   for (const meta of metas) {
     try {
-      const rec = await loadSavedPstArchive(meta.id);
-      if (!rec) continue;
-      const parsed = await parsePstBuffer(rec.buffer, rec.filename, rec.sizeBytes);
-      collectFolder(parsed.rootFolder, meta.filename);
+      const hydrated = await loadHydratedPstArchive(meta.id);
+      if (!hydrated) continue;
+      collectFolder(hydrated.rootFolder, meta.filename);
     } catch {
       // skip corrupted archive
     }

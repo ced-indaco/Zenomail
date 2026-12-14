@@ -3635,6 +3635,7 @@ export default function App() {
               token={token}
               contacts={contacts}
               onForwardViaGmail={(initial) => handleOpenCompose(initial)}
+              onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />

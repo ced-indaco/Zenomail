@@ -67,7 +67,7 @@ function readPstAttachmentBlob(msg: PSTMessage, idx: number, filename: string): 
   }
 }
 
-function walkPstFolder(folder: PSTFolder, pathPrefix: string, maxEmailsPerFolder = 400): PstFolderNode {
+function walkPstFolder(folder: PSTFolder, pathPrefix: string, maxEmailsPerFolder = 2000): PstFolderNode {
   const folderName = folder.displayName || 'Cartella';
   const nodeId = `${pathPrefix}/${folderName}`;
   const emails: PstEmailItem[] = [];
@@ -142,6 +142,10 @@ function walkPstFolder(folder: PSTFolder, pathPrefix: string, maxEmailsPerFolder
   };
 }
 
+export function countFolderMessages(node: PstFolderNode): number {
+  return node.emails.length + node.subfolders.reduce((acc, s) => acc + countFolderMessages(s), 0);
+}
+
 export async function parsePstBuffer(
   arrayBuf: ArrayBuffer,
   filename: string,
@@ -159,14 +163,11 @@ export async function parsePstBuffer(
   const root = pstFile.getRootFolder();
   const rootFolder = walkPstFolder(root, 'root');
 
-  const countMessages = (node: PstFolderNode): number =>
-    node.emails.length + node.subfolders.reduce((acc, s) => acc + countMessages(s), 0);
-
   return {
     filename,
     sizeBytes,
     rootFolder,
-    totalMessages: countMessages(rootFolder),
+    totalMessages: countFolderMessages(rootFolder),
   };
 }
 

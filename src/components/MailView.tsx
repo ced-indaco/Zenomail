@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Database,
   Download,
   ExternalLink,
   Eye,
@@ -71,6 +72,7 @@ import {
   Star,
   Tag,
   Trash2,
+  Upload,
   UserCheck,
   UserPlus,
   Users,
@@ -251,6 +253,24 @@ import {
   resolveRecapCounterparty,
   type ZenoRelationshipRecap,
 } from '../lib/zenoRecapService';
+import { parsePstArchive } from '../lib/pstReader';
+import {
+  createFolderInPstArchive,
+  createZenoPstArchive,
+  HydratedPstArchive,
+  listSavedPstArchives,
+  loadHydratedPstArchive,
+  SavedPstMeta,
+  savePstArchive,
+  subscribePstArchivesChanged,
+} from '../lib/pstStorage';
+import {
+  findPstFolderById,
+  flattenPstFolderTree,
+  formatPstSize,
+} from '../lib/pstTransfer';
+import { PstTransferModal } from './PstTransferModal';
+import { PstConsultationPane } from './PstConsultationPane';
 
 interface MailViewProps {
   isActive?: boolean;
@@ -662,6 +682,188 @@ export const MailView: React.FC<MailViewProps> = ({
     Record<string, boolean>
   >({});
   const [lifecycleInlineBusy, setLifecycleInlineBusy] = useState(false);
+
+  // Persistent .PST Archives integration
+  const [savedPstArchives, setSavedPstArchives] = useState<SavedPstMeta[]>([]);
+  const [hydratedPstCache, setHydratedPstCache] = useState<Record<string, HydratedPstArchive>>({});
+  const hydratedPstCacheRef = useRef<Record<string, HydratedPstArchive>>({});
+  hydratedPstCacheRef.current = hydratedPstCache;
+  const [loadingPstArchiveId, setLoadingPstArchiveId] = useState<string | null>(null);
+  const [showArchivesMenu, setShowArchivesMenu] = useState(false);
+  const [archivesMenuArchiveId, setArchivesMenuArchiveId] = useState<string | null>(null);
+  const [showNewPstInlineInput, setShowNewPstInlineInput] = useState(false);
+  const [newPstInlineName, setNewPstInlineName] = useState('');
+  const [importingPstFile, setImportingPstFile] = useState(false);
+  const [showNewPstFolderInlineInput, setShowNewPstFolderInlineInput] = useState(false);
+  const [newPstFolderInlineName, setNewPstFolderInlineName] = useState('');
+  const pstMenuImportInputRef = useRef<HTMLInputElement>(null);
+  const archivesMenuRef = useRef<HTMLDivElement>(null);
+  const [expandedSidebarPstIds, setExpandedSidebarPstIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!showArchivesMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (archivesMenuRef.current && !archivesMenuRef.current.contains(e.target as Node)) {
+        setShowArchivesMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowArchivesMenu(false);
+    };
+    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showArchivesMenu]);
+  const [showSidebarNewPst, setShowSidebarNewPst] = useState(false);
+  const [sidebarNewPstName, setSidebarNewPstName] = useState('');
+  const [activePstConsultation, setActivePstConsultation] = useState<{
+    archiveId: string;
+    folderId: string;
+  } | null>(null);
+  const activePstConsultationRef = useRef<{ archiveId: string; folderId: string } | null>(null);
+  activePstConsultationRef.current = activePstConsultation;
+  const [pstTransferModalState, setPstTransferModalState] = useState<{
+    itemIds: string[];
+    preselectedArchiveId?: string;
+    preselectedFolderId?: string;
+  } | null>(null);
+  const [dragOverPstTarget, setDragOverPstTarget] = useState<string | null>(null);
+
+  const ensureHydratedPstArchive = useCallback(
+    async (archiveId: string, force = false): Promise<HydratedPstArchive | null> => {
+      if (!force && hydratedPstCacheRef.current[archiveId]) {
+        return hydratedPstCacheRef.current[archiveId];
+      }
+      setLoadingPstArchiveId(archiveId);
+      try {
+        const hydrated = await loadHydratedPstArchive(archiveId);
+        if (hydrated) {
+          setHydratedPstCache((prev) => ({ ...prev, [archiveId]: hydrated }));
+        }
+        return hydrated;
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile aprire archivio .PST.',
+          'error'
+        );
+        return null;
+      } finally {
+        setLoadingPstArchiveId((curr) => (curr === archiveId ? null : curr));
+      }
+    },
+    [onNotify]
+  );
+
+  useEffect(() => {
+    let active = true;
+    const syncPstList = async () => {
+      const list = await listSavedPstArchives();
+      if (!active) return;
+      setSavedPstArchives(list);
+      const validIds = new Set(list.map((a) => a.id));
+      const activeConsult = activePstConsultationRef.current;
+      if (activeConsult && !validIds.has(activeConsult.archiveId)) {
+        setActivePstConsultation(null);
+      }
+      const toRefresh = new Set<string>(
+        Object.keys(hydratedPstCacheRef.current).filter((id) => validIds.has(id))
+      );
+      if (activeConsult && validIds.has(activeConsult.archiveId)) {
+        toRefresh.add(activeConsult.archiveId);
+      }
+      for (const id of toRefresh) {
+        const hydrated = await loadHydratedPstArchive(id).catch(() => null);
+        if (active && hydrated) {
+          setHydratedPstCache((prev) => ({ ...prev, [id]: hydrated }));
+        }
+      }
+    };
+    void syncPstList();
+    const unsub = subscribePstArchivesChanged(() => {
+      void syncPstList();
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  const openPstConsultation = useCallback(
+    async (archiveId: string, folderId?: string) => {
+      const hydrated = await ensureHydratedPstArchive(archiveId);
+      if (!hydrated) return;
+      const flat = flattenPstFolderTree(hydrated.rootFolder);
+      const matched = folderId ? findPstFolderById(hydrated.rootFolder, folderId) : null;
+      const fallback = flat.find((f) => f.node.emailCount > 0)?.node || flat[0]?.node || hydrated.rootFolder;
+      setActivePstConsultation({
+        archiveId: hydrated.id,
+        folderId: matched?.id || fallback.id,
+      });
+      setShowArchivesMenu(false);
+      setShowMoveMenu(false);
+      setShowTagMenu(false);
+      if (isMobile) setMobileFoldersOpen(false);
+    },
+    [ensureHydratedPstArchive, isMobile]
+  );
+
+  const handleCreateZenoPstFromMail = useCallback(
+    async (rawName: string, openInMenu = false) => {
+      const clean = rawName.trim();
+      if (!clean) return;
+      try {
+        const meta = await createZenoPstArchive(clean);
+        setNewPstInlineName('');
+        setSidebarNewPstName('');
+        setShowNewPstInlineInput(false);
+        setShowSidebarNewPst(false);
+        await ensureHydratedPstArchive(meta.id, true);
+        setExpandedSidebarPstIds((prev) => ({ ...prev, [meta.id]: true }));
+        if (openInMenu) {
+          setArchivesMenuArchiveId(meta.id);
+        }
+        onNotify(`Archivio "${meta.filename}" creato e salvato su questo computer.`, 'success');
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile creare archivio .PST.',
+          'error'
+        );
+      }
+    },
+    [ensureHydratedPstArchive, onNotify]
+  );
+
+  const handleImportPstFromMail = useCallback(
+    async (file: File) => {
+      if (!file.name.toLowerCase().endsWith('.pst')) {
+        onNotify('Seleziona un file .PST valido.', 'error');
+        return;
+      }
+      setImportingPstFile(true);
+      try {
+        const parsed = await parsePstArchive(file);
+        const meta = await savePstArchive(file.name, file.size, parsed.arrayBuffer);
+        await ensureHydratedPstArchive(meta.id, true);
+        setArchivesMenuArchiveId(meta.id);
+        setExpandedSidebarPstIds((prev) => ({ ...prev, [meta.id]: true }));
+        onNotify(
+          `Archivio "${file.name}" importato e salvato localmente (${parsed.totalMessages} email).`,
+          'success'
+        );
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? `Errore importazione .PST: ${err.message}` : 'Errore lettura .PST.',
+          'error'
+        );
+      } finally {
+        setImportingPstFile(false);
+      }
+    },
+    [ensureHydratedPstArchive, onNotify]
+  );
 
   const allProjects = useMemo(
     () => lifecycles.filter((item) => item.recordKind === 'project'),
@@ -2293,6 +2495,7 @@ export const MailView: React.FC<MailViewProps> = ({
     let active = true;
 
     autoReadCancelledRef.current = null;
+    setActivePstConsultation(null);
     setOpenedMsgEmail(null);
     setSelectedThreadId(tid);
     selectedThreadIdRef.current = tid;
@@ -6494,6 +6697,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const effectiveReadingLayout: ReadingPaneLayout = isMobile ? 'right' : readingPaneLayout;
   const selectFolderFromAside = (folderId: string) => {
+    setActivePstConsultation(null);
     setActiveFolder(folderId);
     if (isMobile) setMobileFoldersOpen(false);
   };
@@ -6544,6 +6748,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setActivePstConsultation(null);
                     onChangeMailViewMode('gmail');
                     if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
                   }}
@@ -6611,6 +6816,14 @@ export const MailView: React.FC<MailViewProps> = ({
               >
                 {activeAnyUnread ? <MailOpen className="h-3.5 w-3.5" /> : <Mail className="h-3.5 w-3.5" />}
                 {activeAnyUnread ? 'Letto' : 'Da leggere'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPstTransferModalState({ itemIds: targetThreadIds })}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                In .PST
               </button>
             </div>
           )}
@@ -6730,6 +6943,7 @@ export const MailView: React.FC<MailViewProps> = ({
               disabled={targetThreadIds.length === 0}
               onClick={() => {
                 setShowTagMenu(false);
+                setShowArchivesMenu(false);
                 setShowMoveMenu((v) => !v);
               }}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -6792,6 +7006,18 @@ export const MailView: React.FC<MailViewProps> = ({
                     </button>
                   ))
                 )}
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoveMenu(false);
+                    setPstTransferModalState({ itemIds: targetThreadIds });
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  <span>Sposta in archivio .PST...</span>
+                </button>
               </div>
             )}
           </div>
@@ -6803,6 +7029,7 @@ export const MailView: React.FC<MailViewProps> = ({
               disabled={targetThreadIds.length === 0}
               onClick={() => {
                 setShowMoveMenu(false);
+                setShowArchivesMenu(false);
                 setShowTagMenu((v) => !v);
               }}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -6896,6 +7123,331 @@ export const MailView: React.FC<MailViewProps> = ({
             )}
           </div>
 
+          {/* Archivi (.PST) Quick Consultation & Move Dropdown */}
+          <div ref={archivesMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowMoveMenu(false);
+                setShowTagMenu(false);
+                setShowArchivesMenu((v) => {
+                  const next = !v;
+                  if (next) {
+                    setArchivesMenuArchiveId(
+                      activePstConsultation?.archiveId || null
+                    );
+                    if (activePstConsultation?.archiveId) {
+                      void ensureHydratedPstArchive(activePstConsultation.archiveId);
+                    }
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                activePstConsultation || showArchivesMenu
+                  ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+              title="Consulta gli archivi .PST salvati, crea nuovi .PST o sposta le email selezionate"
+            >
+              <Database className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span className="hidden md:inline">Archivi</span>
+              {savedPstArchives.length > 0 && (
+                <span className="hidden font-mono text-[10px] text-slate-400 tabular-nums lg:inline">
+                  {savedPstArchives.length}
+                </span>
+              )}
+              <ChevronDown className="h-3 w-3" />
+            </button>
+
+            {showArchivesMenu && (
+              <div className="absolute left-0 top-9 z-30 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                {targetThreadIds.length > 0 && !activePstConsultation && (
+                  <div className="border-b border-slate-100 bg-sky-50/70 p-2 dark:border-slate-700 dark:bg-sky-950/30">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowArchivesMenu(false);
+                        setPstTransferModalState({
+                          itemIds: targetThreadIds,
+                          preselectedArchiveId: archivesMenuArchiveId || undefined,
+                        });
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      Sposta / Copia {targetThreadIds.length} email in .PST...
+                    </button>
+                  </div>
+                )}
+
+                {!archivesMenuArchiveId ? (
+                  <div>
+                    <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 dark:border-slate-700">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-300">
+                        Archivi .PST
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPstInlineInput((v) => !v)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Nuovo .PST
+                        </button>
+                        <button
+                          type="button"
+                          disabled={importingPstFile}
+                          onClick={() => pstMenuImportInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-700"
+                        >
+                          <Upload className="h-3 w-3" />
+                          {importingPstFile ? 'Lettura...' : 'Importa'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <input
+                      ref={pstMenuImportInputRef}
+                      type="file"
+                      accept=".pst"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleImportPstFromMail(f);
+                        if (pstMenuImportInputRef.current) pstMenuImportInputRef.current.value = '';
+                      }}
+                    />
+
+                    {showNewPstInlineInput && (
+                      <div className="flex items-center gap-1 border-b border-slate-100 p-2 dark:border-slate-700">
+                        <input
+                          type="text"
+                          value={newPstInlineName}
+                          onChange={(e) => setNewPstInlineName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleCreateZenoPstFromMail(newPstInlineName, true);
+                            }
+                          }}
+                          placeholder="Nome nuovo archivio .PST..."
+                          className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          disabled={!newPstInlineName.trim()}
+                          onClick={() => void handleCreateZenoPstFromMail(newPstInlineName, true)}
+                          className="rounded bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                        >
+                          Crea
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="zeno-scroll max-h-72 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-700">
+                      {savedPstArchives.length === 0 ? (
+                        <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                          <p>Nessun archivio .PST salvato su questo PC.</p>
+                          <p className="mt-1 text-[11px]">
+                            Crea un nuovo .PST o importa un file Outlook .pst.
+                          </p>
+                        </div>
+                      ) : (
+                        savedPstArchives.map((arch) => (
+                          <button
+                            key={arch.id}
+                            type="button"
+                            onClick={() => {
+                              setArchivesMenuArchiveId(arch.id);
+                              void ensureHydratedPstArchive(arch.id);
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-sky-50 dark:hover:bg-slate-700"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                {arch.filename}
+                              </p>
+                              <p className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                                {arch.kind === 'zeno' ? 'Archivio Zeno' : 'Importato'} ·{' '}
+                                {formatPstSize(arch.sizeBytes)}
+                              </p>
+                            </div>
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  (() => {
+                    const activeMeta = savedPstArchives.find((a) => a.id === archivesMenuArchiveId);
+                    const hydrated = hydratedPstCache[archivesMenuArchiveId];
+                    const isLoadingThis = loadingPstArchiveId === archivesMenuArchiveId;
+                    const folderEntries = hydrated ? flattenPstFolderTree(hydrated.rootFolder) : [];
+                    return (
+                      <div>
+                        <div className="flex items-center justify-between gap-1 border-b border-slate-100 px-2.5 py-2 dark:border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setArchivesMenuArchiveId(null);
+                              setShowNewPstFolderInlineInput(false);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                          >
+                            <ArrowLeft className="h-3.5 w-3.5" />
+                            Archivi
+                          </button>
+                          <span className="truncate text-xs font-bold text-slate-800 dark:text-slate-100">
+                            {activeMeta?.filename || 'Archivio'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowNewPstFolderInlineInput((v) => !v)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                            title="Nuova cartella in questo .PST"
+                          >
+                            <FolderPlus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {showNewPstFolderInlineInput && hydrated && (
+                          <div className="flex items-center gap-1 border-b border-slate-100 p-2 dark:border-slate-700">
+                            <input
+                              type="text"
+                              value={newPstFolderInlineName}
+                              onChange={(e) => setNewPstFolderInlineName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const clean = newPstFolderInlineName.trim();
+                                  if (!clean) return;
+                                  void createFolderInPstArchive(
+                                    hydrated.id,
+                                    hydrated.rootFolder.id,
+                                    clean
+                                  )
+                                    .then(() => {
+                                      setNewPstFolderInlineName('');
+                                      setShowNewPstFolderInlineInput(false);
+                                      return ensureHydratedPstArchive(hydrated.id, true);
+                                    })
+                                    .catch((err) =>
+                                      onNotify(
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Impossibile creare la cartella.',
+                                        'error'
+                                      )
+                                    );
+                                }
+                              }}
+                              placeholder="Nuova cartella nel .PST..."
+                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                            <button
+                              type="button"
+                              disabled={!newPstFolderInlineName.trim()}
+                              onClick={() => {
+                                const clean = newPstFolderInlineName.trim();
+                                if (!clean) return;
+                                void createFolderInPstArchive(
+                                  hydrated.id,
+                                  hydrated.rootFolder.id,
+                                  clean
+                                )
+                                  .then(() => {
+                                    setNewPstFolderInlineName('');
+                                    setShowNewPstFolderInlineInput(false);
+                                    return ensureHydratedPstArchive(hydrated.id, true);
+                                  })
+                                  .catch((err) =>
+                                    onNotify(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Impossibile creare la cartella.',
+                                      'error'
+                                    )
+                                  );
+                              }}
+                              className="rounded bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                            >
+                              Crea
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="zeno-scroll max-h-72 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-700">
+                          {isLoadingThis && !hydrated ? (
+                            <div className="flex items-center justify-center gap-2 p-5 text-xs text-slate-500">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
+                              Apertura cartelle .PST...
+                            </div>
+                          ) : folderEntries.length === 0 ? (
+                            <p className="p-4 text-center text-xs text-slate-500">
+                              Nessuna cartella trovata in questo .PST.
+                            </p>
+                          ) : (
+                            folderEntries.map(({ node, depth }) => {
+                              const isCurrent =
+                                activePstConsultation?.archiveId === hydrated.id &&
+                                activePstConsultation?.folderId === node.id;
+                              return (
+                                <div
+                                  key={node.id}
+                                  className={`group/pstfolder flex items-center justify-between pr-2 transition-colors ${
+                                    isCurrent
+                                      ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                                      : 'hover:bg-sky-50/70 dark:hover:bg-slate-700/70'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => void openPstConsultation(hydrated.id, node.id)}
+                                    style={{ paddingLeft: `${Math.min(depth, 4) * 12 + 12}px` }}
+                                    className="flex min-w-0 flex-1 items-center justify-between py-2 text-left text-xs text-slate-700 dark:text-slate-200"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                      <span className="truncate">{node.name}</span>
+                                    </span>
+                                    <span className="ml-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                                      {node.emailCount}
+                                    </span>
+                                  </button>
+                                  {targetThreadIds.length > 0 && !activePstConsultation && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setShowArchivesMenu(false);
+                                        setPstTransferModalState({
+                                          itemIds: targetThreadIds,
+                                          preselectedArchiveId: hydrated.id,
+                                          preselectedFolderId: node.id,
+                                        });
+                                      }}
+                                      className="ml-1 hidden shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-semibold text-white group-hover/pstfolder:inline-flex"
+                                      title="Sposta qui le email selezionate"
+                                    >
+                                      Sposta qui
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="hidden h-5 w-px bg-slate-200 dark:bg-slate-800 sm:block" />
 
           <button
@@ -6973,6 +7525,7 @@ export const MailView: React.FC<MailViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                setActivePstConsultation(null);
                 onChangeMailViewMode('gmail');
                 if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
               }}
@@ -7564,6 +8117,177 @@ export const MailView: React.FC<MailViewProps> = ({
               )}
             </div>
           </div>
+
+          {/* Archivi .PST locali */}
+          <div className="mt-3">
+            <div className="flex items-center justify-between px-2.5 py-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Archivi .PST
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowSidebarNewPst((v) => !v)}
+                className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                title="Crea un nuovo archivio .PST in Zeno"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {showSidebarNewPst && (
+              <div className="mb-2 mt-1 flex items-center gap-1 px-1">
+                <input
+                  type="text"
+                  value={sidebarNewPstName}
+                  onChange={(e) => setSidebarNewPstName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleCreateZenoPstFromMail(sidebarNewPstName, false);
+                    }
+                  }}
+                  placeholder="Nome .PST..."
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={!sidebarNewPstName.trim()}
+                  onClick={() => void handleCreateZenoPstFromMail(sidebarNewPstName, false)}
+                  className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                >
+                  Ok
+                </button>
+              </div>
+            )}
+
+            <div className="mt-0.5 space-y-0.5">
+              {savedPstArchives.length === 0 ? (
+                <p className="px-2.5 py-1 text-[11px] text-slate-400">
+                  Nessun .PST — clicca + per creare
+                </p>
+              ) : (
+                savedPstArchives.map((arch) => {
+                  const isExpanded = Boolean(expandedSidebarPstIds[arch.id]);
+                  const hydrated = hydratedPstCache[arch.id];
+                  const flatFolders = hydrated ? flattenPstFolderTree(hydrated.rootFolder) : [];
+                  return (
+                    <div key={arch.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !isExpanded;
+                          setExpandedSidebarPstIds((prev) => ({ ...prev, [arch.id]: next }));
+                          if (next) void ensureHydratedPstArchive(arch.id);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                          activePstConsultation?.archiveId === arch.id
+                            ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                            : 'font-medium text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          )}
+                          <Database className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          <span className="truncate">{arch.filename}</span>
+                        </span>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="mt-0.5 space-y-0.5 pl-3">
+                          {loadingPstArchiveId === arch.id && !hydrated ? (
+                            <p className="px-2.5 py-1 text-[11px] text-slate-400">
+                              Caricamento...
+                            </p>
+                          ) : (
+                            flatFolders.map(({ node, depth }) => {
+                              const isActiveFolder =
+                                activePstConsultation?.archiveId === arch.id &&
+                                activePstConsultation?.folderId === node.id;
+                              const dropKey = `${arch.id}::${node.id}`;
+                              const isDropHover = dragOverPstTarget === dropKey;
+                              const isDropTarget = draggingThreadIds.length > 0;
+                              return (
+                                <button
+                                  key={node.id}
+                                  type="button"
+                                  onClick={() => void openPstConsultation(arch.id, node.id)}
+                                  onDragOver={(e) => {
+                                    if (!e.dataTransfer.types.includes('application/x-zeno-thread-ids'))
+                                      return;
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = 'move';
+                                    if (dragOverPstTarget !== dropKey) setDragOverPstTarget(dropKey);
+                                  }}
+                                  onDragLeave={(e) => {
+                                    if (e.currentTarget.contains(e.relatedTarget as Node | null))
+                                      return;
+                                    setDragOverPstTarget((curr) => (curr === dropKey ? null : curr));
+                                  }}
+                                  onDrop={(e) => {
+                                    if (!e.dataTransfer.types.includes('application/x-zeno-thread-ids'))
+                                      return;
+                                    e.preventDefault();
+                                    setDragOverPstTarget(null);
+                                    const raw = e.dataTransfer.getData('application/x-zeno-thread-ids');
+                                    let ids: string[] = [];
+                                    try {
+                                      const parsed = JSON.parse(raw);
+                                      if (Array.isArray(parsed)) {
+                                        ids = parsed.filter((x) => typeof x === 'string');
+                                      }
+                                    } catch {
+                                      ids = draggingThreadIds;
+                                    }
+                                    if (ids.length === 0) ids = draggingThreadIds;
+                                    setDraggingThreadIds([]);
+                                    if (ids.length > 0) {
+                                      setPstTransferModalState({
+                                        itemIds: ids,
+                                        preselectedArchiveId: arch.id,
+                                        preselectedFolderId: node.id,
+                                      });
+                                    }
+                                  }}
+                                  style={{ paddingLeft: `${Math.min(depth, 3) * 10 + 8}px` }}
+                                  className={`flex w-full items-center justify-between rounded-lg py-1 pr-2 text-left text-xs transition-colors ${
+                                    isDropHover
+                                      ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/50 dark:text-[#479EF5]'
+                                      : isActiveFolder
+                                      ? 'bg-sky-100/80 font-semibold text-[#0F6CBD] dark:bg-sky-950/70 dark:text-[#479EF5]'
+                                      : isDropTarget
+                                      ? 'font-medium text-slate-700 outline-1 outline-dashed outline-sky-300/80 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                                      : 'font-medium text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    {isActiveFolder ? (
+                                      <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                                    ) : (
+                                      <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                    )}
+                                    <span className="truncate">{node.name}</span>
+                                  </span>
+                                  {node.emailCount > 0 && (
+                                    <span className="ml-1.5 font-mono text-[10px] text-slate-400 tabular-nums">
+                                      {node.emailCount}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         </aside>
         </>
         )}
@@ -7582,13 +8306,70 @@ export const MailView: React.FC<MailViewProps> = ({
         />
         )}
 
-        {/* Pane 2 + Pane 3 Container */}
+        {/* Pane 2 + Pane 3 Container (or .PST Consultation Pane) */}
         <div
           ref={panesContainerRef}
           className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${
-            effectiveReadingLayout === 'bottom' ? 'flex-col' : 'flex-row'
+            !activePstConsultation && effectiveReadingLayout === 'bottom' ? 'flex-col' : 'flex-row'
           }`}
         >
+          {activePstConsultation ? (
+            (() => {
+              const hydrated = hydratedPstCache[activePstConsultation.archiveId];
+              if (!hydrated) {
+                return (
+                  <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#0F6CBD]" />
+                    Apertura archivio .PST...
+                  </div>
+                );
+              }
+              const flat = flattenPstFolderTree(hydrated.rootFolder);
+              const selectedPstFolder =
+                findPstFolderById(hydrated.rootFolder, activePstConsultation.folderId) ||
+                flat[0]?.node ||
+                hydrated.rootFolder;
+              return (
+                <PstConsultationPane
+                  archive={hydrated}
+                  selectedFolder={selectedPstFolder}
+                  folders={flat}
+                  token={token}
+                  contacts={contacts}
+                  isMobile={isMobile}
+                  onSelectFolder={(folderId) =>
+                    setActivePstConsultation({ archiveId: hydrated.id, folderId })
+                  }
+                  onCreateFolder={async (folderName) => {
+                    const created = await createFolderInPstArchive(
+                      hydrated.id,
+                      hydrated.rootFolder.id,
+                      folderName
+                    );
+                    await ensureHydratedPstArchive(hydrated.id, true);
+                    setActivePstConsultation({ archiveId: hydrated.id, folderId: created.id });
+                    onNotify(`Cartella "${created.name}" creata nel .PST.`, 'success');
+                  }}
+                  onRefreshArchive={async () => {
+                    await ensureHydratedPstArchive(hydrated.id, true);
+                  }}
+                  onBackToMail={() => setActivePstConsultation(null)}
+                  onForwardViaGmail={(initial) => onOpenCompose(initial)}
+                  onTransferredToGmail={(targetLabelIds) => {
+                    for (const lid of targetLabelIds) {
+                      invalidateTargetFolderCaches(lid);
+                    }
+                    invalidateTargetFolderCaches('ARCHIVE');
+                    void loadLabelsAndFolders(true);
+                    onWorkspaceMutated?.();
+                  }}
+                  onAuthExpired={onAuthExpired}
+                  onNotify={onNotify}
+                />
+              );
+            })()
+          ) : (
+            <>
           {/* Pane 2: Message List */}
           <section
             className={`flex min-w-0 flex-col overflow-hidden bg-white dark:bg-slate-900 ${
@@ -9103,7 +9884,9 @@ export const MailView: React.FC<MailViewProps> = ({
                     onOpenLifecycleCase={onOpenLifecycleCase}
                   />
                 )}
-            </div>
+              </div>
+            )}
+            </>
           )}
         </div>
       </div>
@@ -9647,6 +10430,18 @@ export const MailView: React.FC<MailViewProps> = ({
               <span>Archivio</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              const th = contextMenu.thread;
+              setContextMenu(null);
+              setPstTransferModalState({ itemIds: [th.id] });
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1 text-left font-medium text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-slate-800"
+          >
+            <Database className="h-3.5 w-3.5" />
+            <span>Sposta / Copia in .PST...</span>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -10613,6 +11408,34 @@ export const MailView: React.FC<MailViewProps> = ({
         onAuthExpired={onAuthExpired}
         onNotify={onNotify}
       />
+
+      {pstTransferModalState && (
+        <PstTransferModal
+          mode="gmail_to_pst"
+          token={token}
+          gmailItemIds={pstTransferModalState.itemIds}
+          isConversationView={mailConversationView}
+          preselectedArchiveId={pstTransferModalState.preselectedArchiveId}
+          preselectedFolderId={pstTransferModalState.preselectedFolderId}
+          onGmailMoved={async (movedIds, removeFromMail) => {
+            if (!removeFromMail) return;
+            const rollback = applyOptimisticRemoveThreads(movedIds);
+            invalidateTargetFolderCaches('TRASH');
+            try {
+              await Promise.all(movedIds.map((id) => trashItem(id)));
+              onThreadMarkedRead?.();
+              void loadLabelsAndFolders(true);
+            } catch (err) {
+              rollback();
+              if (err instanceof WorkspaceAuthError) onAuthExpired();
+              else onNotify('Email salvata nel .PST, ma impossibile spostarla nel Cestino.', 'error');
+            }
+          }}
+          onClose={() => setPstTransferModalState(null)}
+          onAuthExpired={onAuthExpired}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 };

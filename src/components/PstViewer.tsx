@@ -3,12 +3,14 @@ import DOMPurify from 'dompurify';
 import {
   Archive,
   CheckSquare,
+  Copy,
   Database,
   Download,
   Eye,
   Filter,
   Folder,
   FolderOpen,
+  FolderPlus,
   Forward,
   GripVertical,
   HardDriveUpload,
@@ -16,6 +18,7 @@ import {
   Mail,
   MailCheck,
   Paperclip,
+  Plus,
   Search,
   Trash2,
   Upload,
@@ -23,18 +26,25 @@ import {
 } from 'lucide-react';
 import {
   parsePstArchive,
-  parsePstBuffer,
   PstAttachmentItem,
   PstEmailItem,
   PstFolderNode,
 } from '../lib/pstReader';
 import {
+  createFolderInPstArchive,
+  createZenoPstArchive,
   deleteSavedPstArchive,
   listSavedPstArchives,
-  loadSavedPstArchive,
+  loadHydratedPstArchive,
   SavedPstMeta,
   savePstArchive,
+  subscribePstArchivesChanged,
 } from '../lib/pstStorage';
+import {
+  findPstFolderById,
+  flattenPstFolderTree,
+  formatPstSize,
+} from '../lib/pstTransfer';
 import { uploadFileToDrive, WorkspaceContact } from '../lib/workspaceApis';
 import {
   createLabel,
@@ -54,44 +64,21 @@ import {
 import { ComposeInitialState } from './ComposeModal';
 import { UserAvatar } from './UserAvatar';
 import { EmailContactInput } from './EmailContactInput';
+import { PstTransferModal } from './PstTransferModal';
 
 interface PstViewerProps {
   token: string;
   contacts?: WorkspaceContact[];
   onForwardViaGmail: (initial: ComposeInitialState) => void;
+  onWorkspaceMutated?: () => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
-}
-
-interface FlatFolderEntry {
-  node: PstFolderNode;
-  depth: number;
 }
 
 interface SearchableEmailEntry {
   email: PstEmailItem;
   folderName: string;
   folderId: string;
-}
-
-function flattenFoldersWithMessages(
-  node: PstFolderNode,
-  depth = 0
-): FlatFolderEntry[] {
-  const result: FlatFolderEntry[] = [];
-  if (node.emailCount > 0 || node.subfolders.length > 0) {
-    result.push({ node, depth });
-  }
-  for (const sub of node.subfolders) {
-    result.push(...flattenFoldersWithMessages(sub, depth + 1));
-  }
-  return result;
-}
-
-function formatArchiveSize(bytes: number): string {
-  if (!bytes) return '0 MB';
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {
@@ -111,21 +98,42 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   token,
   contacts = [],
   onForwardViaGmail,
+  onWorkspaceMutated,
   onAuthExpired,
   onNotify,
 }) => {
   const [savedArchives, setSavedArchives] = useState<SavedPstMeta[]>([]);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const activeSavedIdRef = useRef<string | null>(null);
+  activeSavedIdRef.current = activeSavedId;
   const [archiveInfo, setArchiveInfo] = useState<{
     filename: string;
     sizeBytes: number;
     rootFolder: PstFolderNode;
     totalMessages: number;
+    kind?: 'imported' | 'zeno';
   } | null>(null);
   const [parsing, setParsing] = useState(false);
   const [restoringSaved, setRestoringSaved] = useState(true);
   const [selectedFolder, setSelectedFolder] = useState<PstFolderNode | null>(null);
+  const selectedFolderRef = useRef<PstFolderNode | null>(null);
+  selectedFolderRef.current = selectedFolder;
   const [selectedEmail, setSelectedEmail] = useState<PstEmailItem | null>(null);
+  const [checkedEmailIds, setCheckedEmailIds] = useState<string[]>([]);
+
+  // Create new Zeno .PST & new folder inside .PST
+  const [showCreatePstBar, setShowCreatePstBar] = useState(false);
+  const [newPstName, setNewPstName] = useState('');
+  const [creatingPst, setCreatingPst] = useState(false);
+  const [showNewFolderInput, setShowNewFolderInput] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+
+  // Copy / Transfer selected PST emails to Zeno Gmail
+  const [pstTransferModal, setPstTransferModal] = useState<{
+    emails: PstEmailItem[];
+    defaultAction: 'copy' | 'transfer';
+  } | null>(null);
 
   // Basic + Advanced Search state
   const [search, setSearch] = useState('');
@@ -179,30 +187,41 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   const preferredDragFormatRef = useRef<'eml' | 'msg'>('eml');
 
   const applyParsedArchive = useCallback(
-    (parsed: {
-      filename: string;
-      sizeBytes: number;
-      rootFolder: PstFolderNode;
-      totalMessages: number;
-    }) => {
+    (
+      parsed: {
+        filename: string;
+        sizeBytes: number;
+        rootFolder: PstFolderNode;
+        totalMessages: number;
+        kind?: 'imported' | 'zeno';
+      },
+      preferredFolderId?: string
+    ) => {
       setArchiveInfo(parsed);
-      const flat = flattenFoldersWithMessages(parsed.rootFolder);
-      const firstNonEmpty = flat.find((f) => f.node.emailCount > 0)?.node || parsed.rootFolder;
-      setSelectedFolder(firstNonEmpty);
-      setSelectedEmail(firstNonEmpty.emails[0] || null);
+      setCheckedEmailIds([]);
+      const flat = flattenPstFolderTree(parsed.rootFolder);
+      const preferred = preferredFolderId
+        ? findPstFolderById(parsed.rootFolder, preferredFolderId)
+        : null;
+      const firstFolder =
+        preferred ||
+        flat.find((f) => f.node.emailCount > 0)?.node ||
+        flat[0]?.node ||
+        parsed.rootFolder;
+      setSelectedFolder(firstFolder);
+      setSelectedEmail(firstFolder.emails[0] || null);
     },
     []
   );
 
   const openSavedById = useCallback(
-    async (id: string) => {
+    async (id: string, preserveFolderId?: string) => {
       setParsing(true);
       try {
-        const record = await loadSavedPstArchive(id);
-        if (!record) return;
-        const parsed = await parsePstBuffer(record.buffer, record.filename, record.sizeBytes);
-        applyParsedArchive(parsed);
-        setActiveSavedId(record.id);
+        const hydrated = await loadHydratedPstArchive(id);
+        if (!hydrated) return;
+        applyParsedArchive(hydrated, preserveFolderId);
+        setActiveSavedId(hydrated.id);
       } catch (err) {
         onNotify(
           err instanceof Error
@@ -225,13 +244,10 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         if (!active) return;
         setSavedArchives(list);
         if (list.length > 0) {
-          const latest = await loadSavedPstArchive(list[0].id);
-          if (latest && active) {
-            const parsed = await parsePstBuffer(latest.buffer, latest.filename, latest.sizeBytes);
-            if (active) {
-              applyParsedArchive(parsed);
-              setActiveSavedId(latest.id);
-            }
+          const hydrated = await loadHydratedPstArchive(list[0].id);
+          if (hydrated && active) {
+            applyParsedArchive(hydrated);
+            setActiveSavedId(hydrated.id);
           }
         }
       } catch {
@@ -240,8 +256,25 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         if (active) setRestoringSaved(false);
       }
     })();
+
+    const unsub = subscribePstArchivesChanged(() => {
+      void (async () => {
+        const list = await listSavedPstArchives();
+        if (!active) return;
+        setSavedArchives(list);
+        const currId = activeSavedIdRef.current;
+        if (currId && list.some((item) => item.id === currId)) {
+          const hydrated = await loadHydratedPstArchive(currId).catch(() => null);
+          if (hydrated && active) {
+            applyParsedArchive(hydrated, selectedFolderRef.current?.id);
+          }
+        }
+      })();
+    });
+
     return () => {
       active = false;
+      unsub();
     };
   }, [applyParsedArchive]);
 
@@ -558,9 +591,55 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     }
   };
 
+  const handleCreateNewPstArchive = async () => {
+    const clean = newPstName.trim();
+    if (!clean || creatingPst) return;
+    setCreatingPst(true);
+    try {
+      const meta = await createZenoPstArchive(clean);
+      setNewPstName('');
+      setShowCreatePstBar(false);
+      const updated = await listSavedPstArchives();
+      setSavedArchives(updated);
+      await openSavedById(meta.id);
+      onNotify(`Archivio "${meta.filename}" creato e memorizzato su questo PC.`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile creare il nuovo archivio .PST.',
+        'error'
+      );
+    } finally {
+      setCreatingPst(false);
+    }
+  };
+
+  const handleCreateFolderInActivePst = async () => {
+    const clean = newFolderName.trim();
+    if (!clean || !activeSavedId || !archiveInfo || creatingFolder) return;
+    setCreatingFolder(true);
+    try {
+      const created = await createFolderInPstArchive(
+        activeSavedId,
+        archiveInfo.rootFolder.id,
+        clean
+      );
+      setNewFolderName('');
+      setShowNewFolderInput(false);
+      await openSavedById(activeSavedId, created.id);
+      onNotify(`Cartella "${created.name}" creata nel .PST.`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile creare la cartella nel .PST.',
+        'error'
+      );
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
   const folderEntries = useMemo(() => {
     if (!archiveInfo) return [];
-    return flattenFoldersWithMessages(archiveInfo.rootFolder);
+    return flattenPstFolderTree(archiveInfo.rootFolder);
   }, [archiveInfo]);
 
   const nonEmptyFolders = useMemo(
@@ -937,6 +1016,14 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     });
   };
 
+  const checkedEmails = useMemo(() => {
+    const idSet = new Set(checkedEmailIds);
+    return filteredEntries.map((item) => item.email).filter((email) => idSet.has(email.id));
+  }, [filteredEntries, checkedEmailIds]);
+
+  const allFilteredChecked =
+    filteredEntries.length > 0 && checkedEmailIds.length === filteredEntries.length;
+
   const activeArchiveMeta = savedArchives.find((a) => a.id === activeSavedId) || null;
 
   return (
@@ -951,7 +1038,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           {archiveInfo && (
             <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
               · {archiveInfo.filename} ({archiveInfo.totalMessages} email ·{' '}
-              {formatArchiveSize(archiveInfo.sizeBytes)})
+              {formatPstSize(archiveInfo.sizeBytes)})
             </span>
           )}
           {activeSavedId && (
@@ -979,14 +1066,15 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               <select
                 value={activeSavedId || ''}
                 onChange={(e) => {
-                  if (e.target.value) openSavedById(e.target.value);
+                  if (e.target.value) void openSavedById(e.target.value);
                 }}
                 aria-label="Seleziona archivio PST salvato"
-                className="max-w-[210px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="max-w-[220px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               >
                 {savedArchives.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {item.filename} ({formatArchiveSize(item.sizeBytes)})
+                    {item.filename} ({item.kind === 'zeno' ? 'Zeno' : 'Importato'} ·{' '}
+                    {formatPstSize(item.sizeBytes)})
                   </option>
                 ))}
               </select>
@@ -1002,6 +1090,15 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               )}
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowCreatePstBar((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <Plus className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            Nuovo .PST
+          </button>
 
           <button
             type="button"
@@ -1027,6 +1124,43 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         </div>
       </div>
 
+      {showCreatePstBar && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-sky-50/70 px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
+          <Database className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+          <span className="font-semibold text-slate-700 dark:text-slate-200">
+            Crea nuovo archivio .PST in Zeno:
+          </span>
+          <input
+            type="text"
+            value={newPstName}
+            onChange={(e) => setNewPstName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleCreateNewPstArchive();
+              }
+            }}
+            placeholder="Es. Archivio Clienti 2025..."
+            className="w-64 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+          <button
+            type="button"
+            disabled={!newPstName.trim() || creatingPst}
+            onClick={() => void handleCreateNewPstArchive()}
+            className="rounded-lg bg-[#0F6CBD] px-3 py-1 font-semibold text-white disabled:opacity-50"
+          >
+            {creatingPst ? 'Creazione...' : 'Crea archivio'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCreatePstBar(false)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {restoringSaved ? (
         <div className="flex flex-1 items-center justify-center p-6 text-xs text-slate-500">
           Ripristino archivi .PST salvati localmente...
@@ -1046,31 +1180,79 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               <Archive className="h-7 w-7" />
             </div>
             <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
-              Apri archivi .PST e messaggi .MSG / .EML
+              Apri o crea archivi .PST e messaggi .MSG / .EML
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Trascina qui un file <strong>.pst</strong> oppure uno o più file <strong>.msg</strong> e{' '}
-              <strong>.eml</strong> dal tuo computer o dai vecchi archivi server. Puoi leggerli, cercare nei messaggi,
-              esportarli o importarli direttamente in Gmail.
+              Trascina qui un file <strong>.pst</strong>, uno o più file <strong>.msg</strong> /{' '}
+              <strong>.eml</strong> dal tuo computer, oppure crea un nuovo archivio <strong>.PST</strong> direttamente in Zeno per organizzare e spostare le email.
             </p>
-            <button
-              type="button"
-              disabled={parsing}
-              onClick={() => fileInputRef.current?.click()}
-              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#0F6CBD] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
-            >
-              <Upload className="h-4 w-4" />
-              {parsing ? 'Analisi file in corso...' : 'Seleziona .PST, .MSG o .EML dal computer'}
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                disabled={parsing}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#0F6CBD] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+              >
+                <Upload className="h-4 w-4" />
+                {parsing ? 'Analisi file in corso...' : 'Seleziona .PST, .MSG o .EML dal PC'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCreatePstBar(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <Plus className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                Crea nuovo .PST in Zeno
+              </button>
+            </div>
           </div>
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* PST Folder Tree */}
           <aside className="zeno-scroll w-56 shrink-0 overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80">
-            <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Cartelle PST
-            </p>
+            <div className="flex items-center justify-between px-2 py-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Cartelle PST
+              </p>
+              {activeSavedId && (
+                <button
+                  type="button"
+                  onClick={() => setShowNewFolderInput((v) => !v)}
+                  className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  title="Crea una nuova cartella in questo .PST"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {showNewFolderInput && activeSavedId && (
+              <div className="mb-2 mt-1 flex items-center gap-1 px-1">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleCreateFolderInActivePst();
+                    }
+                  }}
+                  placeholder="Nome cartella..."
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={!newFolderName.trim() || creatingFolder}
+                  onClick={() => void handleCreateFolderInActivePst()}
+                  className="rounded bg-[#0F6CBD] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                >
+                  Ok
+                </button>
+              </div>
+            )}
+
             <div className="mt-1 space-y-0.5">
               {folderEntries.map(({ node, depth }) => {
                 const active = searchScope === 'folder' && selectedFolder?.id === node.id;
@@ -1082,6 +1264,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                       setSearchScope('folder');
                       setSelectedFolder(node);
                       setSelectedEmail(node.emails[0] || null);
+                      setCheckedEmailIds([]);
                     }}
                     style={{ paddingLeft: `${Math.min(depth, 4) * 10 + 10}px` }}
                     className={`flex w-full items-center justify-between rounded-lg py-1.5 pr-2.5 text-left text-xs transition-colors ${
@@ -1223,12 +1406,53 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                 </div>
               )}
 
-              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                <span>
-                  {searchScope === 'archive' ? 'Ricerca globale archivio' : selectedFolder?.name}
-                </span>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredChecked}
+                    onChange={(e) =>
+                      setCheckedEmailIds(
+                        e.target.checked ? filteredEntries.map((item) => item.email.id) : []
+                      )
+                    }
+                    className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                  />
+                  <span>
+                    {checkedEmails.length > 0
+                      ? `${checkedEmails.length} selezionate`
+                      : searchScope === 'archive'
+                      ? 'Ricerca globale archivio'
+                      : selectedFolder?.name}
+                  </span>
+                </label>
                 <span className="font-mono tabular-nums">{filteredEntries.length} risultati</span>
               </div>
+
+              {activeSavedId && checkedEmails.length > 0 && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPstTransferModal({ emails: checkedEmails, defaultAction: 'copy' })
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                  >
+                    <Copy className="h-3.5 w-3.5 shrink-0" />
+                    Copia in Zeno
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPstTransferModal({ emails: checkedEmails, defaultAction: 'transfer' })
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                  >
+                    <MailCheck className="h-3.5 w-3.5 shrink-0" />
+                    Trasferisci in Zeno
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="zeno-scroll flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
@@ -1239,48 +1463,65 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               ) : (
                 filteredEntries.map(({ email: m, folderName }) => {
                   const active = selectedEmail?.id === m.id;
+                  const checked = checkedEmailIds.includes(m.id);
                   return (
-                    <button
+                    <div
                       key={m.id}
-                      type="button"
                       draggable
                       onDragStart={(e) => handleDragOutPstEmail(e, m)}
                       onClick={() => setSelectedEmail(m)}
                       title="Fai clic per leggere · Trascina fuori sul Desktop per esportare"
-                      className={`group w-full px-3.5 py-3 text-left transition-colors ${
+                      className={`group flex cursor-pointer items-start gap-2 px-3 py-3 text-left transition-colors ${
                         active
                           ? 'bg-sky-50/90 dark:bg-sky-950/50'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-slate-900 dark:text-white">
-                          <GripVertical className="h-3 w-3 shrink-0 text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 dark:text-slate-600" />
-                          <span className="truncate">{m.senderName}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
-                          {new Date(m.deliveryTime).toLocaleDateString('it-IT', {
-                            day: '2-digit',
-                            month: '2-digit',
-                            year: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 truncate text-xs text-slate-700 dark:text-slate-300">
-                        {m.subject}
-                      </p>
-                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-slate-400">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {m.hasAttachments && <Paperclip className="h-3 w-3 shrink-0" />}
-                          <span className="truncate">{m.bodyText.slice(0, 60)}</span>
-                        </div>
-                        {searchScope === 'archive' && folderName && (
-                          <span className="shrink-0 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
-                            {folderName}
+                      {activeSavedId && (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            setCheckedEmailIds((prev) =>
+                              e.target.checked
+                                ? [...prev, m.id]
+                                : prev.filter((id) => id !== m.id)
+                            );
+                          }}
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-[#0F6CBD]"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-slate-900 dark:text-white">
+                            <GripVertical className="h-3 w-3 shrink-0 text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 dark:text-slate-600" />
+                            <span className="truncate">{m.senderName}</span>
                           </span>
-                        )}
+                          <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
+                            {new Date(m.deliveryTime).toLocaleDateString('it-IT', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              year: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-slate-700 dark:text-slate-300">
+                          {m.subject}
+                        </p>
+                        <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-slate-400">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {m.hasAttachments && <Paperclip className="h-3 w-3 shrink-0" />}
+                            <span className="truncate">{m.bodyText.slice(0, 60)}</span>
+                          </div>
+                          {searchScope === 'archive' && folderName && (
+                            <span className="shrink-0 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                              {folderName}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </button>
+                    </div>
                   );
                 })
               )}
@@ -1321,6 +1562,36 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {activeSavedId && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPstTransferModal({
+                              emails: [selectedEmail],
+                              defaultAction: 'copy',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          Copia in Zeno
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPstTransferModal({
+                              emails: [selectedEmail],
+                              defaultAction: 'transfer',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                        >
+                          <MailCheck className="h-3.5 w-3.5" />
+                          Trasferisci in Zeno
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       draggable
@@ -1358,9 +1629,9 @@ export const PstViewer: React.FC<PstViewerProps> = ({
                     <button
                       type="button"
                       onClick={() => handleForwardEmail(selectedEmail)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
-                      <Forward className="h-3.5 w-3.5" />
+                      <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                       Inoltra via Gmail
                     </button>
                   </div>
@@ -1679,6 +1950,27 @@ export const PstViewer: React.FC<PstViewerProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {pstTransferModal && activeSavedId && archiveInfo && (
+        <PstTransferModal
+          mode="pst_to_gmail"
+          token={token}
+          sourceArchiveId={activeSavedId}
+          sourceArchiveName={archiveInfo.filename}
+          pstEmails={pstTransferModal.emails}
+          defaultAction={pstTransferModal.defaultAction}
+          onPstTransferred={(transferredIds, removedFromPst) => {
+            if (removedFromPst) {
+              setCheckedEmailIds((prev) => prev.filter((id) => !transferredIds.includes(id)));
+              void openSavedById(activeSavedId, selectedFolderRef.current?.id);
+            }
+            onWorkspaceMutated?.();
+          }}
+          onClose={() => setPstTransferModal(null)}
+          onAuthExpired={onAuthExpired}
+          onNotify={onNotify}
+        />
       )}
 
       {previewState && (
