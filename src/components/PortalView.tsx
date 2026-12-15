@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   Building2,
@@ -7,10 +7,12 @@ import {
   ExternalLink,
   Globe,
   Grid2x2,
+  Image as ImageIcon,
   LayoutGrid,
+  Loader2,
+  Lock,
   Pencil,
   Plus,
-  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -18,15 +20,21 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import type { PortalCategoryId, PortalImageMode, PortalLinkItem } from '../lib/userPreferences';
 import {
-  DEFAULT_PORTAL_LINKS,
-  PortalCategoryId,
-  PortalLinkItem,
-} from '../lib/userPreferences';
+  batchCreatePortalLinks,
+  createPortalLink,
+  deletePortalLink,
+  isPortalAdminEmail,
+  processPortalPngFile,
+  replaceAllPortalLinks,
+  SharedPortalLinkRecord,
+  subscribePortalLinks,
+  updatePortalLink,
+} from '../lib/portalService';
 
 interface PortalViewProps {
-  links?: PortalLinkItem[];
-  onChangeLinks: (nextLinks: PortalLinkItem[]) => void;
+  userEmail: string;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   isMobile?: boolean;
 }
@@ -110,7 +118,7 @@ function parseLinksFromPastedSource(rawText: string): PortalLinkItem[] {
 
   const pushEntry = (titleRaw: string, urlRaw: string) => {
     const normalized = normalizeUrlInput(urlRaw);
-    if (!/^https?:\/\/[^\s"'<>]+/i.test(normalized)) return;
+    if (!/^https?:\/\/[^\s"'<>]+/i.test(normalized) || normalized.length > 512) return;
     const key = normalized.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -133,8 +141,8 @@ function parseLinksFromPastedSource(rawText: string): PortalLinkItem[] {
     }
 
     results.push({
-      id: `portal-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      title: cleanTitle.slice(0, 100),
+      id: `portal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: cleanTitle.slice(0, 120),
       url: normalized,
       category,
       color: CATEGORY_META[category].defaultColor,
@@ -172,16 +180,32 @@ function parseLinksFromPastedSource(rawText: string): PortalLinkItem[] {
   return results;
 }
 
+function getReadableErrorMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  try {
+    const parsed = JSON.parse(err.message) as { error?: string };
+    if (parsed?.error) {
+      if (parsed.error.toLowerCase().includes('permission')) {
+        return 'Permessi insufficienti: solo fbalboni@indaco-servizi.eu e ced@indaco-servizi.eu possono modificare i collegamenti.';
+      }
+      return parsed.error;
+    }
+  } catch {
+    // non-JSON message
+  }
+  return err.message || fallback;
+}
+
 export const PortalView: React.FC<PortalViewProps> = ({
-  links,
-  onChangeLinks,
+  userEmail,
   onNotify,
   isMobile = false,
 }) => {
-  const effectiveLinks = useMemo(
-    () => (links && links.length > 0 ? links : DEFAULT_PORTAL_LINKS),
-    [links]
-  );
+  const canManageLinks = useMemo(() => isPortalAdminEmail(userEmail), [userEmail]);
+
+  const [links, setLinks] = useState<SharedPortalLinkRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
 
   const [viewMode, setViewMode] = useState<'grid' | 'embed'>('grid');
   const [searchTerm, setSearchTerm] = useState('');
@@ -195,7 +219,10 @@ export const PortalView: React.FC<PortalViewProps> = ({
     category: PortalCategoryId;
     description: string;
     color: string;
+    imageUrl: string;
+    imageMode: PortalImageMode;
   } | null>(null);
+  const [processingImage, setProcessingImage] = useState(false);
 
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importSourceText, setImportSourceText] = useState('');
@@ -204,24 +231,47 @@ export const PortalView: React.FC<PortalViewProps> = ({
   >([]);
 
   const jsonInputRef = useRef<HTMLInputElement>(null);
+  const pngInputRef = useRef<HTMLInputElement>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  useEffect(() => {
+    setLoading(true);
+    const unsubscribe = subscribePortalLinks({
+      onUpdate: (nextLinks) => {
+        setLinks(nextLinks);
+        setLoading(false);
+      },
+      onError: (err) => {
+        setLoading(false);
+        onNotifyRef.current(
+          getReadableErrorMessage(err, 'Impossibile caricare i collegamenti del Portale.'),
+          'error'
+        );
+      },
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [userEmail]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<'all' | PortalCategoryId, number> = {
-      all: effectiveLinks.length,
+      all: links.length,
       appsheet: 0,
       portali: 0,
       gestionali: 0,
       strumenti: 0,
     };
-    for (const item of effectiveLinks) {
+    for (const item of links) {
       counts[item.category] = (counts[item.category] || 0) + 1;
     }
     return counts;
-  }, [effectiveLinks]);
+  }, [links]);
 
   const filteredLinks = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return effectiveLinks.filter((item) => {
+    return links.filter((item) => {
       if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
       if (!q) return true;
       return (
@@ -230,9 +280,10 @@ export const PortalView: React.FC<PortalViewProps> = ({
         (item.description || '').toLowerCase().includes(q)
       );
     });
-  }, [effectiveLinks, searchTerm, categoryFilter]);
+  }, [links, searchTerm, categoryFilter]);
 
   const openAddModal = () => {
+    if (!canManageLinks) return;
     setEditorState({
       mode: 'add',
       title: '',
@@ -240,10 +291,13 @@ export const PortalView: React.FC<PortalViewProps> = ({
       category: 'appsheet',
       description: '',
       color: CATEGORY_META.appsheet.defaultColor,
+      imageUrl: '',
+      imageMode: 'button',
     });
   };
 
   const openEditModal = (item: PortalLinkItem) => {
+    if (!canManageLinks) return;
     setEditorState({
       mode: 'edit',
       id: item.id,
@@ -252,64 +306,103 @@ export const PortalView: React.FC<PortalViewProps> = ({
       category: item.category,
       description: item.description || '',
       color: item.color || CATEGORY_META[item.category].defaultColor,
+      imageUrl: item.imageUrl || '',
+      imageMode: item.imageMode || (item.imageUrl ? 'button' : 'icon'),
     });
   };
 
-  const handleSaveEditor = (e: React.FormEvent) => {
+  const handleSelectPngFile = async (file: File) => {
+    if (!canManageLinks || processingImage) return;
+    setProcessingImage(true);
+    try {
+      const dataUrl = await processPortalPngFile(file);
+      setEditorState((prev) =>
+        prev
+          ? {
+              ...prev,
+              imageUrl: dataUrl,
+              imageMode: prev.imageUrl ? prev.imageMode : 'button',
+            }
+          : prev
+      );
+      onNotify('Immagine .PNG caricata e pronta per il pulsante.', 'success');
+    } catch (err) {
+      onNotify(
+        getReadableErrorMessage(err, 'Impossibile elaborare l’immagine .PNG.'),
+        'error'
+      );
+    } finally {
+      setProcessingImage(false);
+    }
+  };
+
+  const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editorState) return;
+    if (!canManageLinks || !editorState || saving || processingImage) return;
+
     const normalizedUrl = normalizeUrlInput(editorState.url);
-    if (!/^https?:\/\/[^/]+/i.test(normalizedUrl)) {
+    if (!/^https?:\/\/[^/\s]+/i.test(normalizedUrl) || normalizedUrl.length > 512) {
       onNotify('Inserisci un indirizzo URL valido (es. https://ced.gruppoks.it/...).', 'error');
       return;
     }
-    const cleanTitle = editorState.title.trim() || getHostnameLabel(normalizedUrl);
-    const cleanDesc = editorState.description.trim();
+    const cleanTitle = (editorState.title.trim() || getHostnameLabel(normalizedUrl)).slice(0, 120);
+    const cleanDesc = editorState.description.trim().slice(0, 240);
 
-    if (editorState.mode === 'add') {
-      const nextItem: PortalLinkItem = {
-        id: `portal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        title: cleanTitle,
-        url: normalizedUrl,
-        category: editorState.category,
-        description: cleanDesc || undefined,
-        color: editorState.color,
-      };
-      onChangeLinks([...effectiveLinks, nextItem]);
-      onNotify(`Pulsante "${cleanTitle}" aggiunto al Portale.`, 'success');
-    } else if (editorState.id) {
-      onChangeLinks(
-        effectiveLinks.map((item) =>
-          item.id === editorState.id
-            ? {
-                ...item,
-                title: cleanTitle,
-                url: normalizedUrl,
-                category: editorState.category,
-                description: cleanDesc || undefined,
-                color: editorState.color,
-              }
-            : item
-        )
-      );
-      onNotify(`Pulsante "${cleanTitle}" aggiornato.`, 'success');
+    setSaving(true);
+    try {
+      if (editorState.mode === 'add') {
+        await createPortalLink({
+          title: cleanTitle,
+          url: normalizedUrl,
+          category: editorState.category,
+          description: cleanDesc,
+          color: editorState.color,
+          imageUrl: editorState.imageUrl,
+          imageMode: editorState.imageUrl ? editorState.imageMode : 'icon',
+        });
+        onNotify(`Pulsante "${cleanTitle}" aggiunto al Portale.`, 'success');
+      } else if (editorState.id) {
+        await updatePortalLink({
+          id: editorState.id,
+          title: cleanTitle,
+          url: normalizedUrl,
+          category: editorState.category,
+          description: cleanDesc,
+          color: editorState.color,
+          imageUrl: editorState.imageUrl,
+          imageMode: editorState.imageUrl ? editorState.imageMode : 'icon',
+        });
+        onNotify(`Pulsante "${cleanTitle}" aggiornato.`, 'success');
+      }
+      setEditorState(null);
+    } catch (err) {
+      onNotify(getReadableErrorMessage(err, 'Errore durante il salvataggio del collegamento.'), 'error');
+    } finally {
+      setSaving(false);
     }
-    setEditorState(null);
   };
 
-  const handleDeleteItem = (item: PortalLinkItem) => {
-    const next = effectiveLinks.filter((entry) => entry.id !== item.id);
-    onChangeLinks(next);
-    onNotify(`"${item.title}" rimosso dal Portale.`, 'success');
+  const handleDeleteItem = async (item: PortalLinkItem) => {
+    if (!canManageLinks || saving) return;
+    setSaving(true);
+    try {
+      await deletePortalLink(item.id);
+      onNotify(`"${item.title}" rimosso dal Portale.`, 'success');
+    } catch (err) {
+      onNotify(getReadableErrorMessage(err, 'Errore durante la rimozione del collegamento.'), 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleAnalyzeImport = () => {
+    if (!canManageLinks) return;
     const found = parseLinksFromPastedSource(importSourceText);
     if (found.length === 0) {
       onNotify('Nessun link HTTP/HTTPS trovato nel testo incollato.', 'error');
       return;
     }
-    const existingUrls = new Set(effectiveLinks.map((l) => l.url.toLowerCase()));
+    const existingUrls = new Set(links.map((l) => l.url.toLowerCase()));
     setParsedImportItems(
       found.map((item) => ({
         item,
@@ -318,29 +411,51 @@ export const PortalView: React.FC<PortalViewProps> = ({
     );
   };
 
-  const handleConfirmImportLinks = () => {
+  const handleConfirmImportLinks = async () => {
+    if (!canManageLinks || saving) return;
     const toAdd = parsedImportItems.filter((p) => p.selected).map((p) => p.item);
     if (toAdd.length === 0) {
       onNotify('Seleziona almeno un collegamento da importare.', 'error');
       return;
     }
-    const existingUrls = new Set(effectiveLinks.map((l) => l.url.toLowerCase()));
+    const existingUrls = new Set(links.map((l) => l.url.toLowerCase()));
     const deduped = toAdd.filter((item) => !existingUrls.has(item.url.toLowerCase()));
-    onChangeLinks([...effectiveLinks, ...deduped]);
-    onNotify(`${deduped.length} collegamenti aggiunti al Portale.`, 'success');
-    setImportModalOpen(false);
-    setImportSourceText('');
-    setParsedImportItems([]);
+    if (deduped.length === 0) {
+      onNotify('Tutti i collegamenti selezionati sono già presenti nel Portale.', 'error');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const addedCount = await batchCreatePortalLinks(deduped);
+      onNotify(`${addedCount} collegamenti aggiunti al Portale.`, 'success');
+      setImportModalOpen(false);
+      setImportSourceText('');
+      setParsedImportItems([]);
+    } catch (err) {
+      onNotify(getReadableErrorMessage(err, 'Errore durante l’importazione dei link.'), 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleExportJson = () => {
+    if (!canManageLinks) return;
     const blob = new Blob(
       [
         JSON.stringify(
           {
             portal: 'ced.gruppoks.it',
             exportedAt: new Date().toISOString(),
-            links: effectiveLinks,
+            links: links.map(({ id, title, url, category, description, color, imageUrl, imageMode }) => ({
+              id,
+              title,
+              url,
+              category,
+              description,
+              color,
+              ...(imageUrl ? { imageUrl, imageMode } : {}),
+            })),
           },
           null,
           2
@@ -360,6 +475,8 @@ export const PortalView: React.FC<PortalViewProps> = ({
   };
 
   const handleImportJsonFile = async (file: File) => {
+    if (!canManageLinks || saving) return;
+    setSaving(true);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as { links?: PortalLinkItem[] } | PortalLinkItem[];
@@ -369,10 +486,16 @@ export const PortalView: React.FC<PortalViewProps> = ({
         return;
       }
       const valid: PortalLinkItem[] = rawList
-        .filter((l) => l && typeof l.url === 'string' && /^https?:\/\//i.test(l.url.trim()))
+        .filter(
+          (l) =>
+            l &&
+            typeof l.url === 'string' &&
+            /^https?:\/\//i.test(l.url.trim()) &&
+            l.url.trim().length <= 512
+        )
         .map((l, i) => ({
-          id: l.id || `portal-${Date.now()}-${i}`,
-          title: (l.title || l.url).trim(),
+          id: l.id || `portal_${Date.now()}_${i}`,
+          title: (l.title || l.url).trim().slice(0, 120),
           url: l.url.trim(),
           category:
             l.category === 'appsheet' ||
@@ -381,17 +504,24 @@ export const PortalView: React.FC<PortalViewProps> = ({
             l.category === 'strumenti'
               ? l.category
               : inferCategoryFromUrl(l.url),
-          description: l.description?.trim() || undefined,
+          description: l.description?.trim().slice(0, 240) || undefined,
           color: l.color,
+          imageUrl: typeof l.imageUrl === 'string' ? l.imageUrl : undefined,
+          imageMode: l.imageMode === 'button' || l.imageMode === 'icon' ? l.imageMode : undefined,
         }));
       if (valid.length === 0) {
         onNotify('Nessun URL valido trovato nel file JSON.', 'error');
         return;
       }
-      onChangeLinks(valid);
-      onNotify(`${valid.length} pulsanti caricati nel Portale.`, 'success');
-    } catch {
-      onNotify('Impossibile leggere il file JSON.', 'error');
+      const savedCount = await replaceAllPortalLinks(
+        links.map((l) => l.id),
+        valid
+      );
+      onNotify(`${savedCount} pulsanti caricati nel Portale.`, 'success');
+    } catch (err) {
+      onNotify(getReadableErrorMessage(err, 'Impossibile leggere o salvare il file JSON.'), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -466,12 +596,13 @@ export const PortalView: React.FC<PortalViewProps> = ({
             Apri portale
           </a>
 
-          {viewMode === 'grid' && (
+          {canManageLinks && viewMode === 'grid' && (
             <>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setImportModalOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 title="Incolla i link o l'HTML copiati da ced.gruppoks.it per creare automaticamente tutti i pulsanti"
               >
                 <ClipboardPaste className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -482,17 +613,19 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 <>
                   <button
                     type="button"
+                    disabled={saving || links.length === 0}
                     onClick={handleExportJson}
-                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                    title="Esporta griglia Portale in un file JSON condivisibile con i colleghi"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    title="Esporta griglia Portale in un file JSON"
                   >
                     <Download className="h-3.5 w-3.5" />
                     Esporta
                   </button>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => jsonInputRef.current?.click()}
-                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                     title="Carica una configurazione Portale da file JSON"
                   >
                     <Upload className="h-3.5 w-3.5" />
@@ -514,8 +647,9 @@ export const PortalView: React.FC<PortalViewProps> = ({
 
               <button
                 type="button"
+                disabled={saving}
                 onClick={openAddModal}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0] disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Aggiungi app / pagina
@@ -594,33 +728,51 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   );
                 })}
               </div>
-
-              {links && links.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onChangeLinks(DEFAULT_PORTAL_LINKS);
-                    onNotify('Griglia Portale ripristinata ai pulsanti iniziali.', 'success');
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-medium text-slate-500 hover:bg-slate-200/60 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                  title="Ripristina i pulsanti predefiniti"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Ripristina base
-                </button>
-              )}
             </div>
 
             {/* Responsive Grid of Launcher Buttons */}
-            {filteredLinks.length === 0 ? (
+            {loading ? (
+              <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white p-12 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#0F6CBD]" />
+                Caricamento collegamenti del Portale...
+              </div>
+            ) : filteredLinks.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center dark:border-slate-700 dark:bg-slate-900">
                 <Globe className="mx-auto h-9 w-9 text-slate-400" />
                 <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
-                  Nessuna applicazione trovata
+                  {links.length === 0
+                    ? 'Nessun collegamento configurato nel Portale'
+                    : 'Nessuna applicazione trovata'}
                 </p>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Prova a cambiare filtro oppure aggiungi un nuovo collegamento aziendale o AppSheet.
+                  {links.length === 0
+                    ? canManageLinks
+                      ? 'Usa "Aggiungi app / pagina" o "Importa link" per pubblicare i collegamenti aziendali per tutto il team.'
+                      : 'Solo fbalboni@indaco-servizi.eu e ced@indaco-servizi.eu possono aggiungere o rimuovere i collegamenti del Portale.'
+                    : 'Prova a modificare il testo di ricerca o il filtro di categoria.'}
                 </p>
+                {links.length === 0 && canManageLinks && (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={openAddModal}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Aggiungi app / pagina
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => setImportModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Importa link
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -628,6 +780,9 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   const meta = CATEGORY_META[item.category] || CATEGORY_META.portali;
                   const Icon = meta.icon;
                   const accentColor = item.color || meta.defaultColor;
+                  const hasCustomImage = Boolean(item.imageUrl);
+                  const isButtonGraphic = hasCustomImage && item.imageMode === 'button';
+
                   return (
                     <a
                       key={item.id}
@@ -636,42 +791,97 @@ export const PortalView: React.FC<PortalViewProps> = ({
                       rel="noopener noreferrer"
                       className="group relative flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 transition-all hover:border-[#0F6CBD] hover:shadow-md dark:border-slate-800 dark:bg-slate-900 dark:hover:border-[#479EF5]"
                     >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div
-                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-white shadow-xs"
-                            style={{ backgroundColor: accentColor }}
+                      {canManageLinks && isButtonGraphic && (
+                        <div className="absolute right-2.5 top-2.5 z-10 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              openEditModal(item);
+                            }}
+                            className="rounded-md border border-slate-200 bg-white/95 p-1 text-slate-500 shadow-xs hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300"
+                            title="Modifica pulsante"
                           >
-                            <Icon className="h-5 w-5" />
-                          </div>
-
-                          <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                openEditModal(item);
-                              }}
-                              className="rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                              title="Modifica pulsante"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                handleDeleteItem(item);
-                              }}
-                              className="rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:bg-red-50 hover:text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                              title="Rimuovi pulsante"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleDeleteItem(item);
+                            }}
+                            className="rounded-md border border-slate-200 bg-white/95 p-1 text-slate-500 shadow-xs hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                            title="Rimuovi pulsante"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
+                      )}
+
+                      <div>
+                        {isButtonGraphic ? (
+                          <div className="flex h-24 w-full items-center justify-center overflow-hidden rounded-lg border border-slate-100 bg-slate-50/80 p-2 dark:border-slate-800 dark:bg-slate-800/50">
+                            <img
+                              src={item.imageUrl}
+                              alt={item.title}
+                              className="max-h-full max-w-full object-contain transition-transform duration-150 group-hover:scale-[1.03]"
+                            />
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-2">
+                            {hasCustomImage ? (
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white p-1 shadow-xs dark:border-slate-700 dark:bg-slate-800">
+                                <img
+                                  src={item.imageUrl}
+                                  alt={item.title}
+                                  className="h-full w-full object-contain"
+                                />
+                              </div>
+                            ) : (
+                              <div
+                                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-white shadow-xs"
+                                style={{ backgroundColor: accentColor }}
+                              >
+                                <Icon className="h-5 w-5" />
+                              </div>
+                            )}
+
+                            {canManageLinks && (
+                              <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    openEditModal(item);
+                                  }}
+                                  className="rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                  title="Modifica pulsante"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void handleDeleteItem(item);
+                                  }}
+                                  className="rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                                  title="Rimuovi pulsante"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         <h2 className="mt-3 line-clamp-2 text-sm font-bold text-slate-900 group-hover:text-[#0F6CBD] dark:text-white dark:group-hover:text-[#479EF5]">
                           {item.title}
@@ -698,48 +908,61 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   );
                 })}
 
-                {/* Quick "+ Aggiungi" tile */}
-                <button
-                  type="button"
-                  onClick={openAddModal}
-                  className="flex min-h-[146px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-white/60 p-4 text-center text-slate-500 transition-colors hover:border-[#0F6CBD] hover:bg-white hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-900/40 dark:text-slate-400 dark:hover:border-[#479EF5] dark:hover:text-[#479EF5]"
-                >
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
-                    <Plus className="h-4 w-4" />
-                  </div>
-                  <span className="text-xs font-semibold">Aggiungi pagina o app AppSheet</span>
-                </button>
+                {/* Quick "+ Aggiungi" tile (admins only) */}
+                {canManageLinks && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={openAddModal}
+                    className="flex min-h-[146px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-white/60 p-4 text-center text-slate-500 transition-colors hover:border-[#0F6CBD] hover:bg-white hover:text-[#0F6CBD] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900/40 dark:text-slate-400 dark:hover:border-[#479EF5] dark:hover:text-[#479EF5]"
+                  >
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
+                      <Plus className="h-4 w-4" />
+                    </div>
+                    <span className="text-xs font-semibold">Aggiungi pagina o app AppSheet</span>
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Helper Tip Card for Populating from ced.gruppoks.it */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <Sparkles className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+            {/* Permissions / Sync Info Banner */}
+            {canManageLinks ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <Sparkles className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span>
+                    Gestione amministratore attiva ({userEmail}): i collegamenti aggiunti o rimossi vengono pubblicati e sincronizzati per tutti gli utenti Zeno.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setImportModalOpen(true)}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5" />
+                  Importa link dal portale
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <Lock className="h-4 w-4 shrink-0 text-slate-400" />
                 <span>
-                  I tuoi pulsanti si sincronizzano automaticamente su Google Drive. Puoi importare in blocco tutte le app di{' '}
-                  <strong>ced.gruppoks.it</strong> usando <strong>Importa link</strong> oppure condividere la configurazione con <strong>Esporta / Carica</strong>.
+                  Accesso in sola lettura · Solo <strong>fbalboni@indaco-servizi.eu</strong> e{' '}
+                  <strong>ced@indaco-servizi.eu</strong> possono aggiungere o rimuovere i collegamenti del Portale.
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setImportModalOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
-              >
-                <ClipboardPaste className="h-3.5 w-3.5" />
-                Importa link dal portale
-              </button>
-            </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* Add / Edit Portal Button Modal */}
-      {editorState && (
+      {/* Add / Edit Portal Button Modal (Admins only) */}
+      {canManageLinks && editorState && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setEditorState(null);
+            if (e.target === e.currentTarget && !saving) setEditorState(null);
           }}
         >
           <form
@@ -754,6 +977,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
               </h3>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setEditorState(null)}
                 className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
@@ -769,6 +993,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 <input
                   type="text"
                   required
+                  maxLength={120}
                   autoFocus
                   value={editorState.title}
                   onChange={(e) =>
@@ -786,6 +1011,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 <input
                   type="text"
                   required
+                  maxLength={512}
                   value={editorState.url}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -867,6 +1093,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 </label>
                 <input
                   type="text"
+                  maxLength={240}
                   value={editorState.description}
                   onChange={(e) =>
                     setEditorState((prev) =>
@@ -877,11 +1104,137 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 />
               </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="font-semibold text-slate-700 dark:text-slate-200">
+                    Immagine pulsante (.PNG opzionale)
+                  </label>
+                  {editorState.imageUrl && (
+                    <button
+                      type="button"
+                      disabled={saving || processingImage}
+                      onClick={() =>
+                        setEditorState((prev) =>
+                          prev ? { ...prev, imageUrl: '', imageMode: 'icon' } : prev
+                        )
+                      }
+                      className="text-[11px] font-medium text-red-600 hover:underline dark:text-red-400"
+                    >
+                      Rimuovi immagine
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  ref={pngInputRef}
+                  type="file"
+                  accept="image/png,.png"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleSelectPngFile(file);
+                    if (pngInputRef.current) pngInputRef.current.value = '';
+                  }}
+                />
+
+                {editorState.imageUrl ? (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-800/70">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-16 w-24 shrink-0 items-center justify-center overflow-hidden rounded-md border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
+                        <img
+                          src={editorState.imageUrl}
+                          alt="Anteprima pulsante PNG"
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="flex items-center gap-1 rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditorState((prev) =>
+                                prev ? { ...prev, imageMode: 'button' } : prev
+                              )
+                            }
+                            className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                              editorState.imageMode === 'button'
+                                ? 'bg-[#0F6CBD] text-white'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                            }`}
+                          >
+                            Come pulsante
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditorState((prev) =>
+                                prev ? { ...prev, imageMode: 'icon' } : prev
+                              )
+                            }
+                            className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                              editorState.imageMode === 'icon'
+                                ? 'bg-[#0F6CBD] text-white'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                            }`}
+                          >
+                            Come icona
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={saving || processingImage}
+                          onClick={() => pngInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                        >
+                          <Upload className="h-3 w-3" />
+                          Sostituisci file .PNG
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const file = e.dataTransfer.files?.[0];
+                      if (file) void handleSelectPngFile(file);
+                    }}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50"
+                  >
+                    <div className="flex min-w-0 items-center gap-2 text-slate-500 dark:text-slate-400">
+                      <ImageIcon className="h-4 w-4 shrink-0 text-slate-400" />
+                      <span className="truncate text-[11px]">
+                        Carica o trascina un file .PNG (logo o grafica pulsante)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving || processingImage}
+                      onClick={() => pngInputRef.current?.click()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      {processingImage ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      )}
+                      Carica .PNG
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
+                disabled={saving || processingImage}
                 onClick={() => setEditorState(null)}
                 className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
@@ -889,8 +1242,10 @@ export const PortalView: React.FC<PortalViewProps> = ({
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                disabled={saving || processingImage}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
+                {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {editorState.mode === 'add' ? 'Aggiungi' : 'Salva modifiche'}
               </button>
             </div>
@@ -898,12 +1253,12 @@ export const PortalView: React.FC<PortalViewProps> = ({
         </div>
       )}
 
-      {/* Bulk Link / HTML Importer Modal */}
-      {importModalOpen && (
+      {/* Bulk Link / HTML Importer Modal (Admins only) */}
+      {canManageLinks && importModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setImportModalOpen(false);
+            if (e.target === e.currentTarget && !saving) setImportModalOpen(false);
           }}
         >
           <div className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
@@ -918,6 +1273,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
               </div>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setImportModalOpen(false)}
                 className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
@@ -938,7 +1294,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 <button
                   type="button"
                   onClick={handleAnalyzeImport}
-                  disabled={!importSourceText.trim()}
+                  disabled={!importSourceText.trim() || saving}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/50 dark:text-[#479EF5]"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
@@ -995,6 +1351,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
             <div className="mt-4 flex justify-end gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setImportModalOpen(false)}
                 className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
@@ -1002,10 +1359,11 @@ export const PortalView: React.FC<PortalViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={parsedImportItems.filter((p) => p.selected).length === 0}
-                onClick={handleConfirmImportLinks}
-                className="rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                disabled={saving || parsedImportItems.filter((p) => p.selected).length === 0}
+                onClick={() => void handleConfirmImportLinks()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
               >
+                {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 Aggiungi selezionati
               </button>
             </div>

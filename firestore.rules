@@ -2434,5 +2434,138 @@ service cloud.firestore {
           );
       }
     }
+
+    function isPortalAdmin() {
+      return isVerifiedUser()
+        && currentUserEmailLower() in [
+          'fbalboni@indaco-servizi.eu',
+          'ced@indaco-servizi.eu'
+        ];
+    }
+
+    function isValidPortalLink(data) {
+      return data.keys().hasAll([
+          'id',
+          'scope',
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'scope',
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.scope is string
+        && data.scope.size() >= 1
+        && data.scope.size() <= 16
+        && data.scope == 'gruppoks'
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.url is string
+        && data.url.size() >= 10
+        && data.url.size() <= 512
+        && data.url.matches('^https?://.+')
+        && data.category is string
+        && data.category.size() >= 4
+        && data.category.size() <= 20
+        && data.category in ['appsheet', 'portali', 'gestionali', 'strumenti']
+        && data.description is string
+        && data.description.size() <= 240
+        && data.color is string
+        && data.color.size() == 7
+        && data.color.matches('^#[0-9a-fA-F]{6}$')
+        && data.imageUrl is string
+        && data.imageUrl.size() <= 65536
+        && (
+          data.imageUrl == ''
+          || data.imageUrl.matches('^data:image/(png|webp);base64,[A-Za-z0-9+/=]+$')
+          || data.imageUrl.matches('^https://.+')
+        )
+        && data.imageMode is string
+        && data.imageMode.size() >= 4
+        && data.imageMode.size() <= 16
+        && data.imageMode in ['icon', 'button']
+        && data.createdByUid is string
+        && data.createdByUid.size() >= 1
+        && data.createdByUid.size() <= 128
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_portal_links/{linkId} {
+      allow get: if isValidDocId(linkId)
+        && (
+          isPortalAdmin()
+          || (
+            isVerifiedUser()
+            && isInternalWorkspaceGroupDomain(userEmailDomain())
+            && (resource == null || existing().scope == 'gruppoks')
+          )
+        );
+
+      allow list: if isPortalAdmin()
+        || (
+          isVerifiedUser()
+          && isInternalWorkspaceGroupDomain(userEmailDomain())
+          && existing().scope == 'gruppoks'
+        );
+
+      allow create: if isPortalAdmin()
+        && isValidDocId(linkId)
+        && isValidPortalLink(incoming())
+        && incoming().id == linkId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isPortalAdmin()
+        && isValidDocId(linkId)
+        && isValidPortalLink(incoming())
+        && incoming().id == existing().id
+        && incoming().scope == existing().scope
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isPortalAdmin()
+        && isValidDocId(linkId);
+    }
   }
 }

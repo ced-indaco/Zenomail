@@ -3687,9 +3687,9 @@ export default function App() {
 
           {activeModule === 'portal' && (
             <PortalView
+              key={userEmail || 'anon'}
+              userEmail={userEmail}
               isMobile={isMobile}
-              links={preferences.portalLinks}
-              onChangeLinks={(nextLinks) => updatePreferences({ portalLinks: nextLinks })}
               onNotify={notify}
             />
           )}

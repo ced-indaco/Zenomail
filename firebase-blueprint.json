@@ -1069,6 +1069,93 @@
         "optionIds",
         "updatedAt"
       ]
+    },
+    "ZenoPortalLink": {
+      "title": "ZenoPortalLink",
+      "description": "Shared corporate Portal button/link managed exclusively by fbalboni@indaco-servizi.eu and ced@indaco-servizi.eu for all Zeno Mail users.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["gruppoks"],
+          "maxLength": 16
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 512,
+          "pattern": "^https?://.+"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["appsheet", "portali", "gestionali", "strumenti"],
+          "maxLength": 20
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Optional PNG/WebP data URL or HTTPS image URL used as button graphic."
+        },
+        "imageMode": {
+          "type": "string",
+          "enum": ["icon", "button"],
+          "maxLength": 16,
+          "description": "How the uploaded PNG image is rendered on the Portal card (icon badge vs full graphic button)."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "scope",
+        "title",
+        "url",
+        "category",
+        "description",
+        "color",
+        "imageUrl",
+        "imageMode",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1167,6 +1254,12 @@
         "$ref": "#/entities/ZenoLiveBlockVote"
       },
       "description": "Per-user poll ballot documents scoped to the parent live block."
+    },
+    "/zeno_portal_links/{linkId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoPortalLink"
+      },
+      "description": "Shared corporate Portal links readable by internal workspace users and writable exclusively by fbalboni@indaco-servizi.eu and ced@indaco-servizi.eu."
     }
   }
 }
