@@ -16,6 +16,7 @@ import {
   FileText,
   Filter,
   FolderOpen,
+  Globe,
   HardDrive,
   Headset,
   LayoutGrid,
@@ -160,6 +161,7 @@ import { GeminiPanel } from './components/GeminiPanel';
 import { GeminiView } from './components/GeminiView';
 import { SupportView } from './components/SupportView';
 import { ThreadsView } from './components/ThreadsView';
+import { PortalView } from './components/PortalView';
 import { MyDayPanel } from './components/MyDayPanel';
 import {
   CommandPaletteModal,
@@ -210,6 +212,7 @@ type ActiveModule =
   | 'rules'
   | 'threads'
   | 'lifecycle'
+  | 'portal'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -241,6 +244,10 @@ export default function App() {
   const [draftDirtyTick, setDraftDirtyTick] = useState(0);
   const [openThreadRequest, setOpenThreadRequest] = useState<{
     threadId: string;
+    nonce: number;
+  } | null>(null);
+  const [openLocalEmailFileRequest, setOpenLocalEmailFileRequest] = useState<{
+    file: File;
     nonce: number;
   } | null>(null);
   const [openChatRequest, setOpenChatRequest] = useState<{
@@ -471,6 +478,35 @@ export default function App() {
   useEffect(() => {
     activeModuleRef.current = activeModule;
   }, [activeModule]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const w = window as unknown as {
+      launchQueue?: {
+        setConsumer: (
+          cb: (params: { files?: Array<{ getFile: () => Promise<File> }> }) => void
+        ) => void;
+      };
+    };
+    if (w.launchQueue && typeof w.launchQueue.setConsumer === 'function') {
+      w.launchQueue.setConsumer(async (launchParams) => {
+        const files = launchParams?.files;
+        if (!files || files.length === 0) return;
+        for (const handle of files) {
+          try {
+            const file = await handle.getFile();
+            if (/\.(eml|msg)$/i.test(file.name)) {
+              setOpenLocalEmailFileRequest({ file, nonce: Date.now() });
+              setActiveModule('mail');
+              break;
+            }
+          } catch {
+            // ignore unreadable OS file handle
+          }
+        }
+      });
+    }
+  }, []);
 
   useEffect(() => {
     autoAbsenceTypeRef.current = autoAbsenceType;
@@ -2078,6 +2114,7 @@ export default function App() {
     { id: 'chat', label: 'Chat', title: 'Google Chat' },
     { id: 'meet', label: 'Meet', title: 'Google Meet' },
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
+    { id: 'portal', label: 'Portale', title: 'Portale aziendale (ced.gruppoks.it) e app AppSheet' },
     { id: 'support', label: 'Assistenza', title: 'Ticket Assistenza IT (helpdesk@gruppoks.it)' },
     { id: 'gemini', label: 'Gemini', title: 'Gemini Studio per Google Workspace Business Starter' },
   ];
@@ -2133,6 +2170,8 @@ export default function App() {
         return <Video className={cls} />;
       case 'rules':
         return <Filter className={cls} />;
+      case 'portal':
+        return <Globe className={cls} />;
       case 'support':
         return <Headset className={cls} />;
       case 'gemini':
@@ -3359,6 +3398,8 @@ export default function App() {
                 })
               }
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
+              openLocalEmailFileRequest={openLocalEmailFileRequest}
+              onClearOpenLocalEmailFileRequest={() => setOpenLocalEmailFileRequest(null)}
             />
           </div>
 
@@ -3640,6 +3681,15 @@ export default function App() {
               }}
               onLabelsChanged={() => setRefreshTrigger((n) => n + 1)}
               onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'portal' && (
+            <PortalView
+              isMobile={isMobile}
+              links={preferences.portalLinks}
+              onChangeLinks={(nextLinks) => updatePreferences({ portalLinks: nextLinks })}
               onNotify={notify}
             />
           )}

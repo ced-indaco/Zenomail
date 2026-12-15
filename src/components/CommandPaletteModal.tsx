@@ -10,6 +10,7 @@ import {
   FolderArchive,
   FolderKanban,
   FolderOpen,
+  Globe,
   HardDrive,
   Headset,
   Hourglass,
@@ -55,6 +56,7 @@ export type PaletteModuleId =
   | 'rules'
   | 'threads'
   | 'lifecycle'
+  | 'portal'
   | 'support'
   | 'gemini'
   | 'pst'
@@ -431,6 +433,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         subtitle: 'Filtri Gmail automatici in ingresso',
         keywords: 'regole filtri automazione',
         icon: <Filter className="h-4 w-4 text-slate-500 dark:text-slate-300" />,
+      },
+      {
+        id: 'portal',
+        title: 'Vai a Portale (ced.gruppoks.it)',
+        subtitle: 'Pagine aziendali, applicazioni AppSheet e strumenti',
+        keywords: 'portale ced gruppoks appsheet intranet applicazioni azienda',
+        icon: <Globe className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {
         id: 'support',

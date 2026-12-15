@@ -16,6 +16,52 @@ export type ReadingPaneLayout = 'right' | 'bottom' | 'hidden';
 export type ConversationOrder = 'oldest-first' | 'newest-first';
 export type MailViewMode = 'classic' | 'gmail';
 
+export type PortalCategoryId = 'appsheet' | 'portali' | 'gestionali' | 'strumenti';
+
+export interface PortalLinkItem {
+  id: string;
+  title: string;
+  url: string;
+  category: PortalCategoryId;
+  description?: string;
+  color?: string;
+}
+
+export const DEFAULT_PORTAL_LINKS: PortalLinkItem[] = [
+  {
+    id: 'portal-ced-home',
+    title: 'Portale CED (ced.gruppoks.it)',
+    url: 'https://ced.gruppoks.it',
+    category: 'portali',
+    description: 'Home principale del portale aziendale Gruppo KS',
+    color: '#0F6CBD',
+  },
+  {
+    id: 'portal-appsheet-home',
+    title: 'Applicazioni AppSheet',
+    url: 'https://www.appsheet.com/Home/Apps',
+    category: 'appsheet',
+    description: 'Elenco completo delle app aziendali create con AppSheet',
+    color: '#059669',
+  },
+  {
+    id: 'portal-google-sites',
+    title: 'Google Sites aziendali',
+    url: 'https://sites.google.com',
+    category: 'portali',
+    description: 'Pagine intranet ed elenchi operativi Workspace',
+    color: '#2563EB',
+  },
+  {
+    id: 'portal-looker-studio',
+    title: 'Report & Dashboard (Looker)',
+    url: 'https://lookerstudio.google.com',
+    category: 'strumenti',
+    description: 'Reportistica e cruscotti dati aziendali',
+    color: '#7C3AED',
+  },
+];
+
 export interface PaneWidths {
   navWidthPx: number;
   mailFoldersWidthPx: number;
@@ -39,6 +85,7 @@ export interface UserPreferences {
   autoMarkReadDelaySec: number; // default 5; -1 disables auto mark read
   signature: string; // rich HTML or legacy plain text
   pinnedGroupEmails: string[];
+  portalLinks?: PortalLinkItem[];
   sessionTimeoutMinutes: number; // 30..150 (default 60)
   oooAbsenceType: 'ferie' | 'malattia' | 'other';
   updatedAt: number;
@@ -229,6 +276,32 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
     pinnedGroupEmails: Array.isArray(raw.pinnedGroupEmails)
       ? raw.pinnedGroupEmails.filter((e): e is string => typeof e === 'string' && e.includes('@'))
       : [],
+    portalLinks: Array.isArray(raw.portalLinks)
+      ? raw.portalLinks
+          .filter(
+            (item): item is PortalLinkItem =>
+              Boolean(item) &&
+              typeof item.id === 'string' &&
+              typeof item.title === 'string' &&
+              typeof item.url === 'string' &&
+              /^https?:\/\//i.test(item.url.trim())
+          )
+          .map((item) => ({
+            id: item.id,
+            title: item.title.trim().slice(0, 120) || item.url.trim(),
+            url: item.url.trim(),
+            category:
+              item.category === 'appsheet' ||
+              item.category === 'portali' ||
+              item.category === 'gestionali' ||
+              item.category === 'strumenti'
+                ? item.category
+                : 'portali',
+            description:
+              typeof item.description === 'string' ? item.description.trim().slice(0, 240) : undefined,
+            color: typeof item.color === 'string' ? item.color : undefined,
+          }))
+      : undefined,
     sessionTimeoutMinutes: clamp(raw.sessionTimeoutMinutes, 30, 150, 60),
     oooAbsenceType:
       raw.oooAbsenceType === 'malattia' || raw.oooAbsenceType === 'other'

@@ -200,6 +200,7 @@ import {
   isPreviewableAttachment,
   PreviewAttachmentItem,
 } from './AttachmentPreviewModal';
+import { InlineAttachmentViewer } from './InlineAttachmentViewer';
 import { ComposeInitialState } from './ComposeModal';
 import {
   exportEmailToPdf,
@@ -335,6 +336,8 @@ interface MailViewProps {
   collabDrafts?: ZenoCollabDraft[];
   onOpenCollabDraft?: (draft: ZenoCollabDraft) => void;
   onWorkspaceMutated?: () => void;
+  openLocalEmailFileRequest?: { file: File; nonce: number } | null;
+  onClearOpenLocalEmailFileRequest?: () => void;
 }
 
 type SystemFolderKey =
@@ -496,6 +499,8 @@ export const MailView: React.FC<MailViewProps> = ({
   collabDrafts = [],
   onOpenCollabDraft,
   onWorkspaceMutated,
+  openLocalEmailFileRequest,
+  onClearOpenLocalEmailFileRequest,
 }) => {
   const [confirmDeleteCollabId, setConfirmDeleteCollabId] = useState<string | null>(null);
   const activeCollabDraftCount = useMemo(
@@ -557,12 +562,25 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const [forwardingMsgId, setForwardingMsgId] = useState<string | null>(null);
   const [quickReplyTarget, setQuickReplyTarget] = useState<{
-    msgId: string;
-    mode: 'reply' | 'replyAll';
+    ownerKey: string; // msg.id or 'local-msg'
+    gmailMsg?: ParsedMessage;
+    localMsg?: ParsedMsgEmail;
+    mode: 'reply' | 'replyAll' | 'forward';
+    to: string;
+    cc: string;
+    showCc: boolean;
+    subject: string;
     text: string;
+    attachments: OutgoingAttachment[];
+    loadingAttachments?: boolean;
+    includeQuoted: boolean;
     requestReadReceipt: boolean;
   } | null>(null);
+  const quickReplyAttachInputRef = useRef<HTMLInputElement>(null);
   const [sendingQuickReply, setSendingQuickReply] = useState(false);
+  const [isDroppingLocalEmailFile, setIsDroppingLocalEmailFile] = useState(false);
+  const localEmailDropCounterRef = useRef(0);
+  const lastHandledLocalEmailNonceRef = useRef<number | null>(null);
   const [readReceiptStatusByMsg, setReadReceiptStatusByMsg] = useState<
     Record<string, 'sent' | 'ignored'>
   >(() => {
@@ -580,6 +598,11 @@ export const MailView: React.FC<MailViewProps> = ({
   const [savingMsgId, setSavingMsgId] = useState<string | null>(null);
   const [exportingPdfKey, setExportingPdfKey] = useState<string | null>(null);
   const [draftActionKey, setDraftActionKey] = useState<string | null>(null);
+  const [inlinePreviewState, setInlinePreviewState] = useState<{
+    ownerKey: string;
+    items: PreviewAttachmentItem[];
+    index: number;
+  } | null>(null);
   const [previewState, setPreviewState] = useState<{
     items: PreviewAttachmentItem[];
     initialIndex: number;
@@ -2320,6 +2343,8 @@ export const MailView: React.FC<MailViewProps> = ({
   const handleSelectThread = async (summary: ThreadSummary) => {
     autoReadCancelledRef.current = null;
     setOpenedMsgEmail(null);
+    setInlinePreviewState(null);
+    setQuickReplyTarget(null);
     setSelectedThreadId(summary.id);
     selectedThreadIdRef.current = summary.id;
     setThreadSummary(null);
@@ -2382,6 +2407,8 @@ export const MailView: React.FC<MailViewProps> = ({
     readerModalThreadRef.current = null;
     setReaderModalThread(null);
     setReaderModalLoading(false);
+    setInlinePreviewState(null);
+    setQuickReplyTarget(null);
   }, []);
 
   const closeDetachedPopup = useCallback(() => {
@@ -2399,6 +2426,8 @@ export const MailView: React.FC<MailViewProps> = ({
     setDetachedPipWindow(null);
     setDetachedPopupThread(null);
     setDetachedPopupLoading(false);
+    setInlinePreviewState(null);
+    setQuickReplyTarget(null);
     window.requestAnimationFrame(() => resetHorizontalScrollLeak());
   }, [resetHorizontalScrollLeak]);
 
@@ -2556,6 +2585,9 @@ export const MailView: React.FC<MailViewProps> = ({
     }
     try {
       const parsed = isEml ? await parseEmlFile(file) : await parseMsgFile(file);
+      setActivePstConsultation(null);
+      setInlinePreviewState(null);
+      setQuickReplyTarget(null);
       setSelectedThreadId(null);
       selectedThreadIdRef.current = null;
       setActiveThread(null);
@@ -2570,6 +2602,14 @@ export const MailView: React.FC<MailViewProps> = ({
       );
     }
   };
+
+  useEffect(() => {
+    if (!openLocalEmailFileRequest?.file) return;
+    if (lastHandledLocalEmailNonceRef.current === openLocalEmailFileRequest.nonce) return;
+    lastHandledLocalEmailNonceRef.current = openLocalEmailFileRequest.nonce;
+    void handleOpenMsgFile(openLocalEmailFileRequest.file);
+    onClearOpenLocalEmailFileRequest?.();
+  }, [openLocalEmailFileRequest?.nonce, openLocalEmailFileRequest?.file]);
 
   const stageExportFileOnServer = useCallback(
     async (filename: string, base64Data: string): Promise<string | null> => {
@@ -4107,10 +4147,20 @@ export const MailView: React.FC<MailViewProps> = ({
       size: a.size,
       loadBlob: () => downloadAttachment(token, msg.id, a),
     }));
-    const idx = previewables.findIndex((a) => a.attachmentId === clickedAtt.attachmentId);
-    setPreviewState({
-      items,
-      initialIndex: Math.max(0, idx),
+    const idx = Math.max(
+      0,
+      previewables.findIndex((a) => a.attachmentId === clickedAtt.attachmentId)
+    );
+    const clickedId = items[idx]?.id;
+    setInlinePreviewState((prev) => {
+      if (prev && prev.ownerKey === msg.id && prev.items[prev.index]?.id === clickedId) {
+        return null;
+      }
+      return {
+        ownerKey: msg.id,
+        items,
+        index: idx,
+      };
     });
   };
 
@@ -4125,10 +4175,20 @@ export const MailView: React.FC<MailViewProps> = ({
       size: a.size,
       loadBlob: async () => a.readBlob(),
     }));
-    const idx = previewables.findIndex((a) => a.index === clickedAttIndex);
-    setPreviewState({
-      items,
-      initialIndex: Math.max(0, idx),
+    const idx = Math.max(
+      0,
+      previewables.findIndex((a) => a.index === clickedAttIndex)
+    );
+    const clickedId = items[idx]?.id;
+    setInlinePreviewState((prev) => {
+      if (prev && prev.ownerKey === 'local-msg' && prev.items[prev.index]?.id === clickedId) {
+        return null;
+      }
+      return {
+        ownerKey: 'local-msg',
+        items,
+        index: idx,
+      };
     });
   };
 
@@ -4349,80 +4409,715 @@ export const MailView: React.FC<MailViewProps> = ({
     });
   };
 
-  const handleSendQuickReply = async (msg: ParsedMessage) => {
-    if (!quickReplyTarget || quickReplyTarget.msgId !== msg.id || sendingQuickReply) return;
+  const scrollInlineComposerIntoView = (ownerKey: string) => {
+    window.requestAnimationFrame(() => {
+      const targetDoc =
+        detachedPipRef.current && !detachedPipRef.current.closed
+          ? detachedPipRef.current.document
+          : document;
+      const el = targetDoc.querySelector(`[data-zeno-inline-compose="${ownerKey}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
+  const buildReplySubjectText = (subj: string) =>
+    subj.startsWith('Re:') || subj.startsWith('R:') ? subj : `Re: ${subj}`;
+
+  const buildForwardSubjectText = (subj: string) =>
+    subj.startsWith('Fwd:') || subj.startsWith('I:') ? subj : `I: ${subj}`;
+
+  const buildLocalReplyAllCcList = (localMsg: ParsedMsgEmail): string => {
+    const combined = [localMsg.displayTo, localMsg.displayCc]
+      .filter(Boolean)
+      .join(', ')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(
+        (s) =>
+          s &&
+          (!userEmail || !s.toLowerCase().includes(userEmail.toLowerCase())) &&
+          (!localMsg.senderEmail ||
+            !s.toLowerCase().includes(localMsg.senderEmail.toLowerCase()))
+      );
+    return Array.from(new Set(combined)).join(', ');
+  };
+
+  const buildLocalQuotedBlockHtml = (localMsg: ParsedMsgEmail, isForward: boolean): string => {
+    const safeBodyHtml = localMsg.bodyHtml
+      ? sanitizeEmailHtmlWithImages(localMsg.bodyHtml)
+      : `<pre>${escapeHtmlText(localMsg.bodyText || '')}</pre>`;
+    const toLine = localMsg.displayTo
+      ? `<br><strong>A:</strong> ${escapeHtmlText(localMsg.displayTo)}`
+      : '';
+    const ccLine = localMsg.displayCc
+      ? `<br><strong>Cc:</strong> ${escapeHtmlText(localMsg.displayCc)}`
+      : '';
+    const banner = isForward
+      ? `<p style="margin:0 0 8px 0;color:#64748b;font-size:12px;">---------- Messaggio inoltrato ----------</p>`
+      : '';
+    return `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">
+      ${banner}
+      <p><strong>Da:</strong> ${escapeHtmlText(localMsg.senderName)} &lt;${escapeHtmlText(localMsg.senderEmail)}&gt;${
+      localMsg.deliveryTime
+        ? `<br><strong>Inviato:</strong> ${escapeHtmlText(new Date(localMsg.deliveryTime).toLocaleString('it-IT'))}`
+        : ''
+    }${toLine}${ccLine}<br>
+      <strong>Oggetto:</strong> ${escapeHtmlText(localMsg.subject)}</p>
+      ${safeBodyHtml}
+    </div>`;
+  };
+
+  const openInlineMessageAction = async (
+    mode: 'reply' | 'replyAll' | 'forward',
+    msg: ParsedMessage
+  ) => {
+    setExpandedMessages((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
+    const nonInlineAttachments =
+      mode === 'forward'
+        ? msg.attachments.filter((att) => !isAttachmentReferencedInline(att, msg.htmlBody))
+        : [];
+    const ccValue = mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
+    const subjectValue =
+      mode === 'forward'
+        ? buildForwardSubjectText(msg.subject)
+        : buildReplySubjectText(msg.subject);
+
+    setQuickReplyTarget({
+      ownerKey: msg.id,
+      gmailMsg: msg,
+      mode,
+      to: mode === 'forward' ? '' : msg.fromEmail,
+      cc: ccValue,
+      showCc: mode === 'replyAll' && Boolean(ccValue),
+      subject: subjectValue,
+      text: '',
+      attachments: [],
+      loadingAttachments: nonInlineAttachments.length > 0,
+      includeQuoted: true,
+      requestReadReceipt: false,
+    });
+    scrollInlineComposerIntoView(msg.id);
+
+    if (nonInlineAttachments.length > 0) {
+      let failedCount = 0;
+      const loaded = await Promise.all(
+        nonInlineAttachments.map(async (att) => {
+          try {
+            const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+            return {
+              filename: att.filename,
+              mimeType: att.mimeType,
+              base64Content,
+            } as OutgoingAttachment;
+          } catch {
+            failedCount += 1;
+            return null;
+          }
+        })
+      );
+      const valid = loaded.filter((item): item is OutgoingAttachment => item !== null);
+      if (failedCount > 0) {
+        onNotify(
+          failedCount === 1
+            ? 'Un allegato non è stato caricato per l’inoltro.'
+            : `${failedCount} allegati non sono stati caricati per l’inoltro.`,
+          'error'
+        );
+      }
+      setQuickReplyTarget((prev) =>
+        prev && prev.ownerKey === msg.id && prev.mode === 'forward'
+          ? {
+              ...prev,
+              attachments: [...valid, ...prev.attachments.filter((a) => !valid.some((v) => v.filename === a.filename))],
+              loadingAttachments: false,
+            }
+          : prev
+      );
+    }
+  };
+
+  const openInlineLocalMsgAction = async (
+    mode: 'reply' | 'replyAll' | 'forward',
+    localMsg: ParsedMsgEmail
+  ) => {
+    const ccValue = mode === 'replyAll' ? buildLocalReplyAllCcList(localMsg) : '';
+    const subjectValue =
+      mode === 'forward'
+        ? buildForwardSubjectText(localMsg.subject)
+        : buildReplySubjectText(localMsg.subject);
+
+    setQuickReplyTarget({
+      ownerKey: 'local-msg',
+      localMsg,
+      mode,
+      to: mode === 'forward' ? '' : localMsg.senderEmail || '',
+      cc: ccValue,
+      showCc: mode === 'replyAll' && Boolean(ccValue),
+      subject: subjectValue,
+      text: '',
+      attachments: [],
+      loadingAttachments: mode === 'forward' && localMsg.attachments.length > 0,
+      includeQuoted: true,
+      requestReadReceipt: false,
+    });
+    scrollInlineComposerIntoView('local-msg');
+
+    if (mode === 'forward' && localMsg.attachments.length > 0) {
+      const loaded: OutgoingAttachment[] = [];
+      for (const att of localMsg.attachments) {
+        try {
+          const blob = att.readBlob();
+          const base64Content = await blobToBase64String(blob);
+          if (base64Content) {
+            loaded.push({
+              filename: att.filename,
+              mimeType: att.mimeType || blob.type || 'application/octet-stream',
+              base64Content,
+            });
+          }
+        } catch {
+          // ignore unreadable attachment
+        }
+      }
+      setQuickReplyTarget((prev) =>
+        prev && prev.ownerKey === 'local-msg' && prev.mode === 'forward'
+          ? {
+              ...prev,
+              attachments: [...loaded, ...prev.attachments.filter((a) => !loaded.some((v) => v.filename === a.filename))],
+              loadingAttachments: false,
+            }
+          : prev
+      );
+    }
+  };
+
+  const switchQuickReplyMode = (nextMode: 'reply' | 'replyAll' | 'forward') => {
+    if (!quickReplyTarget || quickReplyTarget.mode === nextMode) return;
+    if (quickReplyTarget.gmailMsg) {
+      const msg = quickReplyTarget.gmailMsg;
+      const nextCc = nextMode === 'replyAll' ? buildReplyAllCcList(msg) : '';
+      const nextTo = nextMode === 'forward' ? '' : msg.fromEmail;
+      const nextSubject =
+        nextMode === 'forward'
+          ? buildForwardSubjectText(msg.subject)
+          : buildReplySubjectText(msg.subject);
+      setQuickReplyTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              mode: nextMode,
+              to: nextTo,
+              cc: nextCc,
+              showCc: nextMode === 'replyAll' && Boolean(nextCc),
+              subject: nextSubject,
+            }
+          : null
+      );
+      if (nextMode === 'forward' && quickReplyTarget.attachments.length === 0) {
+        const nonInline = msg.attachments.filter(
+          (att) => !isAttachmentReferencedInline(att, msg.htmlBody)
+        );
+        if (nonInline.length > 0) {
+          setQuickReplyTarget((prev) => (prev ? { ...prev, loadingAttachments: true } : null));
+          void Promise.all(
+            nonInline.map(async (att) => {
+              try {
+                const base64Content = await downloadAttachmentStandardBase64(token, msg.id, att);
+                return { filename: att.filename, mimeType: att.mimeType, base64Content } as OutgoingAttachment;
+              } catch {
+                return null;
+              }
+            })
+          ).then((loaded) => {
+            const valid = loaded.filter((i): i is OutgoingAttachment => i !== null);
+            setQuickReplyTarget((prev) =>
+              prev && prev.ownerKey === msg.id && prev.mode === 'forward'
+                ? { ...prev, attachments: valid, loadingAttachments: false }
+                : prev
+            );
+          });
+        }
+      }
+      return;
+    }
+
+    if (quickReplyTarget.localMsg) {
+      const localMsg = quickReplyTarget.localMsg;
+      const nextCc = nextMode === 'replyAll' ? buildLocalReplyAllCcList(localMsg) : '';
+      const nextTo = nextMode === 'forward' ? '' : localMsg.senderEmail || '';
+      const nextSubject =
+        nextMode === 'forward'
+          ? buildForwardSubjectText(localMsg.subject)
+          : buildReplySubjectText(localMsg.subject);
+      setQuickReplyTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              mode: nextMode,
+              to: nextTo,
+              cc: nextCc,
+              showCc: nextMode === 'replyAll' && Boolean(nextCc),
+              subject: nextSubject,
+            }
+          : null
+      );
+    }
+  };
+
+  const handleAttachFilesToQuickReply = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: OutgoingAttachment[] = [];
+    for (const file of Array.from(files)) {
+      try {
+        const base64Content = await blobToBase64String(file);
+        added.push({
+          filename: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          base64Content,
+        });
+      } catch {
+        onNotify(`Impossibile leggere l'allegato "${file.name}".`, 'error');
+      }
+    }
+    if (added.length > 0) {
+      setQuickReplyTarget((prev) =>
+        prev ? { ...prev, attachments: [...prev.attachments, ...added] } : null
+      );
+    }
+  };
+
+  const handleOpenQuickReplyInFullCompose = async () => {
+    if (!quickReplyTarget) return;
+    const current = quickReplyTarget;
+    setQuickReplyTarget(null);
+
+    if (current.gmailMsg) {
+      const msg = current.gmailMsg;
+      let cidMap = cidMapsByMsgId[msg.id] || {};
+      if (msg.htmlBody && /\bcid:/i.test(msg.htmlBody) && Object.keys(cidMap).length === 0) {
+        cidMap = await resolveMissingCidImages(token, msg).catch(() => ({}));
+      }
+      const quotedHtml = buildQuotedBlockHtml(msg, cidMap, current.mode === 'forward');
+      onOpenCompose({
+        mode: current.mode,
+        to: current.to,
+        cc: current.cc,
+        subject: current.subject,
+        quotedHtml,
+        initialBodyText: current.text,
+        initialAttachments: current.attachments.length > 0 ? current.attachments : undefined,
+        ...(current.mode !== 'forward'
+          ? {
+              threadId: msg.threadId,
+              inReplyTo: msg.messageIdHeader,
+              references: [msg.referencesHeader, msg.messageIdHeader].filter(Boolean).join(' '),
+            }
+          : {}),
+      });
+      return;
+    }
+
+    if (current.localMsg) {
+      const quotedHtml = buildLocalQuotedBlockHtml(current.localMsg, current.mode === 'forward');
+      onOpenCompose({
+        mode: current.mode,
+        to: current.to,
+        cc: current.cc,
+        subject: current.subject,
+        quotedHtml,
+        initialBodyText: current.text,
+        initialAttachments: current.attachments.length > 0 ? current.attachments : undefined,
+      });
+    }
+  };
+
+  const handleSendQuickReply = async () => {
+    if (!quickReplyTarget || sendingQuickReply) return;
+    const toClean = quickReplyTarget.to.trim();
+    if (!toClean) {
+      onNotify('Inserisci almeno un destinatario nel campo A.', 'error');
+      return;
+    }
     const text = quickReplyTarget.text.trim();
-    if (!text) {
-      onNotify('Scrivi un testo di risposta prima di inviare.', 'error');
+    if (!text && quickReplyTarget.attachments.length === 0) {
+      onNotify('Scrivi un testo o aggiungi un allegato prima di inviare.', 'error');
       return;
     }
 
     setSendingQuickReply(true);
     try {
-      let cidMap = cidMapsByMsgId[msg.id] || {};
-      if (msg.htmlBody && /\bcid:/i.test(msg.htmlBody) && Object.keys(cidMap).length === 0) {
-        cidMap = await resolveMissingCidImages(token, msg).catch(() => ({}));
+      const bodyParagraphs = text
+        ? text
+            .split(/\n{2,}/)
+            .map((p) => `<p>${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
+            .join('')
+        : '<p><br></p>';
+      const sigHtml =
+        signature && signature.trim()
+          ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
+              /<[a-z][\s\S]*>/i.test(signature)
+                ? signature
+                : escapeHtmlText(signature).replace(/\n/g, '<br>')
+            }</div>`
+          : '';
+
+      let quoteBlock = '';
+      if (quickReplyTarget.includeQuoted) {
+        if (quickReplyTarget.gmailMsg) {
+          const gMsg = quickReplyTarget.gmailMsg;
+          let cidMap = cidMapsByMsgId[gMsg.id] || {};
+          if (gMsg.htmlBody && /\bcid:/i.test(gMsg.htmlBody) && Object.keys(cidMap).length === 0) {
+            cidMap = await resolveMissingCidImages(token, gMsg).catch(() => ({}));
+          }
+          quoteBlock = `<br><br>${buildQuotedBlockHtml(
+            gMsg,
+            cidMap,
+            quickReplyTarget.mode === 'forward'
+          )}`;
+        } else if (quickReplyTarget.localMsg) {
+          quoteBlock = `<br><br>${buildLocalQuotedBlockHtml(
+            quickReplyTarget.localMsg,
+            quickReplyTarget.mode === 'forward'
+          )}`;
+        }
       }
-      const replySubject =
-        msg.subject.startsWith('Re:') || msg.subject.startsWith('R:')
-          ? msg.subject
-          : `Re: ${msg.subject}`;
-      const ccList = quickReplyTarget.mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
-      const replyParagraphs = text
-        .split(/\n{2,}/)
-        .map((p) => `<p>${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
-        .join('');
-      const sigHtml = signature && signature.trim()
-        ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
-            /<[a-z][\s\S]*>/i.test(signature)
-              ? signature
-              : escapeHtmlText(signature).replace(/\n/g, '<br>')
-          }</div>`
-        : '';
-      const quoteBlock = `<br><br>${buildQuotedBlockHtml(msg, cidMap, false)}`;
+
+      const gMsg = quickReplyTarget.gmailMsg;
+      const isReplyInThread = Boolean(gMsg) && quickReplyTarget.mode !== 'forward';
 
       await sendEmail(token, {
-        to: msg.fromEmail,
-        cc: ccList || undefined,
-        subject: replySubject,
-        htmlBody: `${replyParagraphs}${sigHtml}${quoteBlock}`,
-        threadId: msg.threadId,
-        inReplyTo: msg.messageIdHeader,
-        references: [msg.referencesHeader, msg.messageIdHeader].filter(Boolean).join(' '),
+        to: toClean,
+        cc: quickReplyTarget.cc.trim() || undefined,
+        subject: quickReplyTarget.subject.trim() || '(Nessun oggetto)',
+        htmlBody: `${bodyParagraphs}${sigHtml}${quoteBlock}`,
+        attachments:
+          quickReplyTarget.attachments.length > 0 ? quickReplyTarget.attachments : undefined,
+        ...(isReplyInThread && gMsg
+          ? {
+              threadId: gMsg.threadId,
+              inReplyTo: gMsg.messageIdHeader,
+              references: [gMsg.referencesHeader, gMsg.messageIdHeader].filter(Boolean).join(' '),
+            }
+          : {}),
         dispositionNotificationTo:
           quickReplyTarget.requestReadReceipt && userEmail.trim()
             ? userEmail.trim()
             : undefined,
       });
 
+      const sentMode = quickReplyTarget.mode;
+      const threadIdToRefresh = gMsg?.threadId;
       setQuickReplyTarget(null);
-      onNotify('Risposta inviata tramite Google Workspace.', 'success');
+      onNotify(
+        sentMode === 'forward'
+          ? 'Email inoltrata tramite Google Workspace.'
+          : 'Risposta inviata tramite Google Workspace.',
+        'success'
+      );
       onWorkspaceMutated?.();
 
-      const updated = await getThread(token, msg.threadId).catch(() => null);
-      if (updated) {
-        threadCacheRef.current.set(itemCacheKey(updated.id), updated);
-        if (mailConversationView) {
-          void setCachedThread(userEmail || 'default', updated);
+      if (threadIdToRefresh) {
+        const updated = await getThread(token, threadIdToRefresh).catch(() => null);
+        if (updated) {
+          threadCacheRef.current.set(itemCacheKey(updated.id), updated);
+          if (mailConversationView) {
+            void setCachedThread(userEmail || 'default', updated);
+          }
+          upsertThreadSummaryInList(updated);
+          if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
+          if (readerModalThreadRef.current?.id === updated.id) {
+            readerModalThreadRef.current = updated;
+            setReaderModalThread((prev) => (prev && prev.id === updated.id ? updated : prev));
+          }
+          if (detachedPopupThreadRef.current?.id === updated.id) {
+            detachedPopupThreadRef.current = updated;
+            setDetachedPopupThread((prev) => (prev && prev.id === updated.id ? updated : prev));
+          }
         }
-        upsertThreadSummaryInList(updated);
-        if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
-        if (readerModalThreadRef.current?.id === updated.id) {
-          readerModalThreadRef.current = updated;
-          setReaderModalThread((prev) => (prev && prev.id === updated.id ? updated : prev));
-        }
-        if (detachedPopupThreadRef.current?.id === updated.id) {
-          detachedPopupThreadRef.current = updated;
-          setDetachedPopupThread((prev) => (prev && prev.id === updated.id ? updated : prev));
-        }
+        void syncActiveFolderSilentlyRef.current(true);
       }
-      void syncActiveFolderSilentlyRef.current(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
-      else onNotify(err instanceof Error ? err.message : 'Invio risposta non riuscito.', 'error');
+      else onNotify(err instanceof Error ? err.message : 'Invio email non riuscito.', 'error');
     } finally {
       setSendingQuickReply(false);
     }
+  };
+
+  const renderInlineReplyComposer = (ownerKey: string) => {
+    if (!quickReplyTarget || quickReplyTarget.ownerKey !== ownerKey) return null;
+    const isForwardMode = quickReplyTarget.mode === 'forward';
+    const modeLabel =
+      quickReplyTarget.mode === 'forward'
+        ? 'Inoltra messaggio'
+        : quickReplyTarget.mode === 'replyAll'
+        ? 'Rispondi a tutti'
+        : 'Rispondi';
+
+    return (
+      <div
+        data-zeno-inline-compose={ownerKey}
+        className="mb-4 rounded-xl border border-[#0F6CBD]/35 bg-sky-50/45 p-3.5 dark:border-[#479EF5]/40 dark:bg-slate-950/85"
+      >
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-slate-800 dark:text-slate-100">{modeLabel}</span>
+            <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => switchQuickReplyMode('reply')}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  quickReplyTarget.mode === 'reply'
+                    ? 'bg-[#0F6CBD] text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Rispondi
+              </button>
+              <button
+                type="button"
+                onClick={() => switchQuickReplyMode('replyAll')}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  quickReplyTarget.mode === 'replyAll'
+                    ? 'bg-[#0F6CBD] text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                A tutti
+              </button>
+              <button
+                type="button"
+                onClick={() => switchQuickReplyMode('forward')}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  quickReplyTarget.mode === 'forward'
+                    ? 'bg-[#0F6CBD] text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Inoltra
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => quickReplyAttachInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              title="Allega file a questo messaggio"
+            >
+              <Paperclip className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+              Allega
+            </button>
+            <input
+              ref={quickReplyAttachInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                void handleAttachFilesToQuickReply(e.target.files);
+                if (quickReplyAttachInputRef.current) quickReplyAttachInputRef.current.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => void handleOpenQuickReplyInFullCompose()}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              title="Passa all’editor completo con formattazione HTML, CCN e invio programmato"
+            >
+              <ExternalLink className="h-3 w-3" />
+              Editor completo
+            </button>
+          </div>
+        </div>
+
+        {/* Editable Recipients & Subject directly inside the same window */}
+        <div className="mb-2.5 space-y-1.5 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="w-12 shrink-0 font-semibold text-slate-600 dark:text-slate-300">
+              A:
+            </span>
+            <div className="min-w-0 flex-1">
+              <EmailContactInput
+                value={quickReplyTarget.to}
+                onChange={(next) =>
+                  setQuickReplyTarget((prev) => (prev ? { ...prev, to: next } : prev))
+                }
+                contacts={contacts}
+                multiple
+                placeholder={
+                  isForwardMode
+                    ? 'Inserisci destinatario/i a cui inoltrare...'
+                    : 'Destinatari...'
+                }
+                inputClassName="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </div>
+            {!quickReplyTarget.showCc && (
+              <button
+                type="button"
+                onClick={() =>
+                  setQuickReplyTarget((prev) => (prev ? { ...prev, showCc: true } : prev))
+                }
+                className="shrink-0 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              >
+                + Cc
+              </button>
+            )}
+          </div>
+
+          {quickReplyTarget.showCc && (
+            <div className="flex items-center gap-2">
+              <span className="w-12 shrink-0 font-semibold text-slate-600 dark:text-slate-300">
+                Cc:
+              </span>
+              <div className="min-w-0 flex-1">
+                <EmailContactInput
+                  value={quickReplyTarget.cc}
+                  onChange={(next) =>
+                    setQuickReplyTarget((prev) => (prev ? { ...prev, cc: next } : prev))
+                  }
+                  contacts={contacts}
+                  multiple
+                  placeholder="Destinatari in copia (Cc)..."
+                  inputClassName="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            <span className="w-12 shrink-0 font-semibold text-slate-600 dark:text-slate-300">
+              Oggetto:
+            </span>
+            <input
+              type="text"
+              value={quickReplyTarget.subject}
+              onChange={(e) =>
+                setQuickReplyTarget((prev) => (prev ? { ...prev, subject: e.target.value } : prev))
+              }
+              className="h-8 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+        </div>
+
+        {(quickReplyTarget.loadingAttachments || quickReplyTarget.attachments.length > 0) && (
+          <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+            {quickReplyTarget.loadingAttachments && (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <Loader2 className="h-3 w-3 animate-spin text-[#0F6CBD]" />
+                Preparazione allegati originali...
+              </span>
+            )}
+            {quickReplyTarget.attachments.map((att, idx) => (
+              <span
+                key={`${att.filename}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <Paperclip className="h-3 w-3 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="max-w-[180px] truncate">{att.filename}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setQuickReplyTarget((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            attachments: prev.attachments.filter((_, i) => i !== idx),
+                          }
+                        : prev
+                    )
+                  }
+                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-red-600 dark:hover:bg-slate-800"
+                  title="Rimuovi allegato"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <textarea
+          rows={5}
+          autoFocus={!isForwardMode}
+          value={quickReplyTarget.text}
+          onChange={(e) =>
+            setQuickReplyTarget((prev) => (prev ? { ...prev, text: e.target.value } : prev))
+          }
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSendQuickReply();
+            }
+          }}
+          placeholder={
+            isForwardMode
+              ? 'Aggiungi un messaggio di accompagnamento (Ctrl/Cmd+Invio per inoltrare)...'
+              : 'Scrivi la tua risposta qui (Ctrl/Cmd+Invio per inviare)...'
+          }
+          className="w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:text-sm"
+        />
+
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={quickReplyTarget.includeQuoted}
+                onChange={(e) =>
+                  setQuickReplyTarget((prev) =>
+                    prev ? { ...prev, includeQuoted: e.target.checked } : prev
+                  )
+                }
+                className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F6CBD] focus:ring-[#0F6CBD]"
+              />
+              Includi messaggio originale
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={quickReplyTarget.requestReadReceipt}
+                onChange={(e) =>
+                  setQuickReplyTarget((prev) =>
+                    prev ? { ...prev, requestReadReceipt: e.target.checked } : prev
+                  )
+                }
+                className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F6CBD] focus:ring-[#0F6CBD]"
+              />
+              Conferma di lettura
+            </label>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={sendingQuickReply}
+              onClick={() => setQuickReplyTarget(null)}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              Annulla
+            </button>
+            <button
+              type="button"
+              disabled={
+                sendingQuickReply ||
+                !quickReplyTarget.to.trim() ||
+                (!quickReplyTarget.text.trim() && quickReplyTarget.attachments.length === 0)
+              }
+              onClick={() => void handleSendQuickReply()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+            >
+              {sendingQuickReply ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {isForwardMode ? 'Inoltra' : 'Invia risposta'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const handleEditDraft = async (msg: ParsedMessage) => {
@@ -5048,17 +5743,17 @@ export const MailView: React.FC<MailViewProps> = ({
     }
     if (key === 'r' && activeMessage) {
       e.preventDefault();
-      buildReplyCompose('reply', activeMessage);
+      void openInlineMessageAction('reply', activeMessage);
       return;
     }
     if (key === 'a' && activeMessage) {
       e.preventDefault();
-      buildReplyCompose('replyAll', activeMessage);
+      void openInlineMessageAction('replyAll', activeMessage);
       return;
     }
     if (key === 'f' && activeMessage) {
       e.preventDefault();
-      buildReplyCompose('forward', activeMessage);
+      void openInlineMessageAction('forward', activeMessage);
       return;
     }
     if (key === 'e' && targetThreadIds.length > 0) {
@@ -6264,55 +6959,71 @@ export const MailView: React.FC<MailViewProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => void buildReplyCompose('reply', msg)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#0c5aa0]"
+                          onClick={() => {
+                            if (
+                              quickReplyTarget?.ownerKey === msg.id &&
+                              quickReplyTarget.mode === 'reply'
+                            ) {
+                              setQuickReplyTarget(null);
+                            } else {
+                              void openInlineMessageAction('reply', msg);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shadow-xs transition-colors ${
+                            quickReplyTarget?.ownerKey === msg.id &&
+                            quickReplyTarget.mode === 'reply'
+                              ? 'bg-[#094a84] text-white ring-2 ring-[#0F6CBD]/35'
+                              : 'bg-[#0F6CBD] text-white hover:bg-[#0c5aa0]'
+                          }`}
+                          title="Rispondi direttamente in questa finestra"
                         >
                           <Reply className="h-3.5 w-3.5" />
                           Rispondi
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            setQuickReplyTarget((prev) =>
-                              prev?.msgId === msg.id
-                                ? null
-                                : {
-                                    msgId: msg.id,
-                                    mode: 'reply',
-                                    text: '',
-                                    requestReadReceipt: false,
-                                  }
-                            )
-                          }
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                            quickReplyTarget?.msgId === msg.id
+                          onClick={() => {
+                            if (
+                              quickReplyTarget?.ownerKey === msg.id &&
+                              quickReplyTarget.mode === 'replyAll'
+                            ) {
+                              setQuickReplyTarget(null);
+                            } else {
+                              void openInlineMessageAction('replyAll', msg);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            quickReplyTarget?.ownerKey === msg.id &&
+                            quickReplyTarget.mode === 'replyAll'
                               ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
                               : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
                           }`}
-                          title="Rispondi direttamente in questa finestra senza aprire un nuovo popup"
-                        >
-                          <PenSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Rispondi qui
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void buildReplyCompose('replyAll', msg)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          title="Rispondi a tutti direttamente in questa finestra"
                         >
                           <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Rispondi a tutti
                         </button>
                         <button
                           type="button"
-                          disabled={forwardingMsgId === msg.id}
-                          onClick={() => void buildReplyCompose('forward', msg)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          onClick={() => {
+                            if (
+                              quickReplyTarget?.ownerKey === msg.id &&
+                              quickReplyTarget.mode === 'forward'
+                            ) {
+                              setQuickReplyTarget(null);
+                            } else {
+                              void openInlineMessageAction('forward', msg);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            quickReplyTarget?.ownerKey === msg.id &&
+                            quickReplyTarget.mode === 'forward'
+                              ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                          }`}
+                          title="Inoltra direttamente in questa finestra"
                         >
-                          {forwardingMsgId === msg.id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
-                          ) : (
-                            <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          )}
+                          <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Inoltra
                         </button>
                       </div>
@@ -6438,130 +7149,8 @@ export const MailView: React.FC<MailViewProps> = ({
                       );
                     })()}
 
-                    {/* Inline Quick Reply Box inside the same reading window / popup */}
-                    {quickReplyTarget?.msgId === msg.id && (
-                      <div className="mb-4 rounded-xl border border-[#0F6CBD]/35 bg-sky-50/45 p-3.5 dark:border-[#479EF5]/40 dark:bg-slate-950/80">
-                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className="font-semibold text-slate-800 dark:text-slate-100">
-                              Risposta rapida a {msg.fromName || msg.fromEmail}
-                            </span>
-                            <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setQuickReplyTarget((prev) =>
-                                    prev ? { ...prev, mode: 'reply' } : prev
-                                  )
-                                }
-                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                                  quickReplyTarget.mode === 'reply'
-                                    ? 'bg-[#0F6CBD] text-white'
-                                    : 'text-slate-600 dark:text-slate-300'
-                                }`}
-                              >
-                                Solo mittente
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setQuickReplyTarget((prev) =>
-                                    prev ? { ...prev, mode: 'replyAll' } : prev
-                                  )
-                                }
-                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                                  quickReplyTarget.mode === 'replyAll'
-                                    ? 'bg-[#0F6CBD] text-white'
-                                    : 'text-slate-600 dark:text-slate-300'
-                                }`}
-                              >
-                                Rispondi a tutti
-                              </button>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const draft = quickReplyTarget.text;
-                              const replyMode = quickReplyTarget.mode;
-                              setQuickReplyTarget(null);
-                              void buildReplyCompose(replyMode, msg, draft);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                            title="Continua nell’editor completo con formattazione e allegati"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            Editor completo
-                          </button>
-                        </div>
-
-                        {quickReplyTarget.mode === 'replyAll' && buildReplyAllCcList(msg) && (
-                          <p className="mb-2 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                            Cc: {buildReplyAllCcList(msg)}
-                          </p>
-                        )}
-
-                        <textarea
-                          rows={4}
-                          autoFocus
-                          value={quickReplyTarget.text}
-                          onChange={(e) =>
-                            setQuickReplyTarget((prev) =>
-                              prev ? { ...prev, text: e.target.value } : prev
-                            )
-                          }
-                          onKeyDown={(e) => {
-                            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleSendQuickReply(msg);
-                            }
-                          }}
-                          placeholder="Scrivi la tua risposta qui (Ctrl/Cmd+Invio per inviare)..."
-                          className="w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:text-sm"
-                        />
-
-                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                            <input
-                              type="checkbox"
-                              checked={quickReplyTarget.requestReadReceipt}
-                              onChange={(e) =>
-                                setQuickReplyTarget((prev) =>
-                                  prev
-                                    ? { ...prev, requestReadReceipt: e.target.checked }
-                                    : prev
-                                )
-                              }
-                              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F6CBD] focus:ring-[#0F6CBD]"
-                            />
-                            Richiedi conferma di lettura
-                          </label>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={sendingQuickReply}
-                              onClick={() => setQuickReplyTarget(null)}
-                              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                            >
-                              Annulla
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!quickReplyTarget.text.trim() || sendingQuickReply}
-                              onClick={() => void handleSendQuickReply(msg)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
-                            >
-                              {sendingQuickReply ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Send className="h-3.5 w-3.5" />
-                              )}
-                              Invia risposta
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                    {/* Inline Composer (Rispondi / Rispondi a tutti / Inoltra) inside the same window */}
+                    {renderInlineReplyComposer(msg.id)}
 
                     <IcsInviteCard
                       token={token}
@@ -6667,6 +7256,26 @@ export const MailView: React.FC<MailViewProps> = ({
                       </div>
                     )}
 
+                    {inlinePreviewState?.ownerKey === msg.id && (
+                      <InlineAttachmentViewer
+                        items={inlinePreviewState.items}
+                        index={inlinePreviewState.index}
+                        onChangeIndex={(nextIdx) =>
+                          setInlinePreviewState((prev) =>
+                            prev ? { ...prev, index: nextIdx } : prev
+                          )
+                        }
+                        onClose={() => setInlinePreviewState(null)}
+                        onExpandFullscreen={() =>
+                          setPreviewState({
+                            items: inlinePreviewState.items,
+                            initialIndex: inlinePreviewState.index,
+                          })
+                        }
+                        onError={(errMsg) => onNotify(errMsg, 'error')}
+                      />
+                    )}
+
                     {(() => {
                       const workspaceDocLinks = extractWorkspaceDocLinksFromMessage(
                         msg.htmlBody,
@@ -6754,8 +7363,55 @@ export const MailView: React.FC<MailViewProps> = ({
     <div
       ref={containerRef}
       style={layoutVars}
+      onDragEnter={(e) => {
+        if (
+          !e.dataTransfer?.types?.includes(ZENO_MAIL_MIME) &&
+          e.dataTransfer?.types?.includes('Files')
+        ) {
+          localEmailDropCounterRef.current += 1;
+          setIsDroppingLocalEmailFile(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (
+          !e.dataTransfer?.types?.includes(ZENO_MAIL_MIME) &&
+          e.dataTransfer?.types?.includes('Files')
+        ) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDragLeave={() => {
+        if (localEmailDropCounterRef.current > 0) {
+          localEmailDropCounterRef.current -= 1;
+          if (localEmailDropCounterRef.current === 0) {
+            setIsDroppingLocalEmailFile(false);
+          }
+        }
+      }}
+      onDrop={(e) => {
+        localEmailDropCounterRef.current = 0;
+        setIsDroppingLocalEmailFile(false);
+        if (e.dataTransfer?.types?.includes(ZENO_MAIL_MIME)) return;
+        const droppedFiles = Array.from(e.dataTransfer?.files || []);
+        const emailFile = droppedFiles.find((f) => /\.(msg|eml)$/i.test(f.name));
+        if (emailFile) {
+          e.preventDefault();
+          void handleOpenMsgFile(emailFile);
+        }
+      }}
       className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
     >
+      {isDroppingLocalEmailFile && (
+        <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#0F6CBD] bg-sky-50/90 backdrop-blur-xs dark:border-[#479EF5] dark:bg-slate-900/90">
+          <div className="rounded-xl bg-white px-5 py-4 text-center shadow-lg dark:bg-slate-800">
+            <FolderOpen className="mx-auto h-7 w-7 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <p className="mt-2 text-sm font-bold text-slate-900 dark:text-white">
+              Rilascia qui il file .MSG o .EML per aprirlo in Zeno
+            </p>
+          </div>
+        </div>
+      )}
       {/* Mobile Compact Mail Toolbar OR Desktop Contextual Ribbon */}
       {isMobile ? (
         <div className="flex shrink-0 flex-col gap-1.5 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
@@ -7495,7 +8151,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={!activeMessage}
-            onClick={() => activeMessage && buildReplyCompose('reply', activeMessage)}
+            onClick={() => activeMessage && void openInlineMessageAction('reply', activeMessage)}
             className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 sm:inline-flex"
           >
             <Reply className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -7505,7 +8161,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={!activeMessage}
-            onClick={() => activeMessage && buildReplyCompose('replyAll', activeMessage)}
+            onClick={() => activeMessage && void openInlineMessageAction('replyAll', activeMessage)}
             className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 lg:inline-flex"
           >
             <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -7515,7 +8171,7 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={!activeMessage}
-            onClick={() => activeMessage && buildReplyCompose('forward', activeMessage)}
+            onClick={() => activeMessage && void openInlineMessageAction('forward', activeMessage)}
             className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 lg:inline-flex"
           >
             <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -9625,7 +10281,11 @@ export const MailView: React.FC<MailViewProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setOpenedMsgEmail(null)}
+                      onClick={() => {
+                        setOpenedMsgEmail(null);
+                        setInlinePreviewState(null);
+                        setQuickReplyTarget(null);
+                      }}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -9756,68 +10416,32 @@ export const MailView: React.FC<MailViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            const initialAttachments: OutgoingAttachment[] = [];
-                            for (const att of openedMsgEmail.attachments) {
-                              try {
-                                const blob = att.readBlob();
-                                const dataUrl = await new Promise<string>((resolve) => {
-                                  const reader = new FileReader();
-                                  reader.onload = () => resolve(String(reader.result || ''));
-                                  reader.readAsDataURL(blob);
-                                });
-                                const commaIdx = dataUrl.indexOf(',');
-                                const base64Content =
-                                  commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-                                if (base64Content) {
-                                  initialAttachments.push({
-                                    filename: att.filename,
-                                    mimeType:
-                                      att.mimeType || blob.type || 'application/octet-stream',
-                                    base64Content,
-                                  });
-                                }
-                              } catch {
-                                // ignore unreadable attachment
-                              }
-                            }
-                            const headerLines = [
-                              `<p style="margin:0 0 8px 0;color:#64748b;font-size:12px;">---------- Messaggio inoltrato ----------</p>`,
-                              `<p><strong>Da:</strong> ${escapeHtmlText(openedMsgEmail.senderName)} &lt;${escapeHtmlText(openedMsgEmail.senderEmail)}&gt;`,
-                              openedMsgEmail.deliveryTime
-                                ? `<br><strong>Inviato:</strong> ${escapeHtmlText(new Date(openedMsgEmail.deliveryTime).toLocaleString('it-IT'))}`
-                                : '',
-                              openedMsgEmail.displayTo
-                                ? `<br><strong>A:</strong> ${escapeHtmlText(openedMsgEmail.displayTo)}`
-                                : '',
-                              openedMsgEmail.displayCc
-                                ? `<br><strong>Cc:</strong> ${escapeHtmlText(openedMsgEmail.displayCc)}`
-                                : '',
-                              `<br><strong>Oggetto:</strong> ${escapeHtmlText(openedMsgEmail.subject)}</p>`,
-                            ].join('');
-                            onOpenCompose({
-                              mode: 'forward',
-                              to: '',
-                              subject:
-                                openedMsgEmail.subject.startsWith('Fwd:') ||
-                                openedMsgEmail.subject.startsWith('I:')
-                                  ? openedMsgEmail.subject
-                                  : `I: ${openedMsgEmail.subject}`,
-                              quotedHtml: `<div style="border-left:2px solid #cbd5e1;padding-left:12px;color:#475569;font-size:13px;">${headerLines}${
-                                openedMsgEmail.bodyHtml ||
-                                `<pre>${escapeHtmlText(openedMsgEmail.bodyText)}</pre>`
-                              }</div>`,
-                              initialAttachments:
-                                initialAttachments.length > 0 ? initialAttachments : undefined,
-                            });
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                          onClick={() => void openInlineLocalMsgAction('reply', openedMsgEmail)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
                         >
-                          <Forward className="h-3.5 w-3.5" />
-                          Inoltra via Gmail
+                          <Reply className="h-3.5 w-3.5" />
+                          Rispondi
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openInlineLocalMsgAction('replyAll', openedMsgEmail)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Rispondi a tutti
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openInlineLocalMsgAction('forward', openedMsgEmail)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Inoltra
                         </button>
                       </div>
                     </div>
+
+                    <div className="mt-4">{renderInlineReplyComposer('local-msg')}</div>
 
                     {openedMsgEmail.attachments.length > 0 && (
                       <div className="mt-4 flex flex-wrap gap-2">
@@ -9882,6 +10506,28 @@ export const MailView: React.FC<MailViewProps> = ({
                             </div>
                           );
                         })}
+                      </div>
+                    )}
+
+                    {inlinePreviewState?.ownerKey === 'local-msg' && (
+                      <div className="mt-4">
+                        <InlineAttachmentViewer
+                          items={inlinePreviewState.items}
+                          index={inlinePreviewState.index}
+                          onChangeIndex={(nextIdx) =>
+                            setInlinePreviewState((prev) =>
+                              prev ? { ...prev, index: nextIdx } : prev
+                            )
+                          }
+                          onClose={() => setInlinePreviewState(null)}
+                          onExpandFullscreen={() =>
+                            setPreviewState({
+                              items: inlinePreviewState.items,
+                              initialIndex: inlinePreviewState.index,
+                            })
+                          }
+                          onError={(errMsg) => onNotify(errMsg, 'error')}
+                        />
                       </div>
                     )}
 
@@ -11430,7 +12076,7 @@ export const MailView: React.FC<MailViewProps> = ({
         >
           <button
             type="button"
-            onClick={() => buildReplyCompose('reply', activeMessage)}
+            onClick={() => void openInlineMessageAction('reply', activeMessage)}
             className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]"
           >
             <Reply className="h-4 w-4" />
@@ -11438,7 +12084,7 @@ export const MailView: React.FC<MailViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => buildReplyCompose('replyAll', activeMessage)}
+            onClick={() => void openInlineMessageAction('replyAll', activeMessage)}
             className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200"
           >
             <ReplyAll className="h-4 w-4" />
@@ -11446,7 +12092,7 @@ export const MailView: React.FC<MailViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => buildReplyCompose('forward', activeMessage)}
+            onClick={() => void openInlineMessageAction('forward', activeMessage)}
             className="flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200"
           >
             <Forward className="h-4 w-4" />

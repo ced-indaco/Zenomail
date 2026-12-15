@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronLeft,
   ChevronRight,
@@ -156,9 +157,9 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  return (
+  const modalContent = (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950/85 backdrop-blur-sm"
+      className="fixed inset-0 z-[150] flex flex-col bg-slate-950/85 backdrop-blur-sm"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -292,4 +293,9 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

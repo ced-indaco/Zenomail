@@ -56,6 +56,15 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
+          file_handlers: [
+            {
+              action: '/',
+              accept: {
+                'message/rfc822': ['.eml'],
+                'application/vnd.ms-outlook': ['.msg'],
+              },
+            },
+          ],
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
