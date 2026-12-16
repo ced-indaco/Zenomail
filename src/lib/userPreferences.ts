@@ -11,6 +11,10 @@ import {
   ZENO_FONTS,
   ZENO_THEMES,
 } from './themes';
+import {
+  isValidNotificationSoundId,
+  NotificationSoundId,
+} from './notificationSounds';
 
 export type ReadingPaneLayout = 'right' | 'bottom' | 'hidden';
 export type ConversationOrder = 'oldest-first' | 'newest-first';
@@ -58,6 +62,8 @@ export interface UserPreferences {
   portalLinks?: PortalLinkItem[];
   sessionTimeoutMinutes: number; // 30..150 (default 60)
   oooAbsenceType: 'ferie' | 'malattia' | 'other';
+  notificationSoundId: NotificationSoundId;
+  chatNotificationSoundId: NotificationSoundId | 'same';
   updatedAt: number;
 }
 
@@ -119,6 +125,8 @@ export function getDefaultPreferences(): UserPreferences {
     pinnedGroupEmails: [],
     sessionTimeoutMinutes: 60,
     oooAbsenceType: 'ferie',
+    notificationSoundId: 'zeno-chime',
+    chatNotificationSoundId: 'same',
     updatedAt: 0,
   };
 }
@@ -251,6 +259,15 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
       raw.oooAbsenceType === 'malattia' || raw.oooAbsenceType === 'other'
         ? raw.oooAbsenceType
         : 'ferie',
+    notificationSoundId: isValidNotificationSoundId(raw.notificationSoundId)
+      ? raw.notificationSoundId
+      : 'zeno-chime',
+    chatNotificationSoundId:
+      raw.chatNotificationSoundId === 'same'
+        ? 'same'
+        : isValidNotificationSoundId(raw.chatNotificationSoundId)
+        ? raw.chatNotificationSoundId
+        : 'same',
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
   };
 }

@@ -30,6 +30,7 @@ import {
   Underline,
   Upload,
   UserCheck,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -45,11 +46,17 @@ import {
   getNotificationPermission,
   isEmbeddedIframe,
   playNotificationChime,
+  previewNotificationSound,
   requestDesktopNotificationPermission,
   sendDesktopNotification,
   setDesktopNotificationsEnabled,
   setInAppAlertsEnabled,
+  setStoredNotificationSounds,
 } from '../lib/notifications';
+import {
+  NOTIFICATION_SOUND_PRESETS,
+  NotificationSoundId,
+} from '../lib/notificationSounds';
 import {
   clampBgBlurPx,
   clampBgOpacityPct,
@@ -263,6 +270,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const oooSectionRef = useRef<HTMLDivElement>(null);
   const [bgUrlDraft, setBgUrlDraft] = useState('');
   const [bgUploading, setBgUploading] = useState(false);
+  const [soundTargetTab, setSoundTargetTab] = useState<'mail' | 'chat'>('mail');
 
   useEffect(() => {
     if (open) {
@@ -1621,7 +1629,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        playNotificationChime();
+                        playNotificationChime('mail');
                         sendDesktopNotification(
                           'Zeno — Notifica di prova',
                           'Gli avvisi di Zeno (Mail & Chat) sono attivi su questo computer.'
@@ -1651,7 +1659,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setNotifPerm(perm);
                       setInAppAlertsEnabled(true);
                       setNotifEnabled(true);
-                      playNotificationChime();
+                      playNotificationChime('mail');
                       if (perm === 'granted') {
                         setDesktopNotificationsEnabled(true);
                         sendDesktopNotification(
@@ -1665,6 +1673,147 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Attiva avvisi
                   </button>
                 )}
+              </div>
+            </div>
+
+            {/* Selettore Suoni Notifiche (Email & Chat) */}
+            <div className="mt-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Volume2 className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <div>
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                      Suoneria notifiche (clicca per ascoltare e selezionare)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Puoi scegliere un suono diverso per Email e Google Chat, sincronizzato sul tuo profilo.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                  <button
+                    type="button"
+                    onClick={() => setSoundTargetTab('mail')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      soundTargetTab === 'mail'
+                        ? 'bg-[#0F6CBD] text-white'
+                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Email & generali
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSoundTargetTab('chat')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      soundTargetTab === 'chat'
+                        ? 'bg-[#0F6CBD] text-white'
+                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Google Chat
+                  </button>
+                </div>
+              </div>
+
+              {soundTargetTab === 'chat' && (
+                <div className="mt-2.5 flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900">
+                  <span className="text-xs text-slate-700 dark:text-slate-200">
+                    Suono dedicato per nuova chat / nuovo messaggio Chat
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextChat: NotificationSoundId | 'same' =
+                        preferences.chatNotificationSoundId === 'same'
+                          ? preferences.notificationSoundId
+                          : 'same';
+                      setStoredNotificationSounds(preferences.notificationSoundId, nextChat);
+                      onUpdatePreferences({ chatNotificationSoundId: nextChat });
+                      previewNotificationSound(
+                        nextChat === 'same' ? preferences.notificationSoundId : nextChat
+                      );
+                    }}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      preferences.chatNotificationSoundId === 'same'
+                        ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    {preferences.chatNotificationSoundId === 'same'
+                      ? 'Uguale alle Email (clicca per personalizzare)'
+                      : 'Ripristina uguale alle Email'}
+                  </button>
+                </div>
+              )}
+
+              <div className="zeno-scroll mt-2.5 grid max-h-60 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                {NOTIFICATION_SOUND_PRESETS.map((preset) => {
+                  const selectedId =
+                    soundTargetTab === 'chat'
+                      ? preferences.chatNotificationSoundId === 'same'
+                        ? preferences.notificationSoundId
+                        : preferences.chatNotificationSoundId
+                      : preferences.notificationSoundId;
+                  const active = selectedId === preset.id;
+                  return (
+                    <div
+                      key={preset.id}
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 transition-colors ${
+                        active
+                          ? 'border-[#0F6CBD] bg-sky-50/80 dark:border-[#479EF5] dark:bg-sky-950/40'
+                          : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          previewNotificationSound(preset.id);
+                          if (soundTargetTab === 'chat') {
+                            setStoredNotificationSounds(
+                              preferences.notificationSoundId,
+                              preset.id
+                            );
+                            onUpdatePreferences({ chatNotificationSoundId: preset.id });
+                          } else {
+                            setStoredNotificationSounds(
+                              preset.id,
+                              preferences.chatNotificationSoundId || 'same'
+                            );
+                            onUpdatePreferences({ notificationSoundId: preset.id });
+                          }
+                        }}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {preset.name}
+                          </span>
+                          {active && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          )}
+                        </div>
+                        <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                          {preset.source} · {preset.description}
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          previewNotificationSound(preset.id);
+                        }}
+                        title={`Ascolta anteprima: ${preset.name}`}
+                        aria-label={`Ascolta ${preset.name}`}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-slate-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>

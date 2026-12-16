@@ -158,6 +158,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const activeSpaceRef = useRef<ChatSpace | null>(activeSpace);
   activeSpaceRef.current = activeSpace;
   const handledChatReqNonceRef = useRef<number>(0);
+  const refreshedSpaceReqNonceRef = useRef<number>(0);
   const resolvedUserIdsRef = useRef<Set<string>>(new Set());
   const resolvedDmSpacesRef = useRef<Set<string>>(new Set());
 
@@ -804,6 +805,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setActiveSpace(targetSp);
         setMobileThreadOpen(true);
         onSpaceRead?.(targetSp.name);
+      } else if (refreshedSpaceReqNonceRef.current !== openChatRequest.nonce) {
+        refreshedSpaceReqNonceRef.current = openChatRequest.nonce;
+        void loadSpaces(true);
       }
       return;
     }
@@ -813,7 +817,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const { email: targetEmail, name: targetName } = openChatRequest;
     onClearOpenChatRequest?.();
     void handleOpenOrStartDm(targetEmail, targetName);
-  }, [openChatRequest, spaces, onClearOpenChatRequest, handleOpenOrStartDm, onSpaceRead]);
+  }, [openChatRequest, spaces, loadSpaces, onClearOpenChatRequest, handleOpenOrStartDm, onSpaceRead]);
 
   const requestCreateGroupSpace = async () => {
     const cleanName = newSpaceName.trim();

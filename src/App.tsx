@@ -134,6 +134,7 @@ import {
   sendDesktopNotification,
   setDesktopNotificationsEnabled,
   setInAppAlertsEnabled,
+  setStoredNotificationSounds,
   updateAppBadge,
 } from './lib/notifications';
 import { SignInScreen } from './components/SignInScreen';
@@ -230,6 +231,16 @@ interface ToastState {
   id: number;
   message: string;
   type: 'success' | 'error';
+}
+
+interface ChatPopupItem {
+  id: string;
+  senderLabel: string;
+  spaceName?: string;
+  spaceTitle?: string;
+  previewText: string;
+  isNewChat?: boolean;
+  createdAt: number;
 }
 
 export default function App() {
@@ -344,6 +355,7 @@ export default function App() {
   const [contacts, setContacts] = useState<WorkspaceContact[]>([]);
   const [loadingContacts, setLoadingContacts] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [chatPopups, setChatPopups] = useState<ChatPopupItem[]>([]);
   const [geminiOpen, setGeminiOpen] = useState(false);
   const [myDayOpen, setMyDayOpen] = useState<boolean>(() => {
     try {
@@ -416,7 +428,9 @@ export default function App() {
   const activeModuleRef = useRef<ActiveModule>(activeModule);
   const activeChatSpaceRef = useRef<string | null>(null);
   const chatLastSeenMsgRef = useRef<Record<string, string>>({});
+  const chatBaselineReadyRef = useRef(false);
   const chatNotifiedMsgNamesRef = useRef<Set<string>>(new Set());
+  const chatPopupTimersRef = useRef<Record<string, number>>({});
   const chatUnavailableRef = useRef(false);
   const sendingScheduledIdsRef = useRef<Set<string>>(new Set());
   const wakingSnoozeIdsRef = useRef<Set<string>>(new Set());
@@ -532,6 +546,13 @@ export default function App() {
     preferences.uiFontSizePct,
     preferences.customBackground,
   ]);
+
+  useEffect(() => {
+    setStoredNotificationSounds(
+      preferences.notificationSoundId,
+      preferences.chatNotificationSoundId
+    );
+  }, [preferences.notificationSoundId, preferences.chatNotificationSoundId]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -877,7 +898,7 @@ export default function App() {
         const { items, newlyDue } = await syncFollowUpsWithGmail(token, uEmail);
         setFollowUps(items);
         for (const f of newlyDue) {
-          playNotificationChime();
+          playNotificationChime('mail');
           sendDesktopNotification(
             'Zeno Mail · Follow-up scaduto',
             `Nessuna risposta da ${f.to} per "${f.subject}".`
@@ -1092,7 +1113,7 @@ export default function App() {
             sendDesktopNotification(title, body, () => setActiveModule('mail'));
           }
           if (inAppAllowed) {
-            playNotificationChime();
+            playNotificationChime('mail');
             notify(`${title}: ${body}`, 'success');
           }
         }
@@ -1104,26 +1125,79 @@ export default function App() {
     }
   }, [token, needsAuth, handleAuthExpired, notify]);
 
+  const dismissChatPopup = useCallback((popupId: string) => {
+    const timerId = chatPopupTimersRef.current[popupId];
+    if (timerId) {
+      window.clearTimeout(timerId);
+      delete chatPopupTimersRef.current[popupId];
+    }
+    setChatPopups((prev) => prev.filter((item) => item.id !== popupId));
+  }, []);
+
+  const clearAllChatPopups = useCallback(() => {
+    for (const timerId of Object.values(chatPopupTimersRef.current)) {
+      window.clearTimeout(timerId);
+    }
+    chatPopupTimersRef.current = {};
+    setChatPopups([]);
+  }, []);
+
   const triggerChatAlert = useCallback(
-    (senderLabel: string, previewText: string, messageKey?: string) => {
+    (
+      senderLabel: string,
+      previewText: string,
+      messageKey?: string,
+      meta?: { spaceName?: string; spaceTitle?: string; isNewChat?: boolean }
+    ) => {
       if (messageKey) {
         if (chatNotifiedMsgNamesRef.current.has(messageKey)) return;
         chatNotifiedMsgNamesRef.current.add(messageKey);
       }
+
+      const cleanPreview =
+        previewText.replace(/\s+/g, ' ').trim() || 'Nuovo messaggio in Google Chat';
+      const popupId = `chat-pop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      setChatPopups((prev) => {
+        const nextItem: ChatPopupItem = {
+          id: popupId,
+          senderLabel,
+          spaceName: meta?.spaceName,
+          spaceTitle: meta?.spaceTitle,
+          previewText: cleanPreview,
+          isNewChat: meta?.isNewChat,
+          createdAt: Date.now(),
+        };
+        const deduped = meta?.spaceName
+          ? prev.filter((item) => item.spaceName !== meta.spaceName)
+          : prev;
+        return [nextItem, ...deduped].slice(0, 3);
+      });
+
+      chatPopupTimersRef.current[popupId] = window.setTimeout(() => {
+        delete chatPopupTimersRef.current[popupId];
+        setChatPopups((prev) => prev.filter((item) => item.id !== popupId));
+      }, 15_000);
+
       const osAllowed =
         getNotificationPermission() === 'granted' && getDesktopNotificationsEnabled();
       const inAppAllowed = getInAppAlertsEnabled();
       if (osAllowed) {
-        sendDesktopNotification(`Google Chat · ${senderLabel}`, previewText, () =>
-          setActiveModule('chat')
-        );
+        const osTitle = meta?.isNewChat
+          ? `Nuova chat · ${senderLabel}`
+          : `Google Chat · ${senderLabel}`;
+        sendDesktopNotification(osTitle, cleanPreview, () => {
+          setActiveModule('chat');
+          if (meta?.spaceName) {
+            setOpenChatRequest({ spaceName: meta.spaceName, nonce: Date.now() });
+          }
+        });
       }
       if (inAppAllowed) {
-        playNotificationChime();
-        notify(`Google Chat · ${senderLabel}: ${previewText.slice(0, 80)}`, 'success');
+        playNotificationChime('chat');
       }
     },
-    [notify]
+    []
   );
 
   const pollChatNotifications = useCallback(async () => {
@@ -1133,13 +1207,14 @@ export default function App() {
       const spaces = await listChatSpaces(token);
       const topSpaces = [...spaces]
         .sort((a, b) => (b.lastActiveTime || '').localeCompare(a.lastActiveTime || ''))
-        .slice(0, 5);
+        .slice(0, 12);
 
       const selfEmail = (user?.email || '').trim().toLowerCase();
       const selfName = (user?.displayName || '').trim().toLowerCase();
+      const isBaselineReady = chatBaselineReadyRef.current;
 
-      for (let i = 0; i < topSpaces.length; i += 2) {
-        const chunk = topSpaces.slice(i, i + 2);
+      for (let i = 0; i < topSpaces.length; i += 3) {
+        const chunk = topSpaces.slice(i, i + 3);
         await Promise.all(
           chunk.map(async (sp) => {
             try {
@@ -1147,38 +1222,63 @@ export default function App() {
               const newest = msgs[msgs.length - 1];
               const msgKey = newest?.name || '__empty__';
 
-              if (!(sp.name in chatLastSeenMsgRef.current)) {
+              const isNewSpace = !(sp.name in chatLastSeenMsgRef.current);
+              if (!isBaselineReady) {
                 chatLastSeenMsgRef.current[sp.name] = msgKey;
                 return;
               }
-              if (newest?.name && newest.name !== chatLastSeenMsgRef.current[sp.name]) {
-                chatLastSeenMsgRef.current[sp.name] = newest.name;
-                const senderNameLower = (newest.sender?.displayName || '').trim().toLowerCase();
-                const isSelf =
-                  (selfName && senderNameLower === selfName) ||
-                  (selfEmail && newest.sender?.name === `users/${selfEmail}`);
-                if (!isSelf) {
-                  const isViewingInPopup =
-                    detachedChatRef.current?.spaceName === sp.name &&
-                    !detachedChatRef.current.minimized;
-                  const isViewingSpace =
-                    (activeModuleRef.current === 'chat' && activeChatSpaceRef.current === sp.name) ||
-                    isViewingInPopup;
-                  if (detachedChatRef.current?.spaceName === sp.name && detachedChatRef.current.minimized) {
-                    setDetachedChatUnread((n) => n + 1);
-                  }
-                  if (!isViewingSpace) {
-                    setChatUnreadBySpace((prev) => ({
-                      ...prev,
-                      [sp.name]: (prev[sp.name] || 0) + 1,
-                    }));
-                  }
-                  const senderLabel =
-                    newest.sender?.displayName || sp.displayName || 'Collega Google Chat';
-                  const preview =
-                    newest.text || newest.formattedText || 'Nuovo allegato/messaggio';
-                  triggerChatAlert(senderLabel, preview, newest.name);
-                }
+
+              const hasNewMessage = Boolean(
+                newest?.name && newest.name !== chatLastSeenMsgRef.current[sp.name]
+              );
+              if (!isNewSpace && !hasNewMessage) {
+                return;
+              }
+
+              chatLastSeenMsgRef.current[sp.name] = msgKey;
+
+              const senderNameLower = (newest?.sender?.displayName || '').trim().toLowerCase();
+              const isSelf = Boolean(
+                newest &&
+                  ((selfName && senderNameLower === selfName) ||
+                    (selfEmail && newest.sender?.name === `users/${selfEmail}`))
+              );
+              if (isSelf) return;
+
+              const isViewingInPopup =
+                detachedChatRef.current?.spaceName === sp.name &&
+                !detachedChatRef.current.minimized;
+              const isViewingSpace =
+                (activeModuleRef.current === 'chat' && activeChatSpaceRef.current === sp.name) ||
+                isViewingInPopup;
+
+              if (
+                detachedChatRef.current?.spaceName === sp.name &&
+                detachedChatRef.current.minimized
+              ) {
+                setDetachedChatUnread((n) => n + 1);
+              }
+              if (!isViewingSpace) {
+                setChatUnreadBySpace((prev) => ({
+                  ...prev,
+                  [sp.name]: (prev[sp.name] || 0) + 1,
+                }));
+              }
+
+              const spaceTitle = sp.displayName?.trim() || undefined;
+              const senderLabel =
+                newest?.sender?.displayName || spaceTitle || 'Nuova conversazione Google Chat';
+              const preview = newest
+                ? newest.text || newest.formattedText || 'Nuovo allegato/messaggio'
+                : 'Nuova chat avviata su Google Chat';
+              const dedupeKey = newest?.name || `new-space:${sp.name}`;
+
+              if (!isViewingSpace) {
+                triggerChatAlert(senderLabel, preview, dedupeKey, {
+                  spaceName: sp.name,
+                  spaceTitle,
+                  isNewChat: isNewSpace,
+                });
               }
             } catch (err) {
               if (err instanceof WorkspaceAuthError) throw err;
@@ -1186,6 +1286,10 @@ export default function App() {
             }
           })
         );
+      }
+
+      if (!isBaselineReady) {
+        chatBaselineReadyRef.current = true;
       }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
@@ -1208,7 +1312,9 @@ export default function App() {
         setDetachedChatMinimized(false);
         setDetachedChatUnread(0);
         chatLastSeenMsgRef.current = {};
+        chatBaselineReadyRef.current = false;
         chatNotifiedMsgNamesRef.current.clear();
+        clearAllChatPopups();
         chatUnavailableRef.current = false;
         updateAppBadge(0);
       }
@@ -1227,6 +1333,7 @@ export default function App() {
       if (now - lastFocusPollAtRef.current < 2000) return;
       lastFocusPollAtRef.current = now;
       void pollInboxUnread();
+      void pollChatNotifications();
     };
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1236,7 +1343,7 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void pollChatNotifications();
       }
-    }, 30_000);
+    }, 10_000);
 
     return () => {
       window.clearInterval(mailTimer);
@@ -1244,7 +1351,15 @@ export default function App() {
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, [token, needsAuth, sessionRefreshNeeded, refreshTrigger, pollInboxUnread, pollChatNotifications]);
+  }, [
+    token,
+    needsAuth,
+    sessionRefreshNeeded,
+    refreshTrigger,
+    pollInboxUnread,
+    pollChatNotifications,
+    clearAllChatPopups,
+  ]);
 
   // Configurable inactivity auto-logout monitor (30..150 minutes)
   useEffect(() => {
@@ -1726,7 +1841,7 @@ export default function App() {
             const summaryTitle = `Email programmata inviata a ${job.to}`;
             notify(summaryTitle, 'success');
             if (getInAppAlertsEnabled()) {
-              playNotificationChime();
+              playNotificationChime('mail');
             }
             if (
               getNotificationPermission() === 'granted' &&
@@ -1795,7 +1910,7 @@ export default function App() {
             const title = `Email posticipata tornata in arrivo: ${item.subject}`;
             notify(title, 'success');
             if (getInAppAlertsEnabled()) {
-              playNotificationChime();
+              playNotificationChime('mail');
             }
             if (
               getNotificationPermission() === 'granted' &&
@@ -1875,7 +1990,9 @@ export default function App() {
         prevInboxTotalRef.current = null;
         prevInboxHistoryIdRef.current = null;
         chatLastSeenMsgRef.current = {};
+        chatBaselineReadyRef.current = false;
         chatNotifiedMsgNamesRef.current.clear();
+        clearAllChatPopups();
         chatUnavailableRef.current = false;
         setComposeSessions([]);
         setContacts([]);
@@ -2003,6 +2120,10 @@ export default function App() {
     await logout();
     loadedEmailRef.current = '';
     drivePrefsFileIdRef.current = null;
+    chatLastSeenMsgRef.current = {};
+    chatBaselineReadyRef.current = false;
+    chatNotifiedMsgNamesRef.current.clear();
+    clearAllChatPopups();
     setHelpdeskRole({
       isOperator: false,
       isHelpdeskAdmin: false,
@@ -2403,12 +2524,12 @@ export default function App() {
                     'Zeno — Notifiche desktop attive',
                     'Riceverai un avviso su Windows/macOS all’arrivo di nuovi messaggi.'
                   );
-                  playNotificationChime();
+                  playNotificationChime('mail');
                   notify('Notifiche desktop Windows/macOS attivate.', 'success');
                 } else {
                   setInAppAlertsEnabled(true);
                   setDesktopNotifOn(true);
-                  playNotificationChime();
+                  playNotificationChime('mail');
                   if (isEmbeddedIframe()) {
                     notify(
                       'Avvisi in-app, suono e badge attivati. (Le notifiche di sistema OS richiedono l’apertura diretta su zenomail.it o come App Desktop, fuori dall’anteprima.)',
@@ -3050,7 +3171,15 @@ export default function App() {
                 >
                   <span className="truncate">{item.label}</span>
                   {badgeCount > 0 && (
-                    <span className="ml-1 font-mono text-[11px] font-bold text-[#0F6CBD] tabular-nums dark:text-[#479EF5]">
+                    <span
+                      className={`ml-1.5 inline-flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[11px] font-bold leading-none text-white tabular-nums shadow-xs ${
+                        item.id === 'chat'
+                          ? 'bg-red-600'
+                          : item.id === 'support'
+                          ? 'bg-amber-600'
+                          : 'bg-[#0F6CBD] dark:bg-[#2563EB]'
+                      }`}
+                    >
                       {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
                   )}
@@ -3648,8 +3777,8 @@ export default function App() {
                     ...prev,
                     [spaceName]: (prev[spaceName] || 0) + 1,
                   }));
+                  triggerChatAlert(sender, text, undefined, { spaceName });
                 }
-                triggerChatAlert(sender, text);
               }}
               presenceByEmail={presenceByEmail}
               onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
@@ -4036,7 +4165,11 @@ export default function App() {
                   <div className="relative">
                     <Icon className="h-5 w-5" />
                     {tab.badge > 0 && (
-                      <span className="absolute -right-2.5 -top-1 rounded-full bg-[#0F6CBD] px-1 font-mono text-[9px] font-bold leading-tight text-white tabular-nums">
+                      <span
+                        className={`absolute -right-2.5 -top-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-bold leading-none text-white tabular-nums shadow-xs ${
+                          tab.id === 'chat' ? 'bg-red-600' : 'bg-[#0F6CBD]'
+                        }`}
+                      >
                         {tab.badge > 99 ? '99+' : tab.badge}
                       </span>
                     )}
@@ -4403,6 +4536,111 @@ export default function App() {
         onNotify={notify}
       />
 
+      {/* Visible Interactive Chat Notification Pop-up Stack */}
+      {chatPopups.length > 0 && (
+        <div
+          aria-live="assertive"
+          className={`fixed z-[245] flex flex-col gap-2.5 ${
+            isMobile ? 'left-3 right-3 top-16' : 'right-4 top-16 w-[360px]'
+          }`}
+        >
+          {chatPopups.map((popup) => {
+            const handleOpenPopupChat = () => {
+              dismissChatPopup(popup.id);
+              if (popup.spaceName) {
+                setChatUnreadBySpace((prev) => {
+                  if (!prev[popup.spaceName!]) return prev;
+                  const next = { ...prev };
+                  delete next[popup.spaceName!];
+                  return next;
+                });
+              }
+              if (popup.spaceName && detachedChat?.space.name === popup.spaceName) {
+                setDetachedChatMinimized(false);
+                setDetachedChatUnread(0);
+                return;
+              }
+              setActiveModule('chat');
+              if (popup.spaceName) {
+                setOpenChatRequest({ spaceName: popup.spaceName, nonce: Date.now() });
+              }
+            };
+
+            return (
+              <div
+                key={popup.id}
+                role="alertdialog"
+                aria-label={popup.isNewChat ? 'Nuova chat Google Chat' : 'Nuovo messaggio Google Chat'}
+                className="overflow-hidden rounded-2xl border border-red-200/90 bg-white shadow-2xl ring-1 ring-slate-900/10 dark:border-red-900/70 dark:bg-slate-900 dark:ring-white/10"
+              >
+                <div className="h-1.5 w-full bg-gradient-to-r from-red-600 via-rose-500 to-amber-500" />
+                <div className="p-3.5">
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-600 text-white shadow-sm">
+                        <MessageSquare className="h-4 w-4" />
+                        <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-white bg-emerald-400 dark:border-slate-900" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center rounded-md bg-red-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                            {popup.isNewChat ? 'Nuova chat' : 'Nuovo messaggio Chat'}
+                          </span>
+                          {popup.spaceTitle && popup.spaceTitle !== popup.senderLabel && (
+                            <span className="truncate text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                              in {popup.spaceTitle}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-sm font-bold text-slate-900 dark:text-white">
+                          {popup.senderLabel}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => dismissChatPopup(popup.id)}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      title="Chiudi avviso"
+                      aria-label="Chiudi avviso chat"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenPopupChat}
+                    className="mt-2 block w-full rounded-xl bg-slate-50 px-3 py-2 text-left text-xs leading-relaxed text-slate-700 transition-colors hover:bg-slate-100 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <span className="line-clamp-2">{popup.previewText}</span>
+                  </button>
+
+                  <div className="mt-2.5 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => dismissChatPopup(popup.id)}
+                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    >
+                      Ignora
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenPopupChat}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-red-700"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      Apri chat
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Toast Notification */}
       {toast && (
         <div
@@ -4448,7 +4686,10 @@ export default function App() {
                 ...prev,
                 [spaceName]: (prev[spaceName] || 0) + 1,
               }));
-              triggerChatAlert(sender, text);
+              triggerChatAlert(sender, text, undefined, {
+                spaceName,
+                spaceTitle: detachedChat.title,
+              });
             }
           }}
           onOpenInFullChat={(sp) => {

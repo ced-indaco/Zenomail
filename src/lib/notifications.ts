@@ -1,5 +1,13 @@
+import {
+  isValidNotificationSoundId,
+  NotificationSoundId,
+  playNotificationSoundPreset,
+} from './notificationSounds';
+
 const DESKTOP_NOTIF_PREF_KEY = 'zeno_desktop_notifications';
 const INAPP_ALERT_PREF_KEY = 'zeno_inapp_alerts';
+const SOUND_PREF_KEY = 'zeno_notification_sound_v1';
+const CHAT_SOUND_PREF_KEY = 'zeno_chat_notification_sound_v1';
 const BASE_TITLE = 'Zeno';
 
 export function isEmbeddedIframe(): boolean {
@@ -41,15 +49,46 @@ export function setDesktopNotificationsEnabled(enabled: boolean): void {
 
 export function getInAppAlertsEnabled(): boolean {
   try {
-    return localStorage.getItem(INAPP_ALERT_PREF_KEY) === '1';
+    return localStorage.getItem(INAPP_ALERT_PREF_KEY) !== '0';
   } catch {
-    return false;
+    return true;
   }
 }
 
 export function setInAppAlertsEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(INAPP_ALERT_PREF_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getNotificationSoundId(): NotificationSoundId {
+  try {
+    const val = localStorage.getItem(SOUND_PREF_KEY);
+    return isValidNotificationSoundId(val) ? val : 'zeno-chime';
+  } catch {
+    return 'zeno-chime';
+  }
+}
+
+export function getChatNotificationSoundId(): NotificationSoundId | 'same' {
+  try {
+    const val = localStorage.getItem(CHAT_SOUND_PREF_KEY);
+    if (!val || val === 'same') return 'same';
+    return isValidNotificationSoundId(val) ? val : 'same';
+  } catch {
+    return 'same';
+  }
+}
+
+export function setStoredNotificationSounds(
+  mailSound: NotificationSoundId,
+  chatSound: NotificationSoundId | 'same' = 'same'
+): void {
+  try {
+    localStorage.setItem(SOUND_PREF_KEY, mailSound);
+    localStorage.setItem(CHAT_SOUND_PREF_KEY, chatSound);
   } catch {
     // ignore storage errors
   }
@@ -114,30 +153,19 @@ export async function requestDesktopNotificationPermission(): Promise<
   return result;
 }
 
-export function playNotificationChime(): void {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(784, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1046.5, ctx.currentTime + 0.09);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.24);
-    osc.onended = () => {
-      void ctx.close().catch(() => {});
-    };
-  } catch {
-    // ignore audio restrictions
+export function previewNotificationSound(soundId: NotificationSoundId): void {
+  playNotificationSoundPreset(soundId);
+}
+
+export function playNotificationChime(channel: 'mail' | 'chat' | 'general' = 'general'): void {
+  let target: NotificationSoundId = getNotificationSoundId();
+  if (channel === 'chat') {
+    const chatPref = getChatNotificationSoundId();
+    if (chatPref !== 'same') {
+      target = chatPref;
+    }
   }
+  playNotificationSoundPreset(target);
 }
 
 export function sendDesktopNotification(
