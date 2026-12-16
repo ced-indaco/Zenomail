@@ -139,6 +139,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [pendingAttachments, setPendingAttachments] = useState<PendingLocalAttachment[]>([]);
   const [pickerMode, setPickerMode] = useState<'none' | 'emoji' | 'sticker'>('none');
   const [sendingStickerId, setSendingStickerId] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<{
+    message: string;
+    isPermissionDenied?: boolean;
+    isBotDm?: boolean;
+  } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
 
@@ -542,6 +547,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setConfirmRemoveMember(null);
     setMemberActionError(null);
     setAddMemberInput('');
+    setSendError(null);
   }, [activeSpace?.name]);
 
   useEffect(() => {
@@ -977,6 +983,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const reportChatSendFailure = useCallback(
+    (err: unknown, space: ChatSpace) => {
+      const rawMsg = err instanceof Error ? err.message : 'Invio non riuscito.';
+      const isPermDenied =
+        rawMsg.toLowerCase().includes('permission denied') ||
+        rawMsg.toLowerCase().includes('permission_denied') ||
+        rawMsg.includes('(403)');
+      if (isPermDenied && space.singleUserBotDm) {
+        const botMsg =
+          'Questa è una chat automatica di un’app/bot Google Chat (sola lettura): non è possibile rispondere da qui.';
+        setSendError({ message: botMsg, isPermissionDenied: true, isBotDm: true });
+        onNotify(botMsg, 'error');
+        return;
+      }
+      if (isPermDenied) {
+        const permMsg =
+          'Google Chat ha negato l’invio (403): verifica in Google Cloud Console > Google Chat API > Configurazione > Visibilità che l’app sia abilitata per il tuo account o per tutto il dominio, oppure verifica di avere i permessi di scrittura in questo spazio.';
+        setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
+        onNotify(permMsg, 'error');
+        return;
+      }
+      setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
+      onNotify(rawMsg, 'error');
+    },
+    [onNotify]
+  );
+
   const handleSendMessageDirect = async () => {
     if (!activeSpace || submitting) return;
     const textToSend = draftMsg.trim();
@@ -987,6 +1020,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setDraftMsg('');
     setPendingAttachments([]);
     setPickerMode('none');
+    setSendError(null);
     focusComposer();
     setSubmitting(true);
 
@@ -1013,11 +1047,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       } else if (err instanceof ChatAppNotConfiguredError) {
         setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
       } else {
-        const rawMsg = err instanceof Error ? err.message : 'Invio non riuscito.';
-        const friendly = rawMsg.toLowerCase().includes('permission denied')
-          ? `${rawMsg} — Se succede per un collega del dominio, attiva la Visibilità per tutto il dominio in Google Cloud Console > Google Chat API > Configurazione.`
-          : rawMsg;
-        onNotify(friendly, 'error');
+        reportChatSendFailure(err, activeSpace);
       }
     } finally {
       setSubmitting(false);
@@ -1029,6 +1059,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!activeSpace || submitting || sendingStickerId) return;
     setSendingStickerId(sticker.id);
     setPickerMode('none');
+    setSendError(null);
     focusComposer();
     try {
       const blob = await renderStickerToPngBlob(sticker);
@@ -1047,10 +1078,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       } else if (err instanceof ChatAppNotConfiguredError) {
         setConfigError({ message: err.message, consoleUrl: err.consoleUrl });
       } else {
-        onNotify(
-          err instanceof Error ? err.message : 'Impossibile inviare lo sticker.',
-          'error'
-        );
+        reportChatSendFailure(err, activeSpace);
       }
     } finally {
       setSendingStickerId(null);
@@ -1876,6 +1904,48 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </button>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {sendError && (
+                  <div className="mb-2 flex items-start justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <div className="min-w-0 space-y-1">
+                        {sendError.isBotDm ? (
+                          <p className="font-medium">{sendError.message}</p>
+                        ) : sendError.isPermissionDenied ? (
+                          <>
+                            <p className="font-semibold">
+                              Invio bloccato da Google Chat (permesso negato)
+                            </p>
+                            <p className="text-[11px] leading-relaxed opacity-90">
+                              Se puoi leggere i messaggi ma non rispondere, un amministratore deve abilitare questo utente (o tutto il dominio) in{' '}
+                              <strong>Google Cloud Console → Google Chat API → Configurazione → Visibilità</strong> (con stato <em>Attiva/Live</em>), oppure lo spazio selezionato è di soli annunci/sola lettura.
+                            </p>
+                            <a
+                              href="https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=gen-lang-client-0648672829"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 font-semibold text-[#0F6CBD] underline hover:opacity-80 dark:text-[#479EF5]"
+                            >
+                              Apri configurazione Google Chat API
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          </>
+                        ) : (
+                          <p>{sendError.message}</p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSendError(null)}
+                      className="rounded p-0.5 text-amber-700 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900/50"
+                      aria-label="Chiudi avviso invio"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 )}
 

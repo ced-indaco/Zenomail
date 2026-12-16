@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
   ArrowUpRight,
   ChevronUp,
+  ExternalLink,
   GripHorizontal,
   Hash,
   Image as ImageIcon,
@@ -96,6 +98,11 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
   const [pendingAttachments, setPendingAttachments] = useState<PendingLocalAttachment[]>([]);
   const [pickerMode, setPickerMode] = useState<'none' | 'emoji' | 'sticker'>('none');
   const [sendingStickerId, setSendingStickerId] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<{
+    message: string;
+    isPermissionDenied?: boolean;
+    isBotDm?: boolean;
+  } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [myChatUserId, setMyChatUserId] = useState<string>(target.myChatUserId || '');
@@ -390,6 +397,34 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     });
   };
 
+  const reportSendFailure = useCallback(
+    (err: unknown) => {
+      const rawMsg = err instanceof Error ? err.message : 'Invio non riuscito.';
+      const isPermDenied =
+        rawMsg.toLowerCase().includes('permission denied') ||
+        rawMsg.toLowerCase().includes('permission_denied') ||
+        rawMsg.includes('(403)');
+      if (isPermDenied && space.singleUserBotDm) {
+        const botMsg =
+          'Chat automatica di un’app/bot (sola lettura): non è possibile rispondere qui.';
+        setSendError({ message: botMsg, isPermissionDenied: true, isBotDm: true });
+        onNotify(botMsg, 'error');
+        return;
+      }
+      if (isPermDenied) {
+        setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
+        onNotify(
+          `${rawMsg} — Attiva la Visibilità per il dominio in Google Cloud Console > Google Chat API > Configurazione.`,
+          'error'
+        );
+        return;
+      }
+      setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
+      onNotify(rawMsg, 'error');
+    },
+    [space.singleUserBotDm, onNotify]
+  );
+
   const handleSendMessageDirect = async () => {
     if (submitting) return;
     const textToSend = draftMsg.trim();
@@ -399,6 +434,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     setDraftMsg('');
     setPendingAttachments([]);
     setPickerMode('none');
+    setSendError(null);
     focusComposer();
     setSubmitting(true);
 
@@ -422,7 +458,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else {
-        onNotify(err instanceof Error ? err.message : 'Invio non riuscito.', 'error');
+        reportSendFailure(err);
       }
     } finally {
       setSubmitting(false);
@@ -434,6 +470,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     if (submitting || sendingStickerId) return;
     setSendingStickerId(sticker.id);
     setPickerMode('none');
+    setSendError(null);
     focusComposer();
     try {
       const blob = await renderStickerToPngBlob(sticker);
@@ -450,10 +487,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else {
-        onNotify(
-          err instanceof Error ? err.message : 'Impossibile inviare lo sticker.',
-          'error'
-        );
+        reportSendFailure(err);
       }
     } finally {
       setSendingStickerId(null);
@@ -905,6 +939,44 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
 
       {/* Composer */}
       <div className="relative shrink-0 border-t border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900">
+        {sendError && (
+          <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0 space-y-0.5">
+                {sendError.isBotDm ? (
+                  <p className="font-medium">{sendError.message}</p>
+                ) : sendError.isPermissionDenied ? (
+                  <>
+                    <p className="font-semibold">Invio negato da Google Chat (403)</p>
+                    <p className="leading-snug opacity-90">
+                      Verifica la <strong>Visibilità</strong> in Google Cloud Console (Google Chat API → Configurazione) o i permessi nello spazio.
+                    </p>
+                    <a
+                      href="https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=gen-lang-client-0648672829"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#0F6CBD] underline dark:text-[#479EF5]"
+                    >
+                      Apri Google Chat API
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </>
+                ) : (
+                  <p>{sendError.message}</p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSendError(null)}
+              className="rounded p-0.5 text-amber-700 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900/50"
+              aria-label="Chiudi errore"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         {pickerMode !== 'none' && (
           <div className="absolute bottom-full left-2.5 z-30 mb-2 w-72 max-w-[92%] rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
             <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
