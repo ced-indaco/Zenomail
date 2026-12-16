@@ -2577,14 +2577,17 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const handleOpenMsgFile = async (file: File) => {
     const lower = file.name.toLowerCase();
-    const isMsg = lower.endsWith('.msg');
-    const isEml = lower.endsWith('.eml');
+    const mime = (file.type || '').toLowerCase();
+    const isMsg = lower.endsWith('.msg') || mime === 'application/vnd.ms-outlook';
+    const isEml = lower.endsWith('.eml') || mime === 'message/rfc822';
     if (!isMsg && !isEml) {
       onNotify('Seleziona un file email valido (.msg oppure .eml).', 'error');
       return;
     }
     try {
       const parsed = isEml ? await parseEmlFile(file) : await parseMsgFile(file);
+      closeReaderModal();
+      closeDetachedPopup();
       setActivePstConsultation(null);
       setInlinePreviewState(null);
       setQuickReplyTarget(null);
@@ -2606,9 +2609,11 @@ export const MailView: React.FC<MailViewProps> = ({
   useEffect(() => {
     if (!openLocalEmailFileRequest?.file) return;
     if (lastHandledLocalEmailNonceRef.current === openLocalEmailFileRequest.nonce) return;
-    lastHandledLocalEmailNonceRef.current = openLocalEmailFileRequest.nonce;
-    void handleOpenMsgFile(openLocalEmailFileRequest.file);
-    onClearOpenLocalEmailFileRequest?.();
+    const req = openLocalEmailFileRequest;
+    lastHandledLocalEmailNonceRef.current = req.nonce;
+    void handleOpenMsgFile(req.file).finally(() => {
+      onClearOpenLocalEmailFileRequest?.();
+    });
   }, [openLocalEmailFileRequest?.nonce, openLocalEmailFileRequest?.file]);
 
   const stageExportFileOnServer = useCallback(
@@ -9075,7 +9080,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 ? selectedThreadId || openedMsgEmail
                   ? 'hidden'
                   : 'w-full'
-                : effectiveReadingLayout === 'hidden'
+                : effectiveReadingLayout === 'hidden' && !openedMsgEmail
                 ? 'w-full'
                 : effectiveReadingLayout === 'bottom'
                 ? 'h-[var(--zeno-mail-bottom-h)] w-full shrink-0 border-b border-slate-200 dark:border-slate-800'
@@ -10252,7 +10257,7 @@ export const MailView: React.FC<MailViewProps> = ({
           )}
 
           {/* Pane 3: Reading Pane + On-Demand Zeno Recap Side Panel */}
-          {effectiveReadingLayout !== 'hidden' && (
+          {(effectiveReadingLayout !== 'hidden' || Boolean(openedMsgEmail)) && (
             <div
               className={`relative min-h-0 min-w-0 flex-1 overflow-hidden ${
                 isMobile

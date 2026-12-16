@@ -56,6 +56,9 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
+          launch_handler: {
+            client_mode: ['focus-existing', 'auto'],
+          },
           file_handlers: [
             {
               action: '/',

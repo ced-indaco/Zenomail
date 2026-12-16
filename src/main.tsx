@@ -2,6 +2,9 @@ import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import {initLocalLaunchCapture} from './lib/localLaunchQueue';
+
+initLocalLaunchCapture();
 
 if (import.meta.env.PROD) {
   registerSW({

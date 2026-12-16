@@ -196,6 +196,14 @@ import {
 } from './lib/lifecycleService';
 import { LifecycleView } from './components/LifecycleView';
 import { LifecycleTemplateModal } from './components/LifecycleTemplateModal';
+import { LocalEmailLaunchModal } from './components/LocalEmailLaunchModal';
+import {
+  clearPendingLocalLaunchFile,
+  getPendingLocalLaunchFile,
+  LocalLaunchFileRequest,
+  setAuthenticatedLaunchWindow,
+  subscribeLocalLaunchFile,
+} from './lib/localLaunchQueue';
 
 type ActiveModule =
   | 'mail'
@@ -246,10 +254,8 @@ export default function App() {
     threadId: string;
     nonce: number;
   } | null>(null);
-  const [openLocalEmailFileRequest, setOpenLocalEmailFileRequest] = useState<{
-    file: File;
-    nonce: number;
-  } | null>(null);
+  const [openLocalEmailFileRequest, setOpenLocalEmailFileRequest] =
+    useState<LocalLaunchFileRequest | null>(null);
   const [openChatRequest, setOpenChatRequest] = useState<{
     email?: string;
     name?: string;
@@ -480,33 +486,26 @@ export default function App() {
   }, [activeModule]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const w = window as unknown as {
-      launchQueue?: {
-        setConsumer: (
-          cb: (params: { files?: Array<{ getFile: () => Promise<File> }> }) => void
-        ) => void;
-      };
+    let active = true;
+    void getPendingLocalLaunchFile().then((pending) => {
+      if (active && pending) {
+        setOpenLocalEmailFileRequest(pending);
+        setActiveModule('mail');
+      }
+    });
+    const unsub = subscribeLocalLaunchFile((req) => {
+      setOpenLocalEmailFileRequest(req);
+      setActiveModule('mail');
+    });
+    return () => {
+      active = false;
+      unsub();
     };
-    if (w.launchQueue && typeof w.launchQueue.setConsumer === 'function') {
-      w.launchQueue.setConsumer(async (launchParams) => {
-        const files = launchParams?.files;
-        if (!files || files.length === 0) return;
-        for (const handle of files) {
-          try {
-            const file = await handle.getFile();
-            if (/\.(eml|msg)$/i.test(file.name)) {
-              setOpenLocalEmailFileRequest({ file, nonce: Date.now() });
-              setActiveModule('mail');
-              break;
-            }
-          } catch {
-            // ignore unreadable OS file handle
-          }
-        }
-      });
-    }
   }, []);
+
+  useEffect(() => {
+    setAuthenticatedLaunchWindow(Boolean(token && !needsAuth));
+  }, [token, needsAuth]);
 
   useEffect(() => {
     autoAbsenceTypeRef.current = autoAbsenceType;
@@ -2075,6 +2074,25 @@ export default function App() {
   };
 
   if (needsAuth || !token) {
+    if (openLocalEmailFileRequest?.file) {
+      const quickAccountEmail = savedAccounts[0]?.email || getLastSignedInEmail() || undefined;
+      return (
+        <>
+          <LocalEmailLaunchModal
+            file={openLocalEmailFileRequest.file}
+            isLoggingIn={isLoggingIn}
+            savedAccountEmail={quickAccountEmail}
+            onSignIn={() => void handleLogin(quickAccountEmail)}
+            onCloseToSignIn={() => {
+              const nonce = openLocalEmailFileRequest.nonce;
+              setOpenLocalEmailFileRequest(null);
+              void clearPendingLocalLaunchFile(nonce);
+            }}
+          />
+          <OfflineIndicator />
+        </>
+      );
+    }
     return (
       <>
         <SignInScreen
@@ -3399,7 +3417,12 @@ export default function App() {
               }
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
               openLocalEmailFileRequest={openLocalEmailFileRequest}
-              onClearOpenLocalEmailFileRequest={() => setOpenLocalEmailFileRequest(null)}
+              onClearOpenLocalEmailFileRequest={() => {
+                setOpenLocalEmailFileRequest((prev) => {
+                  if (prev) void clearPendingLocalLaunchFile(prev.nonce);
+                  return null;
+                });
+              }}
             />
           </div>
 
