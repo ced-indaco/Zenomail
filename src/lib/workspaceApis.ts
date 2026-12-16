@@ -1662,14 +1662,29 @@ export async function setupDirectMessageSpace(
   return (await res.json()) as ChatSpace;
 }
 
+export function getGoogleChatWebUrl(spaceName?: string | null): string {
+  const cleanId = (spaceName || '').trim().replace(/^\/+/, '').replace(/^spaces\//, '');
+  return cleanId
+    ? `https://chat.google.com/#chat/space/${encodeURIComponent(cleanId)}`
+    : 'https://chat.google.com/';
+}
+
 export async function setupGroupChatSpace(
   token: string,
   displayName: string,
-  memberEmails: string[]
+  memberEmails: string[],
+  options?: { externalUserAllowed?: boolean }
 ): Promise<ChatSpace> {
   const cleanEmails = Array.from(
     new Set(memberEmails.map((e) => e.trim()).filter(Boolean))
   );
+  const spacePayload: Record<string, unknown> = {
+    spaceType: 'SPACE',
+    displayName: displayName.trim(),
+  };
+  if (options?.externalUserAllowed) {
+    spacePayload.externalUserAllowed = true;
+  }
   const res = await fetch('https://chat.googleapis.com/v1/spaces:setup', {
     method: 'POST',
     headers: {
@@ -1677,10 +1692,7 @@ export async function setupGroupChatSpace(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      space: {
-        spaceType: 'SPACE',
-        displayName: displayName.trim(),
-      },
+      space: spacePayload,
       memberships: cleanEmails.map((email) => ({
         member: {
           name: `users/${email}`,

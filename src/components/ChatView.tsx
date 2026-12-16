@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
+  Copy,
   ExternalLink,
   Hash,
   Image as ImageIcon,
@@ -26,6 +28,7 @@ import {
   ChatMessage,
   ChatSpace,
   findDirectMessageSpace,
+  getGoogleChatWebUrl,
   listChatMembers,
   listChatMessages,
   listChatSpaces,
@@ -145,7 +148,84 @@ export const ChatView: React.FC<ChatViewProps> = ({
     message: string;
     isPermissionDenied?: boolean;
     isBotDm?: boolean;
+    isCrossDomain?: boolean;
+    blockedDomain?: string;
   } | null>(null);
+  const [copiedDraft, setCopiedDraft] = useState(false);
+
+  const closedStorageKey = useMemo(
+    () => `zeno_closed_chat_spaces_v1_${normalizeEmailKey(userEmail) || 'default'}`,
+    [userEmail]
+  );
+  const [closedSpaceNames, setClosedSpaceNames] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(
+        `zeno_closed_chat_spaces_v1_${normalizeEmailKey(userEmail) || 'default'}`
+      );
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showClosedSpaces, setShowClosedSpaces] = useState(false);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(closedStorageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setClosedSpaceNames(
+        Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+      );
+    } catch {
+      setClosedSpaceNames([]);
+    }
+  }, [closedStorageKey]);
+
+  const persistClosedSpaces = useCallback(
+    (updater: (prev: string[]) => string[]) => {
+      setClosedSpaceNames((prev) => {
+        const next = Array.from(new Set(updater(prev)));
+        try {
+          localStorage.setItem(closedStorageKey, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+    },
+    [closedStorageKey]
+  );
+
+  const handleCloseConversation = useCallback(
+    (spaceName: string) => {
+      persistClosedSpaces((prev) => [...prev, spaceName]);
+      if (activeSpaceRef.current?.name === spaceName) {
+        setActiveSpace(null);
+        setMobileThreadOpen(false);
+      }
+    },
+    [persistClosedSpaces]
+  );
+
+  const handleReopenClosedSpace = useCallback(
+    (spaceName: string) => {
+      persistClosedSpaces((prev) => prev.filter((name) => name !== spaceName));
+    },
+    [persistClosedSpaces]
+  );
+
+  // Automatically bring back a closed chat if new unread messages arrive in it
+  useEffect(() => {
+    const unreadNames = Object.entries(unreadBySpace)
+      .filter(([, count]) => count > 0)
+      .map(([name]) => name);
+    if (unreadNames.length === 0) return;
+    persistClosedSpaces((prev) => {
+      const filtered = prev.filter((n) => !unreadNames.includes(n));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [unreadBySpace, persistClosedSpaces]);
 
   const [submitting, setSubmitting] = useState(false);
 
@@ -164,6 +244,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const contactsRef = useRef<WorkspaceContact[]>(contacts);
   const activeSpaceRef = useRef<ChatSpace | null>(activeSpace);
   activeSpaceRef.current = activeSpace;
+  const closedSpaceNamesRef = useRef<string[]>(closedSpaceNames);
+  closedSpaceNamesRef.current = closedSpaceNames;
+  const hasAutoSelectedInitialRef = useRef(false);
   const myChatUserIdsRef = useRef<Record<string, string>>(myChatUserIds);
   myChatUserIdsRef.current = myChatUserIds;
   const onSpaceReadRef = useRef(onSpaceRead);
@@ -226,48 +309,130 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const resolveDmSpaceNames = useCallback(
     async (rawSpaces: ChatSpace[]) => {
-      const dmSpaces = rawSpaces.filter(
+      const targetSpaces = rawSpaces.filter(
         (sp) =>
-          sp.spaceType === 'DIRECT_MESSAGE' &&
           !sp.singleUserBotDm &&
+          !sp.displayName &&
+          (sp.spaceType === 'DIRECT_MESSAGE' || sp.spaceType === 'GROUP_CHAT' || !sp.spaceType) &&
           !resolvedDmSpacesRef.current.has(sp.name)
       );
-      if (dmSpaces.length === 0) return;
+      if (targetSpaces.length === 0) return;
+
+      const activeName = activeSpaceRef.current?.name;
+      const ordered = [...targetSpaces].sort((a, b) => {
+        if (a.name === activeName) return -1;
+        if (b.name === activeName) return 1;
+        return (b.lastActiveTime || '').localeCompare(a.lastActiveTime || '');
+      });
 
       const currentContacts = contactsRef.current;
+      const cleanSelfEmail = normalizeEmailKey(userEmail);
       const labelUpdates: Record<string, string> = {};
       const emailUpdates: Record<string, string> = {};
       const partnerIdUpdates: Record<string, string> = {};
       const selfIdUpdates: Record<string, string> = {};
-      const userIdToResolve = new Map<string, { spName: string; displayName: string }>();
+      const userEmailUpdates: Record<string, string> = {};
+      const userPhotoUpdates: Record<string, string> = {};
+      const discoveredEmails: string[] = [];
 
-      const toProcess = dmSpaces.slice(0, 24);
-      for (let i = 0; i < toProcess.length; i += 4) {
-        const chunk = toProcess.slice(i, i + 4);
+      const userIdToResolve = new Map<
+        string,
+        { spName: string; displayName: string; isGroup: boolean }
+      >();
+      const spaceHumanMembers = new Map<
+        string,
+        { userId: string; displayName: string; isGroup: boolean }[]
+      >();
+      const fallbackMessageSpaces: { sp: ChatSpace; selfId?: string }[] = [];
+
+      for (let i = 0; i < ordered.length; i += 4) {
+        const chunk = ordered.slice(i, i + 4);
         await Promise.all(
           chunk.map(async (sp) => {
             const members = await listChatMembers(token, sp.name);
-            if (members.length > 0) {
-              resolvedDmSpacesRef.current.add(sp.name);
-            }
             const humanMembers = members.filter((m) => m.member?.type !== 'BOT');
-            const selfMember = humanMembers.find(
-              (m) =>
-                m.member?.displayName &&
-                userName &&
-                normalizePersonText(m.member.displayName) === normalizePersonText(userName)
-            );
+            const isGroup = sp.spaceType !== 'DIRECT_MESSAGE';
+
+            let selfMember = humanMembers.find((m) => {
+              const uid = m.member?.name || '';
+              if (uid && myChatUserIdsRef.current[sp.name] === uid) return true;
+              const dName = m.member?.displayName || '';
+              if (dName && userName && normalizePersonText(dName) === normalizePersonText(userName)) {
+                return true;
+              }
+              return false;
+            });
+
             if (selfMember?.member?.name) {
               selfIdUpdates[sp.name] = selfMember.member.name;
             }
+
+            if (isGroup) {
+              const otherHumans = humanMembers.filter(
+                (m) => !selfMember || m.member?.name !== selfMember.member?.name
+              );
+              const names = otherHumans
+                .map((m) => m.member?.displayName?.trim())
+                .filter((n): n is string => Boolean(n));
+              if (names.length > 0) {
+                labelUpdates[sp.name] =
+                  names.length > 3 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ');
+                resolvedDmSpacesRef.current.add(sp.name);
+              }
+              spaceHumanMembers.set(
+                sp.name,
+                otherHumans.map((m) => ({
+                  userId: m.member?.name || '',
+                  displayName: m.member?.displayName || '',
+                  isGroup: true,
+                }))
+              );
+              otherHumans.forEach((m) => {
+                const uid = m.member?.name || '';
+                if (uid && !resolvedUserIdsRef.current.has(uid)) {
+                  userIdToResolve.set(uid, {
+                    spName: sp.name,
+                    displayName: m.member?.displayName || '',
+                    isGroup: true,
+                  });
+                }
+              });
+              return;
+            }
+
+            // DIRECT_MESSAGE
+            if (!selfMember && humanMembers.length >= 2) {
+              // Queue all human member IDs so we can match self via email
+              humanMembers.forEach((m) => {
+                const uid = m.member?.name || '';
+                if (uid && !resolvedUserIdsRef.current.has(uid)) {
+                  userIdToResolve.set(uid, {
+                    spName: sp.name,
+                    displayName: m.member?.displayName || '',
+                    isGroup: false,
+                  });
+                }
+              });
+              spaceHumanMembers.set(
+                sp.name,
+                humanMembers.map((m) => ({
+                  userId: m.member?.name || '',
+                  displayName: m.member?.displayName || '',
+                  isGroup: false,
+                }))
+              );
+            }
+
             const other =
-              humanMembers.find((m) => m.member?.name !== selfMember?.member?.name) ||
-              humanMembers[0];
-            const otherDisplayName = other?.member?.displayName || sp.displayName || '';
+              (selfMember
+                ? humanMembers.find((m) => m.member?.name !== selfMember?.member?.name)
+                : humanMembers[0]) || humanMembers[0];
+            const otherDisplayName = other?.member?.displayName?.trim() || sp.displayName || '';
             const otherUserId = other?.member?.name || '';
 
             if (otherDisplayName) {
               labelUpdates[sp.name] = otherDisplayName;
+              resolvedDmSpacesRef.current.add(sp.name);
             }
             if (otherUserId) {
               partnerIdUpdates[sp.name] = otherUserId;
@@ -278,48 +443,98 @@ export const ChatView: React.FC<ChatViewProps> = ({
               : undefined;
             if (matchedContact?.email) {
               emailUpdates[sp.name] = matchedContact.email;
-            } else if (otherUserId && !resolvedUserIdsRef.current.has(otherUserId)) {
+              discoveredEmails.push(matchedContact.email);
+            }
+            if (otherUserId && !resolvedUserIdsRef.current.has(otherUserId)) {
               userIdToResolve.set(otherUserId, {
                 spName: sp.name,
                 displayName: otherDisplayName,
+                isGroup: false,
               });
+            }
+            if (!otherDisplayName) {
+              fallbackMessageSpaces.push({ sp, selfId: selfMember?.member?.name });
             }
           })
         );
       }
 
-      // Resolve any remaining DM user IDs directly via Google People batchGet + directory fallback
-      const discoveredEmails: string[] = [...Object.values(emailUpdates)];
-      const userEmailUpdates: Record<string, string> = {};
-      const userPhotoUpdates: Record<string, string> = {};
-
+      // Resolve member user IDs via Google People batchGet + directory fallback
       if (userIdToResolve.size > 0) {
         const idsToFetch = Array.from(userIdToResolve.keys());
         idsToFetch.forEach((id) => resolvedUserIdsRef.current.add(id));
         const resolvedPeople = await batchGetPeopleByChatUserIds(token, idsToFetch);
 
+        // First identify selfMember by email where displayName didn't match
+        for (const [spName, hList] of spaceHumanMembers.entries()) {
+          if (hList[0]?.isGroup) continue;
+          const selfByEmail = hList.find((h) => {
+            const pEmail = resolvedPeople[h.userId]?.email;
+            return pEmail && cleanSelfEmail && normalizeEmailKey(pEmail) === cleanSelfEmail;
+          });
+          if (selfByEmail) {
+            selfIdUpdates[spName] = selfByEmail.userId;
+            const partner = hList.find((h) => h.userId !== selfByEmail.userId);
+            if (partner) {
+              partnerIdUpdates[spName] = partner.userId;
+              const pInfo = resolvedPeople[partner.userId];
+              const bestLabel =
+                partner.displayName ||
+                pInfo?.name ||
+                (pInfo?.email
+                  ? currentContacts.find(
+                      (c) => normalizeEmailKey(c.email) === normalizeEmailKey(pInfo.email || '')
+                    )?.name || pInfo.email
+                  : '');
+              if (bestLabel) {
+                labelUpdates[spName] = bestLabel;
+                resolvedDmSpacesRef.current.add(spName);
+              }
+              if (pInfo?.email) {
+                emailUpdates[spName] = pInfo.email;
+                discoveredEmails.push(pInfo.email);
+              }
+            }
+          }
+        }
+
         const stillUnresolved: { userId: string; spName: string; displayName: string }[] = [];
         for (const [userId, info] of userIdToResolve.entries()) {
           const person = resolvedPeople[userId];
           if (person?.email) {
-            emailUpdates[info.spName] = person.email;
             userEmailUpdates[userId] = person.email;
             discoveredEmails.push(person.email);
-            if (person.name && !labelUpdates[info.spName]) {
-              labelUpdates[info.spName] = person.name;
+            if (person.email && cleanSelfEmail && normalizeEmailKey(person.email) === cleanSelfEmail) {
+              continue;
+            }
+            if (!info.isGroup && !emailUpdates[info.spName]) {
+              emailUpdates[info.spName] = person.email;
+            }
+            if (!labelUpdates[info.spName] && !info.isGroup) {
+              const contactByEmail = currentContacts.find(
+                (c) => normalizeEmailKey(c.email) === normalizeEmailKey(person.email || '')
+              );
+              const best = person.name || contactByEmail?.name || person.email;
+              if (best) {
+                labelUpdates[info.spName] = best;
+                resolvedDmSpacesRef.current.add(info.spName);
+              }
             }
             if (person.photoUrl) {
               userPhotoUpdates[userId] = person.photoUrl;
             }
-          } else if (info.displayName) {
-            stillUnresolved.push({ userId, ...info });
+          } else if (person?.name && !info.isGroup && !labelUpdates[info.spName]) {
+            labelUpdates[info.spName] = person.name;
+            resolvedDmSpacesRef.current.add(info.spName);
+          } else if (info.displayName && !info.isGroup) {
+            stillUnresolved.push({ userId, spName: info.spName, displayName: info.displayName });
           }
         }
 
         // Targeted directory search fallback for unresolved names
         if (stillUnresolved.length > 0) {
           await Promise.all(
-            stillUnresolved.slice(0, 6).map(async (item) => {
+            stillUnresolved.slice(0, 8).map(async (item) => {
               try {
                 const dirMatches = await listDirectoryPeople(token, item.displayName);
                 const matched = findContactForChatName(item.displayName, dirMatches) || dirMatches[0];
@@ -327,6 +542,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   emailUpdates[item.spName] = matched.email;
                   userEmailUpdates[item.userId] = matched.email;
                   discoveredEmails.push(matched.email);
+                  if (!labelUpdates[item.spName] && matched.name) {
+                    labelUpdates[item.spName] = matched.name;
+                    resolvedDmSpacesRef.current.add(item.spName);
+                  }
                   if (matched.photoUrl) {
                     userPhotoUpdates[item.userId] = matched.photoUrl;
                   }
@@ -337,6 +556,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
             })
           );
         }
+      }
+
+      // Final fallback: read recent messages for any DM still without a name (common for cross-domain DMs)
+      const unresolvedMsgSpaces = fallbackMessageSpaces.filter(
+        ({ sp }) => !labelUpdates[sp.name]
+      );
+      for (let i = 0; i < unresolvedMsgSpaces.length; i += 4) {
+        const batch = unresolvedMsgSpaces.slice(i, i + 4);
+        await Promise.all(
+          batch.map(async ({ sp, selfId }) => {
+            try {
+              const recent = await listChatMessages(token, sp.name, 6);
+              const myKnownId = selfId || selfIdUpdates[sp.name] || myChatUserIdsRef.current[sp.name];
+              for (let j = recent.length - 1; j >= 0; j--) {
+                const msg = recent[j];
+                if (!msg.sender || msg.sender.type === 'BOT') continue;
+                const sId = msg.sender.name || '';
+                const sName = msg.sender.displayName?.trim() || '';
+                const isSelfSender =
+                  (myKnownId && sId === myKnownId) ||
+                  (cleanSelfEmail && sId === `users/${cleanSelfEmail}`) ||
+                  (userName && sName && normalizePersonText(sName) === normalizePersonText(userName));
+                if (!isSelfSender && sName) {
+                  labelUpdates[sp.name] = sName;
+                  if (sId) partnerIdUpdates[sp.name] = sId;
+                  const matched = findContactForChatName(sName, currentContacts);
+                  if (matched?.email && !emailUpdates[sp.name]) {
+                    emailUpdates[sp.name] = matched.email;
+                    discoveredEmails.push(matched.email);
+                  }
+                  resolvedDmSpacesRef.current.add(sp.name);
+                  break;
+                }
+              }
+            } catch {
+              // ignore recent message lookup errors
+            }
+          })
+        );
       }
 
       if (Object.keys(labelUpdates).length > 0) {
@@ -361,7 +619,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         onDiscoverPresenceEmails?.(discoveredEmails);
       }
     },
-    [token, userName, onDiscoverPresenceEmails]
+    [token, userEmail, userName, onDiscoverPresenceEmails]
   );
 
   const loadSpaces = useCallback(
@@ -382,9 +640,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
           return [...extra, ...list];
         });
         if (list.length > 0) {
-          const defaultSpace = list.find((s) => !s.singleUserBotDm) || list[0];
-          setActiveSpace((prev) => prev || defaultSpace);
-          resolveDmSpaceNames(list);
+          if (!hasAutoSelectedInitialRef.current) {
+            hasAutoSelectedInitialRef.current = true;
+            const closedSet = new Set(closedSpaceNamesRef.current);
+            const defaultSpace =
+              list.find((s) => !s.singleUserBotDm && !closedSet.has(s.name)) ||
+              list.find((s) => !closedSet.has(s.name)) ||
+              null;
+            if (defaultSpace) {
+              setActiveSpace((prev) => prev || defaultSpace);
+            }
+          }
+          void resolveDmSpaceNames(list);
         }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
@@ -406,6 +673,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (!silent) setLoadingMsgs(true);
       try {
         const list = await listChatMessages(token, space.name);
+        // Backfill DM partner display name from loaded messages if still unresolved
+        if (space.spaceType === 'DIRECT_MESSAGE' && !space.singleUserBotDm && !space.displayName) {
+          const myId = myChatUserIdsRef.current[space.name];
+          const cleanSelf = normalizeEmailKey(userEmail);
+          for (let i = list.length - 1; i >= 0; i--) {
+            const msg = list[i];
+            if (!msg.sender || msg.sender.type === 'BOT') continue;
+            const sId = msg.sender.name || '';
+            const sName = msg.sender.displayName?.trim() || '';
+            const isSelfSender =
+              (myId && sId === myId) ||
+              (cleanSelf && sId === `users/${cleanSelf}`) ||
+              (userName && sName && normalizePersonText(sName) === normalizePersonText(userName));
+            if (!isSelfSender && sName) {
+              setSpaceLabelMap((prev) => (prev[space.name] ? prev : { ...prev, [space.name]: sName }));
+              if (sId) {
+                setSpacePartnerUserIds((prev) =>
+                  prev[space.name] ? prev : { ...prev, [space.name]: sId }
+                );
+              }
+              break;
+            }
+          }
+        }
         setMessages((prev) => {
           if (silent && prev.length > 0 && list.length > prev.length) {
             const newest = list[list.length - 1];
@@ -441,7 +732,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (!silent) setLoadingMsgs(false);
       }
     },
-    [token, userName, onAuthExpired, onNotify]
+    [token, userEmail, userName, onAuthExpired, onNotify]
   );
 
   useEffect(() => {
@@ -619,17 +910,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [localSidebarWidth, onChangeSidebarWidthPx]);
 
-  const getSpaceTitle = useCallback(
-    (sp: ChatSpace): string => {
-      if (sp.displayName) return sp.displayName;
-      if (sp.resolvedDisplayName) return sp.resolvedDisplayName;
-      if (spaceLabelMap[sp.name]) return spaceLabelMap[sp.name];
-      if (sp.singleUserBotDm) return 'App / Bot Google Chat';
-      return sp.spaceType === 'DIRECT_MESSAGE' ? 'Chat diretta' : sp.name;
-    },
-    [spaceLabelMap]
-  );
-
   const getSpaceEmail = useCallback(
     (sp: ChatSpace): string => {
       if (sp.partnerEmail) return sp.partnerEmail;
@@ -639,6 +919,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return '';
     },
     [spaceEmailMap, spacePartnerUserIds, chatUserEmailMap]
+  );
+
+  const getSpaceTitle = useCallback(
+    (sp: ChatSpace): string => {
+      if (sp.displayName) return sp.displayName;
+      if (sp.resolvedDisplayName && sp.resolvedDisplayName !== 'Chat diretta') {
+        return sp.resolvedDisplayName;
+      }
+      if (spaceLabelMap[sp.name] && spaceLabelMap[sp.name] !== 'Chat diretta') {
+        return spaceLabelMap[sp.name];
+      }
+      const partnerMail = getSpaceEmail(sp);
+      if (partnerMail) {
+        const matched = contacts.find(
+          (c) => c.email && normalizeEmailKey(c.email) === normalizeEmailKey(partnerMail)
+        );
+        if (matched?.name) return matched.name;
+      }
+      if (sp.spaceType !== 'DIRECT_MESSAGE') {
+        const members = (groupSpaceMembers[sp.name] || []).filter(
+          (m) => !m.email || normalizeEmailKey(m.email) !== normalizeEmailKey(userEmail)
+        );
+        const memberNames = members.map((m) => m.name).filter((n) => n && n !== 'Collega Workspace');
+        if (memberNames.length > 0) {
+          return memberNames.length > 3
+            ? `${memberNames.slice(0, 3).join(', ')} +${memberNames.length - 3}`
+            : memberNames.join(', ');
+        }
+      }
+      if (partnerMail) return partnerMail;
+      if (sp.singleUserBotDm) return 'App / Bot Google Chat';
+      return sp.spaceType === 'DIRECT_MESSAGE' ? 'Chat diretta' : 'Gruppo Google Chat';
+    },
+    [spaceLabelMap, getSpaceEmail, contacts, groupSpaceMembers, userEmail]
   );
 
   const onlineContactsCount = useMemo(() => {
@@ -689,9 +1003,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
       .slice(0, 80);
   }, [contacts, searchQuery, userEmail, presenceFilter, resolvePresence]);
 
+  const closedSpaceSet = useMemo(() => new Set(closedSpaceNames), [closedSpaceNames]);
+  const closedCount = useMemo(
+    () => spaces.filter((sp) => closedSpaceSet.has(sp.name)).length,
+    [spaces, closedSpaceSet]
+  );
+
   const filteredSpaces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return spaces.filter((sp) => {
+      if (!q && !showClosedSpaces && closedSpaceSet.has(sp.name)) return false;
       if (q && !getSpaceTitle(sp).toLowerCase().includes(q)) return false;
       if (presenceFilter === 'online' && sp.spaceType === 'DIRECT_MESSAGE') {
         const em = getSpaceEmail(sp);
@@ -700,7 +1021,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
       return true;
     });
-  }, [spaces, searchQuery, getSpaceTitle, presenceFilter, getSpaceEmail, resolvePresence]);
+  }, [spaces, searchQuery, showClosedSpaces, closedSpaceSet, getSpaceTitle, presenceFilter, getSpaceEmail, resolvePresence]);
 
   const directEmailCandidate = useMemo(() => {
     const trimmed = searchQuery.trim();
@@ -749,14 +1070,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
       try {
         const existing = await findDirectMessageSpace(token, email);
         if (existing) {
+          handleReopenClosedSpace(existing.name);
+          const resolvedName =
+            displayName ||
+            contactsRef.current.find(
+              (c) => c.email && normalizeEmailKey(c.email) === normalizeEmailKey(email)
+            )?.name ||
+            email;
           const enriched: ChatSpace = {
             ...existing,
-            resolvedDisplayName: displayName || email,
+            resolvedDisplayName: resolvedName,
             partnerEmail: email,
           };
           setSpaceLabelMap((prev) => ({
             ...prev,
-            [existing.name]: displayName || email,
+            [existing.name]: resolvedName,
           }));
           setSpaceEmailMap((prev) => ({
             ...prev,
@@ -774,14 +1102,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
         }
 
         const created = await setupDirectMessageSpace(token, email);
+        handleReopenClosedSpace(created.name);
+        const resolvedName =
+          displayName ||
+          contactsRef.current.find(
+            (c) => c.email && normalizeEmailKey(c.email) === normalizeEmailKey(email)
+          )?.name ||
+          email;
         const enriched: ChatSpace = {
           ...created,
-          resolvedDisplayName: displayName || email,
+          resolvedDisplayName: resolvedName,
           partnerEmail: email,
         };
         setSpaceLabelMap((prev) => ({
           ...prev,
-          [created.name]: displayName || email,
+          [created.name]: resolvedName,
         }));
         setSpaceEmailMap((prev) => ({
           ...prev,
@@ -790,7 +1125,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setSpaces((prev) => [enriched, ...prev.filter((s) => s.name !== created.name)]);
         setActiveSpace(enriched);
         setMobileThreadOpen(true);
-        onNotify(`Chat avviata con ${displayName || email}.`, 'success');
+        onNotify(`Chat avviata con ${resolvedName}.`, 'success');
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
@@ -807,7 +1142,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setStartingChatEmail(null);
       }
     },
-    [token, startingChatEmail, onDiscoverPresenceEmails, onNotify, onAuthExpired]
+    [token, startingChatEmail, onDiscoverPresenceEmails, onNotify, onAuthExpired, handleReopenClosedSpace]
   );
 
   useEffect(() => {
@@ -818,6 +1153,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const targetSp = spaces.find((s) => s.name === openChatRequest.spaceName);
       if (targetSp) {
         handledChatReqNonceRef.current = openChatRequest.nonce;
+        handleReopenClosedSpace(targetSp.name);
+        if (openChatRequest.name && !targetSp.displayName) {
+          setSpaceLabelMap((prev) =>
+            prev[targetSp.name] ? prev : { ...prev, [targetSp.name]: openChatRequest.name! }
+          );
+        }
         onClearOpenChatRequest?.();
         setActiveSpace(targetSp);
         setMobileThreadOpen(true);
@@ -834,17 +1175,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const { email: targetEmail, name: targetName } = openChatRequest;
     onClearOpenChatRequest?.();
     void handleOpenOrStartDm(targetEmail, targetName);
-  }, [openChatRequest, spaces, loadSpaces, onClearOpenChatRequest, handleOpenOrStartDm, onSpaceRead]);
+  }, [
+    openChatRequest,
+    spaces,
+    loadSpaces,
+    onClearOpenChatRequest,
+    handleOpenOrStartDm,
+    onSpaceRead,
+    handleReopenClosedSpace,
+  ]);
 
   const requestCreateGroupSpace = async () => {
     const cleanName = newSpaceName.trim();
     if (!cleanName || submitting) return;
     const memberEmails = parseInputEmailList(newSpaceMembers);
+    const selfDomain = (userEmail.split('@')[1] || '').trim().toLowerCase();
+    const hasExternalDomain = Boolean(
+      selfDomain &&
+        memberEmails.some((em) => {
+          const dom = (em.split('@')[1] || '').trim().toLowerCase();
+          return dom && dom !== selfDomain;
+        })
+    );
 
     setSubmitting(true);
     try {
-      const created = await setupGroupChatSpace(token, cleanName, memberEmails);
-      setSpaces((prev) => [created, ...prev]);
+      const createdRaw = await setupGroupChatSpace(token, cleanName, memberEmails, {
+        externalUserAllowed: hasExternalDomain,
+      });
+      const created: ChatSpace = {
+        ...createdRaw,
+        displayName: createdRaw.displayName || cleanName,
+        resolvedDisplayName: createdRaw.displayName || cleanName,
+      };
+      handleReopenClosedSpace(created.name);
+      setSpaceLabelMap((prev) => ({ ...prev, [created.name]: created.displayName || cleanName }));
+      setSpaces((prev) => [created, ...prev.filter((s) => s.name !== created.name)]);
       setActiveSpace(created);
       setMobileThreadOpen(true);
       setNewSpaceName('');
@@ -994,6 +1360,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const getSpaceCrossDomainInfo = useCallback(
+    (space: ChatSpace): { isCrossDomain: boolean; blockedDomain: string } => {
+      const selfDomain = (userEmail.split('@')[1] || '').trim().toLowerCase();
+      const partnerMail = getSpaceEmail(space);
+      const partnerDomain = (partnerMail.split('@')[1] || '').trim().toLowerCase();
+      const members = groupSpaceMembers[space.name] || [];
+      let externalMemberDomain = '';
+      if (selfDomain) {
+        for (const m of members) {
+          const mDom = ((m.email || '').split('@')[1] || '').trim().toLowerCase();
+          if (mDom && mDom !== selfDomain) {
+            externalMemberDomain = mDom;
+            break;
+          }
+        }
+      }
+      const hasDifferentPartnerDomain = Boolean(
+        selfDomain && partnerDomain && partnerDomain !== selfDomain
+      );
+      const isCrossDomain = Boolean(
+        space.externalUserAllowed || hasDifferentPartnerDomain || externalMemberDomain
+      );
+      const blockedDomain =
+        (hasDifferentPartnerDomain ? partnerDomain : externalMemberDomain) || '';
+      return { isCrossDomain, blockedDomain };
+    },
+    [userEmail, getSpaceEmail, groupSpaceMembers]
+  );
+
   const reportChatSendFailure = useCallback(
     (err: unknown, space: ChatSpace) => {
       const rawMsg = err instanceof Error ? err.message : 'Invio non riuscito.';
@@ -1010,10 +1405,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
         return;
       }
       if (isPermDenied) {
+        const { isCrossDomain, blockedDomain } = getSpaceCrossDomainInfo(space);
+        if (isCrossDomain) {
+          setSendError({
+            message: rawMsg,
+            isPermissionDenied: true,
+            isBotDm: false,
+            isCrossDomain: true,
+            blockedDomain,
+          });
+          onNotify(
+            blockedDomain
+              ? `Google Chat API blocca l’invio verso @${blockedDomain} da Zeno: usa «Rispondi in Google Chat Web».`
+              : 'Google Chat API blocca l’invio verso domini esterni da Zeno: usa «Rispondi in Google Chat Web».',
+            'error'
+          );
+          return;
+        }
         const permMsg =
           space.spaceType !== 'DIRECT_MESSAGE'
-            ? 'Invio negato in questo spazio: potrebbe essere uno spazio di soli annunci, esterno o richiedere la riautorizzazione dei permessi Google Chat.'
-            : 'Google Chat ha negato l’invio in questa chat: prova a cliccare «Riautorizza Chat» o «Riapri chat con collega».';
+            ? 'Invio negato in questo spazio: potrebbe essere uno spazio di soli annunci, esterno oppure richiedere il consenso Google Chat.'
+            : 'Google Chat ha negato l’invio in questa chat: prova «Rispondi in Google Chat Web» oppure «Riautorizza Google Chat».';
         setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
         onNotify(permMsg, 'error');
         return;
@@ -1021,7 +1433,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
       onNotify(rawMsg, 'error');
     },
-    [onNotify]
+    [onNotify, getSpaceCrossDomainInfo]
   );
 
   const handleSendMessageDirect = async () => {
@@ -1343,9 +1755,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
               {/* Active Spaces & Recent Conversations */}
               <div>
-                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Conversazioni e Spazi ({filteredSpaces.length})
-                </p>
+                <div className="flex items-center justify-between px-2 py-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Conversazioni e Spazi ({filteredSpaces.length})
+                  </p>
+                  {closedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowClosedSpaces((v) => !v)}
+                      className="text-[10px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                    >
+                      {showClosedSpaces ? 'Nascondi chiuse' : `Chiuse (${closedCount})`}
+                    </button>
+                  )}
+                </div>
                 <div className="mt-1 space-y-0.5">
                   {loadingSpaces && spaces.length === 0 ? (
                     <div className="space-y-1.5 p-1">
@@ -1370,70 +1793,108 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       const dmPresence = isDm && !sp.singleUserBotDm ? resolvePresence(partnerMail) : undefined;
                       const dmMeta = dmPresence ? PRESENCE_META[dmPresence] : null;
                       const unreadNum = unreadBySpace[sp.name] || 0;
+                      const isClosed = closedSpaceSet.has(sp.name);
                       return (
-                        <button
+                        <div
                           key={sp.name}
-                          type="button"
-                          onClick={() => {
-                            setActiveSpace(sp);
-                            setMobileThreadOpen(true);
-                            onSpaceRead?.(sp.name);
-                          }}
-                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                          className={`group flex w-full items-center gap-1 rounded-lg pr-1 transition-colors ${
                             active
-                              ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                              ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
                               : unreadNum > 0
-                              ? 'bg-sky-50/40 font-semibold text-slate-900 hover:bg-slate-50 dark:bg-sky-950/20 dark:text-white'
-                              : 'font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800'
+                              ? 'bg-sky-50/40 text-slate-900 hover:bg-slate-50 dark:bg-sky-950/20 dark:text-white'
+                              : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800'
                           }`}
                         >
-                          {isDm ? (
-                            <UserAvatar
-                              name={title}
-                              email={partnerMail}
-                              photoUrl={partnerUid ? chatUserPhotoMap[partnerUid] : undefined}
-                              contacts={contacts}
-                              selfEmail={userEmail}
-                              selfPhotoUrl={selfPhotoUrl}
-                              presenceStatus={dmPresence}
-                              size="sm"
-                            />
-                          ) : (
-                            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                              <Hash className="h-3.5 w-3.5" />
-                            </div>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate">{title}</p>
-                            {sp.singleUserBotDm ? (
-                              <p className="truncate text-[10px] font-normal text-slate-400">
-                                Bot / App · sola lettura
-                              </p>
-                            ) : dmMeta ? (
-                              <p
-                                className="mt-0.5 flex items-center gap-1 truncate text-[10px] font-medium"
-                                style={{ color: dmPresence === 'offline' ? '#64748b' : dmMeta.dotColor }}
-                              >
-                                <span
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{ backgroundColor: dmMeta.dotColor }}
-                                />
-                                <span className="truncate">{dmMeta.label}</span>
-                              </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleReopenClosedSpace(sp.name);
+                              setActiveSpace(sp);
+                              setMobileThreadOpen(true);
+                              onSpaceRead?.(sp.name);
+                            }}
+                            className={`flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left text-xs ${
+                              active || unreadNum > 0 ? 'font-semibold' : 'font-medium'
+                            }`}
+                          >
+                            {isDm ? (
+                              <UserAvatar
+                                name={title}
+                                email={partnerMail}
+                                photoUrl={partnerUid ? chatUserPhotoMap[partnerUid] : undefined}
+                                contacts={contacts}
+                                selfEmail={userEmail}
+                                selfPhotoUrl={selfPhotoUrl}
+                                presenceStatus={dmPresence}
+                                size="sm"
+                              />
                             ) : (
-                              partnerMail && (
-                                <p className="truncate text-[10px] font-normal text-slate-400">
-                                  {partnerMail}
-                                </p>
-                              )
+                              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-300">
+                                <Hash className="h-3.5 w-3.5" />
+                              </div>
                             )}
-                          </div>
-                          {unreadNum > 0 && (
-                            <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#0F6CBD] px-1.5 font-mono text-[10px] font-bold text-white tabular-nums">
-                              {unreadNum > 99 ? '99+' : unreadNum}
-                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate">{title}</p>
+                              {sp.singleUserBotDm ? (
+                                <p className="truncate text-[10px] font-normal text-slate-400">
+                                  Bot / App · sola lettura
+                                </p>
+                              ) : dmMeta ? (
+                                <p
+                                  className="mt-0.5 flex items-center gap-1 truncate text-[10px] font-medium"
+                                  style={{ color: dmPresence === 'offline' ? '#64748b' : dmMeta.dotColor }}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: dmMeta.dotColor }}
+                                  />
+                                  <span className="truncate">{dmMeta.label}</span>
+                                </p>
+                              ) : (
+                                partnerMail && (
+                                  <p className="truncate text-[10px] font-normal text-slate-400">
+                                    {partnerMail}
+                                  </p>
+                                )
+                              )}
+                            </div>
+                            {unreadNum > 0 && (
+                              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#0F6CBD] px-1.5 font-mono text-[10px] font-bold text-white tabular-nums">
+                                {unreadNum > 99 ? '99+' : unreadNum}
+                              </span>
+                            )}
+                          </button>
+                          {!isClosed ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCloseConversation(sp.name);
+                              }}
+                              title="Chiudi questa chat"
+                              aria-label={`Chiudi chat ${title}`}
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-opacity hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200 ${
+                                isMobile
+                                  ? 'opacity-80'
+                                  : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                              }`}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleReopenClosedSpace(sp.name);
+                              }}
+                              title="Riapri nell'elenco"
+                              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:text-[#479EF5] dark:hover:bg-sky-900/40"
+                            >
+                              Riapri
+                            </button>
                           )}
-                        </button>
+                        </div>
                       );
                     })
                   )}
@@ -1678,6 +2139,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <RefreshCw className={`h-4 w-4 ${loadingMsgs ? 'animate-spin' : ''}`} />
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => handleCloseConversation(activeSpace.name)}
+                    className="inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:border-red-900/50 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                    title="Chiudi questa chat"
+                    aria-label="Chiudi chat aperta"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </div>
               </div>
             )}
@@ -1941,6 +2411,88 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <div className="min-w-0 space-y-1.5">
                         {sendError.isBotDm ? (
                           <p className="font-medium">{sendError.message}</p>
+                        ) : sendError.isPermissionDenied && sendError.isCrossDomain ? (
+                          <>
+                            <p className="font-semibold">
+                              Invio bloccato verso dominio diverso
+                              {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}
+                            </p>
+                            <p className="text-[11px] leading-relaxed opacity-90">
+                              Google Chat ti permette di leggere questa chat e di scrivere ai colleghi{' '}
+                              {userEmail.includes('@') ? `@${userEmail.split('@')[1]}` : 'del tuo dominio'}, ma blocca
+                              l’invio tramite API verso{' '}
+                              {sendError.blockedDomain ? `@${sendError.blockedDomain}` : 'un dominio diverso'}{' '}
+                              per criteri Google Workspace (riautorizzare il login non sblocca questo limite).
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <a
+                                href={getGoogleChatWebUrl(activeSpace.name)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Rispondi in Google Chat Web
+                              </a>
+                              {draftMsg.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(draftMsg).then(() => {
+                                      setCopiedDraft(true);
+                                      window.setTimeout(() => setCopiedDraft(false), 2000);
+                                      onNotify('Bozza copiata negli appunti.', 'success');
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                                >
+                                  {copiedDraft ? (
+                                    <Check className="h-3 w-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  {copiedDraft ? 'Copiata' : 'Copia bozza'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSendError(null);
+                                  void loadSpaces(false);
+                                  void loadMessages(activeSpace, false);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                              >
+                                Aggiorna chat
+                              </button>
+                            </div>
+                            <div className="mt-1 rounded-lg border border-amber-200/80 bg-white/70 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-900 dark:border-amber-800/60 dark:bg-slate-900/60 dark:text-amber-200/90">
+                              <span className="font-semibold">Per abilitare da Zeno (Admin Workspace):</span> verifica
+                              che l’app OAuth{' '}
+                              <code className="select-all rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[10px] dark:bg-amber-950">
+                                307450726945-gacfr1nqd36tvpbiqh9qfpdic0sibk2m.apps.googleusercontent.com
+                              </code>{' '}
+                              sia <strong>Attendibile</strong> su tutte le unità organizzative e che la chat esterna
+                              sia consentita:{' '}
+                              <a
+                                href="https://admin.google.com/ac/owl/list?tab=configuredApps"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
+                              >
+                                Controlli API
+                              </a>
+                              {' · '}
+                              <a
+                                href="https://admin.google.com/ac/apps/gmail/chat"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
+                              >
+                                Impostazioni Google Chat
+                              </a>
+                            </div>
+                          </>
                         ) : sendError.isPermissionDenied ? (
                           <>
                             <p className="font-semibold">
@@ -1949,9 +2501,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             <p className="text-[11px] leading-relaxed opacity-90">
                               {activeSpace.spaceType !== 'DIRECT_MESSAGE'
                                 ? 'Questo spazio potrebbe consentire i messaggi solo ai gestori (spazio annunci), appartenere a un dominio esterno oppure mancare il consenso di invio Chat su questo account.'
-                                : 'Google Chat ha rifiutato la risposta in questa chat (possibile consenso «Invia messaggi Google Chat» non selezionato al login oppure conversazione non più valida).'}
+                                : 'Google Chat ha rifiutato la risposta in questa chat: puoi rispondere direttamente su Google Chat Web oppure verificare il consenso dell’account.'}
                             </p>
                             <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <a
+                                href={getGoogleChatWebUrl(activeSpace.name)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Rispondi in Google Chat Web
+                              </a>
+                              {draftMsg.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(draftMsg).then(() => {
+                                      setCopiedDraft(true);
+                                      window.setTimeout(() => setCopiedDraft(false), 2000);
+                                      onNotify('Bozza copiata negli appunti.', 'success');
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                                >
+                                  {copiedDraft ? (
+                                    <Check className="h-3 w-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  {copiedDraft ? 'Copiata' : 'Copia bozza'}
+                                </button>
+                              )}
                               {onReauthorizeChat && (
                                 <button
                                   type="button"
@@ -1959,7 +2540,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                     setSendError(null);
                                     onReauthorizeChat();
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
                                 >
                                   <RefreshCw className="h-3 w-3" />
                                   Riautorizza Google Chat

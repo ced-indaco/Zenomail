@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowUpRight,
+  Check,
   ChevronUp,
+  Copy,
+  ExternalLink,
   GripHorizontal,
   Hash,
   Image as ImageIcon,
@@ -23,6 +26,7 @@ import {
   batchGetPeopleByChatUserIds,
   ChatMessage,
   ChatSpace,
+  getGoogleChatWebUrl,
   listChatMembers,
   listChatMessages,
   sendChatMessage,
@@ -103,7 +107,10 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     message: string;
     isPermissionDenied?: boolean;
     isBotDm?: boolean;
+    isCrossDomain?: boolean;
+    blockedDomain?: string;
   } | null>(null);
+  const [copiedDraft, setCopiedDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [myChatUserId, setMyChatUserId] = useState<string>(target.myChatUserId || '');
@@ -115,6 +122,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
   );
   const [memberEmails, setMemberEmails] = useState<string[]>([]);
   const [memberCount, setMemberCount] = useState<number>(target.memberCount || 0);
+  const [resolvedMemberTitle, setResolvedMemberTitle] = useState<string>('');
 
   // Floating position / maximize / external 2nd-monitor state
   const [popupPos, setPopupPos] = useState<{ x: number; y: number }>(() => {
@@ -175,7 +183,9 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     setUserPhotoMap(target.knownUserPhotos || {});
     setMemberCount(target.memberCount || 0);
     setMemberEmails([]);
+    setResolvedMemberTitle('');
     setMessages([]);
+    setSendError(null);
     prevMsgCountRef.current = 0;
     setPickerMode('none');
     setPendingAttachments((prev) => {
@@ -258,6 +268,19 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
 
         if (detectedSelfId && detectedSelfId !== myChatUserIdRef.current) {
           setMyChatUserId(detectedSelfId);
+        }
+        const nonSelfNames = humans
+          .filter((m) => !detectedSelfId || m.member?.name !== detectedSelfId)
+          .map((m) => m.member?.displayName?.trim() || '')
+          .filter(Boolean);
+        if (nonSelfNames.length > 0) {
+          setResolvedMemberTitle(
+            isDm
+              ? nonSelfNames[0]
+              : nonSelfNames.length > 3
+              ? `${nonSelfNames.slice(0, 3).join(', ')} +${nonSelfNames.length - 3}`
+              : nonSelfNames.join(', ')
+          );
         }
         if (Object.keys(emailUpdates).length > 0) {
           setUserEmailMap((prev) => ({ ...prev, ...emailUpdates }));
@@ -402,6 +425,31 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     });
   };
 
+  const crossDomainInfo = useMemo(() => {
+    const selfDomain = (userEmail.split('@')[1] || '').trim().toLowerCase();
+    const partnerDomain = ((partnerEmail || '').split('@')[1] || '').trim().toLowerCase();
+    const allKnownEmails = [...memberEmails, ...Object.values(userEmailMap)];
+    let externalMemberDomain = '';
+    if (selfDomain) {
+      for (const em of allKnownEmails) {
+        const dom = ((em || '').split('@')[1] || '').trim().toLowerCase();
+        if (dom && dom !== selfDomain) {
+          externalMemberDomain = dom;
+          break;
+        }
+      }
+    }
+    const hasDifferentPartnerDomain = Boolean(
+      selfDomain && partnerDomain && partnerDomain !== selfDomain
+    );
+    const isCrossDomain = Boolean(
+      space.externalUserAllowed || hasDifferentPartnerDomain || externalMemberDomain
+    );
+    const blockedDomain =
+      (hasDifferentPartnerDomain ? partnerDomain : externalMemberDomain) || '';
+    return { isCrossDomain, blockedDomain };
+  }, [space.externalUserAllowed, userEmail, partnerEmail, memberEmails, userEmailMap]);
+
   const reportSendFailure = useCallback(
     (err: unknown) => {
       const rawMsg = err instanceof Error ? err.message : 'Invio non riuscito.';
@@ -418,10 +466,26 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
         return;
       }
       if (isPermDenied) {
+        if (crossDomainInfo.isCrossDomain) {
+          setSendError({
+            message: rawMsg,
+            isPermissionDenied: true,
+            isBotDm: false,
+            isCrossDomain: true,
+            blockedDomain: crossDomainInfo.blockedDomain,
+          });
+          onNotify(
+            crossDomainInfo.blockedDomain
+              ? `Google Chat API blocca l’invio verso @${crossDomainInfo.blockedDomain} da Zeno: usa «Rispondi in Google Chat Web».`
+              : 'Google Chat API blocca l’invio verso domini esterni da Zeno: usa «Rispondi in Google Chat Web».',
+            'error'
+          );
+          return;
+        }
         setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
         onNotify(
           isDm
-            ? 'Google Chat ha negato l’invio: prova a cliccare «Riautorizza Google Chat» nel popup.'
+            ? 'Google Chat ha negato l’invio: prova «Rispondi in Google Chat Web» oppure «Riautorizza Google Chat».'
             : 'Invio negato in questo spazio: potrebbe essere di soli annunci oppure richiedere la riautorizzazione Chat.',
           'error'
         );
@@ -430,7 +494,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
       onNotify(rawMsg, 'error');
     },
-    [space.singleUserBotDm, isDm, onNotify]
+    [space.singleUserBotDm, isDm, onNotify, crossDomainInfo]
   );
 
   const handleSendMessageDirect = async () => {
@@ -531,6 +595,34 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     return st === 'online' || st === 'busy';
   }).length;
 
+  const displayTitle = useMemo(() => {
+    if (space.displayName) return space.displayName;
+    if (title && title !== 'Chat diretta' && title !== space.name) return title;
+    if (partnerEmail) {
+      const matched = contacts.find(
+        (c) => c.email && normalizeEmailKey(c.email) === normalizeEmailKey(partnerEmail)
+      );
+      if (matched?.name) return matched.name;
+    }
+    if (resolvedMemberTitle) return resolvedMemberTitle;
+    if (isDm) {
+      const cleanSelf = normalizeEmailKey(userEmail);
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i];
+        if (!msg.sender || msg.sender.type === 'BOT') continue;
+        const sId = msg.sender.name || '';
+        const sName = msg.sender.displayName?.trim() || '';
+        const isSelfSender =
+          (myChatUserId && sId === myChatUserId) ||
+          (cleanSelf && sId === `users/${cleanSelf}`) ||
+          (userName && sName && normalizePersonText(sName) === normalizePersonText(userName));
+        if (!isSelfSender && sName) return sName;
+      }
+    }
+    if (partnerEmail) return partnerEmail;
+    return title || (isDm ? 'Chat diretta' : 'Gruppo Google Chat');
+  }, [space.displayName, space.name, title, partnerEmail, contacts, resolvedMemberTitle, isDm, userEmail, messages, myChatUserId, userName]);
+
   const inExternal = Boolean(pipWindow && !pipWindow.closed);
 
   // Minimized floating dock bar (only when not inside external PiP window)
@@ -539,7 +631,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     return createPortal(
       <div
         role="region"
-        aria-label={`Chat ridotta: ${title}`}
+        aria-label={`Chat ridotta: ${displayTitle}`}
         className={`fixed z-[75] flex items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white shadow-2xl ${
           isMobile ? 'bottom-18 left-3 right-3' : 'bottom-4 right-4 w-[310px]'
         }`}
@@ -556,7 +648,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
         >
           {isDm ? (
             <UserAvatar
-              name={title}
+              name={displayTitle}
               email={partnerEmail}
               photoUrl={partnerPhotoUrl}
               contacts={contacts}
@@ -571,7 +663,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
             </div>
           )}
           <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-semibold text-white">{title}</p>
+            <p className="truncate text-xs font-semibold text-white">{displayTitle}</p>
             <p className="truncate text-[10px] text-slate-300">
               {unreadWhileMinimized > 0
                 ? `${unreadWhileMinimized} ${
@@ -624,7 +716,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     <div
       role="dialog"
       aria-modal="false"
-      aria-label={`Popup chat: ${title}`}
+      aria-label={`Popup chat: ${displayTitle}`}
       style={
         inExternal
           ? { width: '100%', height: '100%' }
@@ -682,7 +774,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
           )}
           {isDm ? (
             <UserAvatar
-              name={title}
+              name={displayTitle}
               email={partnerEmail}
               photoUrl={partnerPhotoUrl}
               contacts={contacts}
@@ -698,7 +790,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-xs font-semibold text-white">{title}</span>
+              <span className="truncate text-xs font-semibold text-white">{displayTitle}</span>
               {dmMeta && (
                 <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-slate-300">
                   <span
@@ -755,7 +847,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                   return;
                 }
                 const win = await openExternalMonitorWindow({
-                  title: `${title} — Zeno Chat`,
+                  title: `${displayTitle} — Zeno Chat`,
                   width: 480,
                   height: 640,
                   onError: (msg) => onNotify(msg, 'error'),
@@ -961,15 +1053,118 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
               <div className="min-w-0 space-y-1">
                 {sendError.isBotDm ? (
                   <p className="font-medium">{sendError.message}</p>
+                ) : sendError.isPermissionDenied && sendError.isCrossDomain ? (
+                  <>
+                    <p className="font-semibold">
+                      Invio bloccato verso dominio diverso
+                      {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}
+                    </p>
+                    <p className="leading-snug opacity-90">
+                      Google Chat consente lettura e chat interne{' '}
+                      {userEmail.includes('@') ? `@${userEmail.split('@')[1]}` : ''}, ma blocca l’invio API
+                      verso {sendError.blockedDomain ? `@${sendError.blockedDomain}` : 'domini esterni'} per
+                      criteri Google Workspace (riautorizzare non sblocca).
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <a
+                        href={getGoogleChatWebUrl(space.name)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0c5aa0]"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                        Rispondi in Google Chat Web
+                      </a>
+                      {draftMsg.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(draftMsg).then(() => {
+                              setCopiedDraft(true);
+                              window.setTimeout(() => setCopiedDraft(false), 2000);
+                              onNotify('Bozza copiata negli appunti.', 'success');
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                        >
+                          {copiedDraft ? (
+                            <Check className="h-2.5 w-2.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-2.5 w-2.5" />
+                          )}
+                          {copiedDraft ? 'Copiata' : 'Copia bozza'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSendError(null);
+                          void loadMessages(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        Aggiorna
+                      </button>
+                    </div>
+                    <p className="text-[10px] leading-snug opacity-90">
+                      Admin Workspace:{' '}
+                      <a
+                        href="https://admin.google.com/ac/owl/list?tab=configuredApps"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold underline"
+                      >
+                        Controlli API (Attendibile)
+                      </a>
+                      {' · '}
+                      <a
+                        href="https://admin.google.com/ac/apps/gmail/chat"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold underline"
+                      >
+                        Impostazioni Google Chat
+                      </a>
+                    </p>
+                  </>
                 ) : sendError.isPermissionDenied ? (
                   <>
                     <p className="font-semibold">Invio non consentito da Google Chat</p>
                     <p className="leading-snug opacity-90">
                       {isDm
-                        ? 'Consenso «Invia messaggi Google Chat» mancante oppure conversazione non valida.'
+                        ? 'Puoi rispondere da Google Chat Web oppure verificare il consenso dell’account.'
                         : 'Spazio di soli annunci, esterno oppure permessi Chat da riautorizzare.'}
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <a
+                        href={getGoogleChatWebUrl(space.name)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0c5aa0]"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                        Rispondi in Google Chat Web
+                      </a>
+                      {draftMsg.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(draftMsg).then(() => {
+                              setCopiedDraft(true);
+                              window.setTimeout(() => setCopiedDraft(false), 2000);
+                              onNotify('Bozza copiata negli appunti.', 'success');
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                        >
+                          {copiedDraft ? (
+                            <Check className="h-2.5 w-2.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-2.5 w-2.5" />
+                          )}
+                          {copiedDraft ? 'Copiata' : 'Copia bozza'}
+                        </button>
+                      )}
                       {onReauthorizeChat && (
                         <button
                           type="button"
@@ -977,7 +1172,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                             setSendError(null);
                             onReauthorizeChat();
                           }}
-                          className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0c5aa0]"
+                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
                         >
                           <RefreshCw className="h-2.5 w-2.5" />
                           Riautorizza Chat

@@ -8,7 +8,50 @@ const DESKTOP_NOTIF_PREF_KEY = 'zeno_desktop_notifications';
 const INAPP_ALERT_PREF_KEY = 'zeno_inapp_alerts';
 const SOUND_PREF_KEY = 'zeno_notification_sound_v1';
 const CHAT_SOUND_PREF_KEY = 'zeno_chat_notification_sound_v1';
+const CUSTOM_MAIL_SOUND_KEY = 'zeno_custom_sound_mail_v1';
+const CUSTOM_CHAT_SOUND_KEY = 'zeno_custom_sound_chat_v1';
 const BASE_TITLE = 'Zeno';
+
+export interface CustomNotificationSound {
+  name: string;
+  dataUrl: string;
+}
+
+export function getCustomNotificationSound(
+  channel: 'mail' | 'chat'
+): CustomNotificationSound | null {
+  try {
+    const key = channel === 'chat' ? CUSTOM_CHAT_SOUND_KEY : CUSTOM_MAIL_SOUND_KEY;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CustomNotificationSound>;
+    if (typeof parsed?.dataUrl === 'string' && parsed.dataUrl.startsWith('data:')) {
+      return {
+        name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'Suoneria personalizzata',
+        dataUrl: parsed.dataUrl,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCustomNotificationSound(
+  channel: 'mail' | 'chat',
+  sound: CustomNotificationSound | null
+): void {
+  try {
+    const key = channel === 'chat' ? CUSTOM_CHAT_SOUND_KEY : CUSTOM_MAIL_SOUND_KEY;
+    if (!sound) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(sound));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function isEmbeddedIframe(): boolean {
   try {
@@ -153,19 +196,34 @@ export async function requestDesktopNotificationPermission(): Promise<
   return result;
 }
 
-export function previewNotificationSound(soundId: NotificationSoundId): void {
-  playNotificationSoundPreset(soundId);
+export function previewNotificationSound(
+  soundId: NotificationSoundId,
+  channel: 'mail' | 'chat' = 'mail'
+): void {
+  const custom =
+    soundId === 'custom-file'
+      ? getCustomNotificationSound(channel) || getCustomNotificationSound('mail')
+      : null;
+  playNotificationSoundPreset(soundId, custom?.dataUrl);
 }
 
 export function playNotificationChime(channel: 'mail' | 'chat' | 'general' = 'general'): void {
   let target: NotificationSoundId = getNotificationSoundId();
+  let customUrl: string | undefined;
   if (channel === 'chat') {
     const chatPref = getChatNotificationSoundId();
     if (chatPref !== 'same') {
       target = chatPref;
+      if (target === 'custom-file') {
+        customUrl = getCustomNotificationSound('chat')?.dataUrl;
+      }
+    } else if (target === 'custom-file') {
+      customUrl = getCustomNotificationSound('mail')?.dataUrl;
     }
+  } else if (target === 'custom-file') {
+    customUrl = getCustomNotificationSound('mail')?.dataUrl;
   }
-  playNotificationSoundPreset(target);
+  playNotificationSoundPreset(target, customUrl);
 }
 
 export function sendDesktopNotification(

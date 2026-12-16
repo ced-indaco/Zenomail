@@ -19,7 +19,8 @@ export type NotificationSoundId =
   | 'aliens-radar'
   | 'tron-disc'
   | 'delorean-flux'
-  | 'bsg-dradis';
+  | 'bsg-dradis'
+  | 'custom-file';
 
 export interface NotificationSoundPreset {
   id: NotificationSoundId;
@@ -160,8 +161,82 @@ export const NOTIFICATION_SOUND_PRESETS: NotificationSoundPreset[] = [
 export function isValidNotificationSoundId(val: unknown): val is NotificationSoundId {
   return (
     typeof val === 'string' &&
-    NOTIFICATION_SOUND_PRESETS.some((item) => item.id === val)
+    (val === 'custom-file' || NOTIFICATION_SOUND_PRESETS.some((item) => item.id === val))
   );
+}
+
+export function getPresetAudioUrl(soundId: NotificationSoundId): string | null {
+  if (soundId === 'custom-file') return null;
+  if (!NOTIFICATION_SOUND_PRESETS.some((item) => item.id === soundId)) {
+    return '/sounds/zeno-chime.mp3';
+  }
+  return `/sounds/${soundId}.mp3`;
+}
+
+let activeAudioElement: HTMLAudioElement | null = null;
+
+export function stopActiveNotificationAudio(): void {
+  if (activeAudioElement) {
+    try {
+      activeAudioElement.pause();
+      activeAudioElement.currentTime = 0;
+    } catch {
+      // ignore pause errors
+    }
+    activeAudioElement = null;
+  }
+}
+
+export async function readAudioFileAsPlayableDataUrl(
+  file: File
+): Promise<{ name: string; dataUrl: string }> {
+  if (file.size > 2.5 * 1024 * 1024) {
+    throw new Error('Il file audio supera il limite di 2,5 MB.');
+  }
+  const lower = file.name.toLowerCase();
+  const isM4r = lower.endsWith('.m4r');
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Impossibile leggere il file audio selezionato.'));
+    reader.readAsDataURL(file);
+  });
+
+  // Normalize .m4r MIME header to audio/mp4 so desktop browsers play iPhone ringtones smoothly
+  const dataUrl = isM4r
+    ? rawDataUrl.replace(/^data:[^;]*;base64,/i, 'data:audio/mp4;base64,')
+    : rawDataUrl.startsWith('data:application/octet-stream;base64,') && lower.endsWith('.mp3')
+    ? rawDataUrl.replace(/^data:[^;]*;base64,/i, 'data:audio/mpeg;base64,')
+    : rawDataUrl;
+
+  if (!dataUrl.startsWith('data:audio/') && !dataUrl.startsWith('data:video/mp4')) {
+    throw new Error('Formato non supportato: carica un file .mp3, .m4r, .m4a, .wav o .ogg.');
+  }
+
+  // Verify browser can decode metadata
+  await new Promise<void>((resolve, reject) => {
+    const probe = new Audio();
+    let done = false;
+    const finish = (ok: boolean, msg?: string) => {
+      if (done) return;
+      done = true;
+      probe.src = '';
+      if (ok) resolve();
+      else reject(new Error(msg || 'Il browser non riesce a riprodurre questo file audio.'));
+    };
+    const timer = window.setTimeout(() => finish(true), 2500);
+    probe.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      finish(true);
+    };
+    probe.onerror = () => {
+      window.clearTimeout(timer);
+      finish(false, 'Il file .m4r/.mp3 non è leggibile dal browser (prova in formato .mp3).');
+    };
+    probe.src = dataUrl;
+  });
+
+  return { name: file.name, dataUrl };
 }
 
 let sharedAudioCtx: AudioContext | null = null;
@@ -238,7 +313,7 @@ function scheduleTone(
   osc.stop(tEnd + 0.02);
 }
 
-export function playNotificationSoundPreset(soundId: NotificationSoundId = 'zeno-chime'): void {
+function playSynthFallback(soundId: NotificationSoundId = 'zeno-chime'): void {
   try {
     const ctx = getAudioContext();
     if (!ctx) return;
@@ -774,4 +849,41 @@ export function playNotificationSoundPreset(soundId: NotificationSoundId = 'zeno
   } catch {
     // ignore Web Audio restrictions
   }
+}
+
+export function playNotificationSoundPreset(
+  soundId: NotificationSoundId = 'zeno-chime',
+  customDataUrl?: string | null
+): void {
+  const src =
+    soundId === 'custom-file'
+      ? customDataUrl || '/sounds/zeno-chime.mp3'
+      : getPresetAudioUrl(soundId) || '/sounds/zeno-chime.mp3';
+
+  if (typeof Audio !== 'undefined') {
+    try {
+      stopActiveNotificationAudio();
+      const audio = new Audio(src);
+      audio.volume = 0.85;
+      activeAudioElement = audio;
+      audio.onended = () => {
+        if (activeAudioElement === audio) {
+          activeAudioElement = null;
+        }
+      };
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch(() => {
+          if (activeAudioElement === audio) {
+            activeAudioElement = null;
+          }
+          playSynthFallback(soundId);
+        });
+      }
+      return;
+    } catch {
+      // fall through to Web Audio synth fallback
+    }
+  }
+  playSynthFallback(soundId);
 }

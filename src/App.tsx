@@ -4605,7 +4605,14 @@ export default function App() {
               }
               setActiveModule('chat');
               if (popup.spaceName) {
-                setOpenChatRequest({ spaceName: popup.spaceName, nonce: Date.now() });
+                const nameHint =
+                  popup.spaceTitle ||
+                  (popup.senderLabel &&
+                  popup.senderLabel !== 'Nuova conversazione Google Chat' &&
+                  popup.senderLabel !== 'Collega Google Chat'
+                    ? popup.senderLabel
+                    : undefined);
+                setOpenChatRequest({ spaceName: popup.spaceName, name: nameHint, nonce: Date.now() });
               }
             };
 
