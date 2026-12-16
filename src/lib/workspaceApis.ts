@@ -1431,6 +1431,7 @@ export interface ChatSpace {
   spaceType?: string;
   singleUserBotDm?: boolean;
   spaceThreadingState?: string;
+  externalUserAllowed?: boolean;
   lastActiveTime?: string;
   resolvedDisplayName?: string;
   partnerEmail?: string;
@@ -1530,8 +1531,9 @@ export async function listChatMembers(
     for (let page = 0; page < 4; page++) {
       const qs = new URLSearchParams({ pageSize: '100' });
       if (pageToken) qs.set('pageToken', pageToken);
+      const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
       const res = await fetch(
-        `https://chat.googleapis.com/v1/${spaceName}/members?${qs.toString()}`,
+        `https://chat.googleapis.com/v1/${cleanSpaceName}/members?${qs.toString()}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         }
@@ -1699,9 +1701,10 @@ export async function listChatMessages(
   spaceName: string,
   pageSize = 60
 ): Promise<ChatMessage[]> {
+  const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
   for (let attempt = 0; attempt <= 2; attempt++) {
     const res = await fetch(
-      `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=${pageSize}&orderBy=createTime desc`,
+      `https://chat.googleapis.com/v1/${cleanSpaceName}/messages?pageSize=${pageSize}&orderBy=createTime desc`,
       {
         headers: { Authorization: `Bearer ${token}` },
       }
@@ -1743,8 +1746,9 @@ export async function uploadChatAttachment(
     type: `multipart/related; boundary=${boundary}`,
   });
 
+  const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
   const res = await fetch(
-    `https://chat.googleapis.com/upload/v1/${spaceName}/attachments:upload?uploadType=multipart`,
+    `https://chat.googleapis.com/upload/v1/${cleanSpaceName}/attachments:upload?uploadType=multipart`,
     {
       method: 'POST',
       headers: {
@@ -1795,6 +1799,7 @@ export async function sendChatMessage(
   text: string,
   attachments?: UploadedChatAttachment[]
 ): Promise<ChatMessage> {
+  const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
   const payload: Record<string, unknown> = {};
   if (text.trim()) {
     payload.text = text;
@@ -1802,7 +1807,7 @@ export async function sendChatMessage(
   if (attachments && attachments.length > 0) {
     payload.attachment = attachments;
   }
-  const res = await fetch(`https://chat.googleapis.com/v1/${spaceName}/messages`, {
+  const res = await fetch(`https://chat.googleapis.com/v1/${cleanSpaceName}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

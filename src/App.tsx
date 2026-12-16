@@ -1205,7 +1205,8 @@ export default function App() {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     try {
       const spaces = await listChatSpaces(token);
-      const topSpaces = [...spaces]
+      const topSpaces = spaces
+        .filter((sp) => !sp.singleUserBotDm)
         .sort((a, b) => (b.lastActiveTime || '').localeCompare(a.lastActiveTime || ''))
         .slice(0, 12);
 
@@ -2076,7 +2077,7 @@ export default function App() {
     setSavedAccounts(removeSavedAccount(emailToRemove));
   };
 
-  const handleRefreshGoogleSession = async () => {
+  const handleRefreshGoogleSession = useCallback(async () => {
     setRefreshingSession(true);
     try {
       const result = await refreshAccessToken(user?.email || undefined);
@@ -2098,7 +2099,76 @@ export default function App() {
     } finally {
       setRefreshingSession(false);
     }
-  };
+  }, [user?.email, notify]);
+
+  const handleReauthorizeChat = useCallback(async () => {
+    try {
+      const result = await refreshAccessToken(userEmailRef.current || undefined, {
+        promptConsent: true,
+      });
+      if (result) {
+        lastActivityAtRef.current = Date.now();
+        setUser(result.user);
+        setToken(result.accessToken);
+        setSessionRefreshNeeded(false);
+        chatUnavailableRef.current = false;
+        setRefreshTrigger((n) => n + 1);
+        notify('Permessi Google Chat aggiornati. Riprova a inviare il messaggio.', 'success');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Impossibile aggiornare i permessi Google Chat.',
+        'error'
+      );
+    }
+  }, [notify]);
+
+  const handleChatSpaceRead = useCallback((spaceName: string) => {
+    activeChatSpaceRef.current = spaceName;
+    setChatUnreadBySpace((prev) => {
+      if (!prev[spaceName]) return prev;
+      const next = { ...prev };
+      delete next[spaceName];
+      return next;
+    });
+  }, []);
+
+  const handleChatIncomingMessage = useCallback(
+    (sender: string, text: string, spaceName: string) => {
+      const isViewingSpace =
+        activeModuleRef.current === 'chat' && activeChatSpaceRef.current === spaceName;
+      if (!isViewingSpace) {
+        setChatUnreadBySpace((prev) => ({
+          ...prev,
+          [spaceName]: (prev[spaceName] || 0) + 1,
+        }));
+        triggerChatAlert(sender, text, undefined, { spaceName });
+      }
+    },
+    [triggerChatAlert]
+  );
+
+  const handleClearOpenChatRequest = useCallback(() => {
+    setOpenChatRequest(null);
+  }, []);
+
+  const handleDetachChatFromView = useCallback((target: DetachedChatTarget) => {
+    setDetachedChat(target);
+    setDetachedChatMinimized(false);
+    setDetachedChatUnread(0);
+    setChatUnreadBySpace((prev) => {
+      if (!prev[target.space.name]) return prev;
+      const next = { ...prev };
+      delete next[target.space.name];
+      return next;
+    });
+  }, []);
 
   const handleLogout = async () => {
     setProfileMenuOpen(false);
@@ -3758,44 +3828,17 @@ export default function App() {
               userName={userName}
               selfPhotoUrl={user?.photoURL || null}
               unreadBySpace={chatUnreadBySpace}
-              onSpaceRead={(spaceName) => {
-                activeChatSpaceRef.current = spaceName;
-                setChatUnreadBySpace((prev) => {
-                  if (!prev[spaceName]) return prev;
-                  const next = { ...prev };
-                  delete next[spaceName];
-                  return next;
-                });
-              }}
+              onSpaceRead={handleChatSpaceRead}
               sidebarWidthPx={preferences.paneWidths.chatSidebarWidthPx}
               onChangeSidebarWidthPx={(px) => updatePaneWidths({ chatSidebarWidthPx: px })}
-              onIncomingMessage={(sender, text, spaceName) => {
-                const isViewingSpace =
-                  activeModuleRef.current === 'chat' && activeChatSpaceRef.current === spaceName;
-                if (!isViewingSpace) {
-                  setChatUnreadBySpace((prev) => ({
-                    ...prev,
-                    [spaceName]: (prev[spaceName] || 0) + 1,
-                  }));
-                  triggerChatAlert(sender, text, undefined, { spaceName });
-                }
-              }}
+              onIncomingMessage={handleChatIncomingMessage}
               presenceByEmail={presenceByEmail}
               onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
               openChatRequest={openChatRequest}
-              onClearOpenChatRequest={() => setOpenChatRequest(null)}
-              onDetachChat={(target) => {
-                setDetachedChat(target);
-                setDetachedChatMinimized(false);
-                setDetachedChatUnread(0);
-                setChatUnreadBySpace((prev) => {
-                  if (!prev[target.space.name]) return prev;
-                  const next = { ...prev };
-                  delete next[target.space.name];
-                  return next;
-                });
-              }}
+              onClearOpenChatRequest={handleClearOpenChatRequest}
+              onDetachChat={handleDetachChatFromView}
               detachedSpaceName={detachedChat?.space.name || null}
+              onReauthorizeChat={handleReauthorizeChat}
               onAuthExpired={handleAuthExpired}
               onNotify={notify}
             />
@@ -4697,6 +4740,7 @@ export default function App() {
             setOpenChatRequest({ spaceName: sp.name, nonce: Date.now() });
           }}
           onDiscoverPresenceEmails={handleDiscoverPresenceEmails}
+          onReauthorizeChat={handleReauthorizeChat}
           onAuthExpired={handleAuthExpired}
           onNotify={notify}
           onClose={() => {

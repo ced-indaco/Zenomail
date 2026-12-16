@@ -133,18 +133,20 @@ export function removeSavedAccount(emailToRemove: string): SavedWorkspaceAccount
 function buildGoogleProvider(options?: {
   loginHint?: string;
   forceSelectAccount?: boolean;
+  promptConsent?: boolean;
 }): GoogleAuthProvider {
   const authProvider = new GoogleAuthProvider();
   SCOPES.forEach((scope) => authProvider.addScope(scope));
+  const params: Record<string, string> = {};
   if (options?.loginHint?.trim() && !options?.forceSelectAccount) {
-    authProvider.setCustomParameters({
-      login_hint: options.loginHint.trim(),
-    });
-  } else {
-    authProvider.setCustomParameters({
-      prompt: 'select_account',
-    });
+    params.login_hint = options.loginHint.trim();
   }
+  if (options?.promptConsent) {
+    params.prompt = 'consent';
+  } else if (!params.login_hint || options?.forceSelectAccount) {
+    params.prompt = 'select_account';
+  }
+  authProvider.setCustomParameters(params);
   return authProvider;
 }
 
@@ -195,11 +197,15 @@ export const googleSignIn = async (options?: {
 };
 
 export const refreshAccessToken = async (
-  emailHint?: string
+  emailHint?: string,
+  options?: { promptConsent?: boolean }
 ): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    const refreshProvider = buildGoogleProvider({ loginHint: emailHint });
+    const refreshProvider = buildGoogleProvider({
+      loginHint: emailHint,
+      promptConsent: options?.promptConsent,
+    });
     const result = await signInWithPopup(auth, refreshProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {

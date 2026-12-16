@@ -4,7 +4,6 @@ import {
   AlertCircle,
   ArrowUpRight,
   ChevronUp,
-  ExternalLink,
   GripHorizontal,
   Hash,
   Image as ImageIcon,
@@ -61,6 +60,7 @@ interface DetachedChatPopupProps {
   onIncomingMessage?: (sender: string, text: string, spaceName: string) => void;
   onOpenInFullChat?: (space: ChatSpace) => void;
   onDiscoverPresenceEmails?: (emails: string[]) => void;
+  onReauthorizeChat?: () => void;
   onAuthExpired: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onClose: () => void;
@@ -85,6 +85,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
   onIncomingMessage,
   onOpenInFullChat,
   onDiscoverPresenceEmails,
+  onReauthorizeChat,
   onAuthExpired,
   onNotify,
   onClose,
@@ -142,6 +143,10 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
   contactsRef.current = contacts;
   const myChatUserIdRef = useRef<string>(myChatUserId);
   myChatUserIdRef.current = myChatUserId;
+  const onIncomingMessageRef = useRef(onIncomingMessage);
+  onIncomingMessageRef.current = onIncomingMessage;
+  const onClearUnreadRef = useRef(onClearUnread);
+  onClearUnreadRef.current = onClearUnread;
 
   const focusComposer = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -287,7 +292,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
               (myId && newest.sender?.name === myId) ||
               (userName && newest.sender?.displayName?.toLowerCase() === userName.toLowerCase());
             if (!isSelf) {
-              onIncomingMessage?.(
+              onIncomingMessageRef.current?.(
                 newest.sender?.displayName || title || 'Collega Google Chat',
                 newest.text || newest.formattedText || 'Nuovo allegato/messaggio',
                 space.name
@@ -297,7 +302,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
           return list;
         });
         if (!minimized || (pipRef.current && !pipRef.current.closed)) {
-          onClearUnread();
+          onClearUnreadRef.current();
         }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
@@ -309,7 +314,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
         if (!silent) setLoadingMsgs(false);
       }
     },
-    [token, space.name, title, userName, minimized, onIncomingMessage, onClearUnread, onAuthExpired, onNotify]
+    [token, space.name, title, userName, minimized, onAuthExpired, onNotify]
   );
 
   useEffect(() => {
@@ -403,6 +408,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       const isPermDenied =
         rawMsg.toLowerCase().includes('permission denied') ||
         rawMsg.toLowerCase().includes('permission_denied') ||
+        rawMsg.toLowerCase().includes('insufficient') ||
         rawMsg.includes('(403)');
       if (isPermDenied && space.singleUserBotDm) {
         const botMsg =
@@ -414,7 +420,9 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       if (isPermDenied) {
         setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
         onNotify(
-          `${rawMsg} — Attiva la Visibilità per il dominio in Google Cloud Console > Google Chat API > Configurazione.`,
+          isDm
+            ? 'Google Chat ha negato l’invio: prova a cliccare «Riautorizza Google Chat» nel popup.'
+            : 'Invio negato in questo spazio: potrebbe essere di soli annunci oppure richiedere la riautorizzazione Chat.',
           'error'
         );
         return;
@@ -422,7 +430,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
       onNotify(rawMsg, 'error');
     },
-    [space.singleUserBotDm, onNotify]
+    [space.singleUserBotDm, isDm, onNotify]
   );
 
   const handleSendMessageDirect = async () => {
@@ -939,28 +947,53 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
 
       {/* Composer */}
       <div className="relative shrink-0 border-t border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900">
+        {space.singleUserBotDm ? (
+          <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span>Chat automatica di un’app/bot (sola lettura).</span>
+          </div>
+        ) : (
+          <>
         {sendError && (
           <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
             <div className="flex min-w-0 items-start gap-1.5">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-              <div className="min-w-0 space-y-0.5">
+              <div className="min-w-0 space-y-1">
                 {sendError.isBotDm ? (
                   <p className="font-medium">{sendError.message}</p>
                 ) : sendError.isPermissionDenied ? (
                   <>
-                    <p className="font-semibold">Invio negato da Google Chat (403)</p>
+                    <p className="font-semibold">Invio non consentito da Google Chat</p>
                     <p className="leading-snug opacity-90">
-                      Verifica la <strong>Visibilità</strong> in Google Cloud Console (Google Chat API → Configurazione) o i permessi nello spazio.
+                      {isDm
+                        ? 'Consenso «Invia messaggi Google Chat» mancante oppure conversazione non valida.'
+                        : 'Spazio di soli annunci, esterno oppure permessi Chat da riautorizzare.'}
                     </p>
-                    <a
-                      href="https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=gen-lang-client-0648672829"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-[#0F6CBD] underline dark:text-[#479EF5]"
-                    >
-                      Apri Google Chat API
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {onReauthorizeChat && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSendError(null);
+                            onReauthorizeChat();
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0c5aa0]"
+                        >
+                          <RefreshCw className="h-2.5 w-2.5" />
+                          Riautorizza Chat
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSendError(null);
+                          void loadMessages(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-950 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        Aggiorna
+                      </button>
+                    </div>
                   </>
                 ) : (
                   <p>{sendError.message}</p>
@@ -1187,6 +1220,8 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
             )}
           </button>
         </form>
+          </>
+        )}
       </div>
     </div>
   );
