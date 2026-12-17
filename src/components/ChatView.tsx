@@ -150,6 +150,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     isBotDm?: boolean;
     isCrossDomain?: boolean;
     blockedDomain?: string;
+    isInvitedPending?: boolean;
   } | null>(null);
   const [copiedDraft, setCopiedDraft] = useState(false);
 
@@ -763,6 +764,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             userId: uId || undefined,
             email: knownEmail,
             role: m.role,
+            state: m.state,
           };
         });
 
@@ -806,6 +808,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             email,
             userId: pm.userId,
             role: pm.role,
+            state: pm.state,
           };
         });
 
@@ -1406,34 +1409,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
       if (isPermDenied) {
         const { isCrossDomain, blockedDomain } = getSpaceCrossDomainInfo(space);
-        if (isCrossDomain) {
-          setSendError({
-            message: rawMsg,
-            isPermissionDenied: true,
-            isBotDm: false,
-            isCrossDomain: true,
-            blockedDomain,
+        setSendError({
+          message: rawMsg,
+          isPermissionDenied: true,
+          isBotDm: false,
+          isCrossDomain,
+          blockedDomain,
+        });
+
+        // Probe space memberships with showInvited=true to detect unaccepted invitations
+        const spaceName = space.name;
+        const myId = myChatUserIdsRef.current[spaceName];
+        void listChatMembers(token, spaceName)
+          .then((members) => {
+            const hasInvited = members.some(
+              (m) =>
+                m.state === 'INVITED' &&
+                m.member?.type !== 'BOT' &&
+                (!myId || m.member?.name !== myId)
+            );
+            if (hasInvited && activeSpaceRef.current?.name === spaceName) {
+              setSendError((prev) =>
+                prev ? { ...prev, isInvitedPending: true } : prev
+              );
+            }
+          })
+          .catch(() => {
+            // non-blocking diagnostic check
           });
+
+        if (isCrossDomain) {
           onNotify(
             blockedDomain
-              ? `Google Chat API blocca l’invio verso @${blockedDomain} da Zeno: usa «Rispondi in Google Chat Web».`
-              : 'Google Chat API blocca l’invio verso domini esterni da Zeno: usa «Rispondi in Google Chat Web».',
+              ? `Prima chat con @${blockedDomain} da accettare su Google Chat / Gmail Web (oppure limite dominio).`
+              : 'Richiesta chat tra domini da accettare su Google Chat / Gmail Web (oppure limite Workspace).',
             'error'
           );
           return;
         }
         const permMsg =
           space.spaceType !== 'DIRECT_MESSAGE'
-            ? 'Invio negato in questo spazio: potrebbe essere uno spazio di soli annunci, esterno oppure richiedere il consenso Google Chat.'
-            : 'Google Chat ha negato l’invio in questa chat: prova «Rispondi in Google Chat Web» oppure «Riautorizza Google Chat».';
-        setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
+            ? 'Invio negato in questo spazio: potrebbe avere un invito in attesa, essere di soli annunci oppure richiedere consenso.'
+            : 'Google Chat ha negato l’invio: verifica se c’è una richiesta chat da accettare su Google Chat Web.';
         onNotify(permMsg, 'error');
         return;
       }
       setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
       onNotify(rawMsg, 'error');
     },
-    [onNotify, getSpaceCrossDomainInfo]
+    [token, onNotify, getSpaceCrossDomainInfo]
   );
 
   const handleSendMessageDirect = async () => {
@@ -1558,6 +1582,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2">
+            {!configError && (
+              <a
+                href="https://chat.google.com/"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Apri Google Chat Web per vedere o accettare richieste chat da altri domini"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                {!isMobile && <span>Richieste Chat</span>}
+              </a>
+            )}
             {!configError && (
               <button
                 type="button"
@@ -2411,18 +2447,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <div className="min-w-0 space-y-1.5">
                         {sendError.isBotDm ? (
                           <p className="font-medium">{sendError.message}</p>
-                        ) : sendError.isPermissionDenied && sendError.isCrossDomain ? (
+                        ) : sendError.isPermissionDenied && (sendError.isCrossDomain || sendError.isInvitedPending) ? (
                           <>
                             <p className="font-semibold">
-                              Invio bloccato verso dominio diverso
+                              {sendError.isInvitedPending
+                                ? 'Richiesta chat in attesa di accettazione'
+                                : 'Prima chat tra domini o richiesta da accettare'}
                               {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}
                             </p>
                             <p className="text-[11px] leading-relaxed opacity-90">
-                              Google Chat ti permette di leggere questa chat e di scrivere ai colleghi{' '}
-                              {userEmail.includes('@') ? `@${userEmail.split('@')[1]}` : 'del tuo dominio'}, ma blocca
-                              l’invio tramite API verso{' '}
-                              {sendError.blockedDomain ? `@${sendError.blockedDomain}` : 'un dominio diverso'}{' '}
-                              per criteri Google Workspace (riautorizzare il login non sblocca questo limite).
+                              Quando avvii per la prima volta una chat con un dominio diverso
+                              {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}, Google Chat
+                              mostra una richiesta di accettazione in Gmail / Google Chat Web (le API Google
+                              non permettono ad app esterne come Zeno di accettarla al posto dell’utente). Una
+                              volta accettata lì, la chat su Zeno si sblocca subito.
                             </p>
                             <div className="flex flex-wrap items-center gap-2 pt-0.5">
                               <a
@@ -2432,7 +2470,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 className="inline-flex items-center gap-1 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0]"
                               >
                                 <ExternalLink className="h-3 w-3" />
-                                Rispondi in Google Chat Web
+                                Apri Google Chat Web per accettare / rispondere
                               </a>
                               {draftMsg.trim() && (
                                 <button
@@ -2467,13 +2505,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               </button>
                             </div>
                             <div className="mt-1 rounded-lg border border-amber-200/80 bg-white/70 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-900 dark:border-amber-800/60 dark:bg-slate-900/60 dark:text-amber-200/90">
-                              <span className="font-semibold">Per abilitare da Zeno (Admin Workspace):</span> verifica
-                              che l’app OAuth{' '}
-                              <code className="select-all rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[10px] dark:bg-amber-950">
-                                307450726945-gacfr1nqd36tvpbiqh9qfpdic0sibk2m.apps.googleusercontent.com
-                              </code>{' '}
-                              sia <strong>Attendibile</strong> su tutte le unità organizzative e che la chat esterna
-                              sia consentita:{' '}
+                              <span className="font-semibold">Admin Workspace:</span> per ridurre le richieste
+                              manuali, in{' '}
+                              <a
+                                href="https://admin.google.com/ac/apps/gmail/chat"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
+                              >
+                                Impostazioni Google Chat &gt; Inviti chat
+                              </a>{' '}
+                              puoi attivare l’accettazione automatica e in{' '}
                               <a
                                 href="https://admin.google.com/ac/owl/list?tab=configuredApps"
                                 target="_blank"
@@ -2481,16 +2523,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
                               >
                                 Controlli API
-                              </a>
-                              {' · '}
-                              <a
-                                href="https://admin.google.com/ac/apps/gmail/chat"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
-                              >
-                                Impostazioni Google Chat
-                              </a>
+                              </a>{' '}
+                              mantenere Zeno come <strong>Attendibile</strong>.
                             </div>
                           </>
                         ) : sendError.isPermissionDenied ? (
@@ -2500,8 +2534,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             </p>
                             <p className="text-[11px] leading-relaxed opacity-90">
                               {activeSpace.spaceType !== 'DIRECT_MESSAGE'
-                                ? 'Questo spazio potrebbe consentire i messaggi solo ai gestori (spazio annunci), appartenere a un dominio esterno oppure mancare il consenso di invio Chat su questo account.'
-                                : 'Google Chat ha rifiutato la risposta in questa chat: puoi rispondere direttamente su Google Chat Web oppure verificare il consenso dell’account.'}
+                                ? 'Questo spazio potrebbe avere un invito ancora da accettare, consentire i messaggi solo ai gestori oppure mancare il consenso Chat su questo account.'
+                                : 'Se è la prima chat con questo contatto, accetta la richiesta in Gmail / Google Chat Web; altrimenti puoi rispondere da lì o verificare il consenso.'}
                             </p>
                             <div className="flex flex-wrap items-center gap-2 pt-0.5">
                               <a
@@ -2905,6 +2939,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               {isManager && (
                                 <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                                   · Gestore
+                                </span>
+                              )}
+                              {member.state === 'INVITED' && (
+                                <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                  · Invitato (in attesa)
                                 </span>
                               )}
                             </div>

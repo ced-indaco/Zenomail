@@ -109,6 +109,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     isBotDm?: boolean;
     isCrossDomain?: boolean;
     blockedDomain?: string;
+    isInvitedPending?: boolean;
   } | null>(null);
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -466,27 +467,45 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
         return;
       }
       if (isPermDenied) {
-        if (crossDomainInfo.isCrossDomain) {
-          setSendError({
-            message: rawMsg,
-            isPermissionDenied: true,
-            isBotDm: false,
-            isCrossDomain: true,
-            blockedDomain: crossDomainInfo.blockedDomain,
+        setSendError({
+          message: rawMsg,
+          isPermissionDenied: true,
+          isBotDm: false,
+          isCrossDomain: crossDomainInfo.isCrossDomain,
+          blockedDomain: crossDomainInfo.blockedDomain,
+        });
+
+        const spaceName = space.name;
+        const myId = myChatUserIdRef.current;
+        void listChatMembers(token, spaceName)
+          .then((members) => {
+            const hasInvited = members.some(
+              (m) =>
+                m.state === 'INVITED' &&
+                m.member?.type !== 'BOT' &&
+                (!myId || m.member?.name !== myId)
+            );
+            if (hasInvited) {
+              setSendError((prev) => (prev ? { ...prev, isInvitedPending: true } : prev));
+            }
+          })
+          .catch(() => {
+            // non-blocking diagnostic check
           });
+
+        if (crossDomainInfo.isCrossDomain) {
           onNotify(
             crossDomainInfo.blockedDomain
-              ? `Google Chat API blocca l’invio verso @${crossDomainInfo.blockedDomain} da Zeno: usa «Rispondi in Google Chat Web».`
-              : 'Google Chat API blocca l’invio verso domini esterni da Zeno: usa «Rispondi in Google Chat Web».',
+              ? `Prima chat con @${crossDomainInfo.blockedDomain} da accettare su Google Chat / Gmail Web.`
+              : 'Richiesta chat tra domini da accettare su Google Chat / Gmail Web.',
             'error'
           );
           return;
         }
-        setSendError({ message: rawMsg, isPermissionDenied: true, isBotDm: false });
         onNotify(
           isDm
-            ? 'Google Chat ha negato l’invio: prova «Rispondi in Google Chat Web» oppure «Riautorizza Google Chat».'
-            : 'Invio negato in questo spazio: potrebbe essere di soli annunci oppure richiedere la riautorizzazione Chat.',
+            ? 'Invio negato: verifica se c’è una richiesta chat da accettare su Google Chat Web.'
+            : 'Invio negato in questo spazio: potrebbe avere un invito in attesa o essere di soli annunci.',
           'error'
         );
         return;
@@ -494,7 +513,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
       setSendError({ message: rawMsg, isPermissionDenied: false, isBotDm: false });
       onNotify(rawMsg, 'error');
     },
-    [space.singleUserBotDm, isDm, onNotify, crossDomainInfo]
+    [token, space.name, space.singleUserBotDm, isDm, onNotify, crossDomainInfo]
   );
 
   const handleSendMessageDirect = async () => {
@@ -1053,17 +1072,19 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
               <div className="min-w-0 space-y-1">
                 {sendError.isBotDm ? (
                   <p className="font-medium">{sendError.message}</p>
-                ) : sendError.isPermissionDenied && sendError.isCrossDomain ? (
+                ) : sendError.isPermissionDenied && (sendError.isCrossDomain || sendError.isInvitedPending) ? (
                   <>
                     <p className="font-semibold">
-                      Invio bloccato verso dominio diverso
+                      {sendError.isInvitedPending
+                        ? 'Richiesta chat in attesa di accettazione'
+                        : 'Prima chat tra domini o richiesta da accettare'}
                       {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}
                     </p>
                     <p className="leading-snug opacity-90">
-                      Google Chat consente lettura e chat interne{' '}
-                      {userEmail.includes('@') ? `@${userEmail.split('@')[1]}` : ''}, ma blocca l’invio API
-                      verso {sendError.blockedDomain ? `@${sendError.blockedDomain}` : 'domini esterni'} per
-                      criteri Google Workspace (riautorizzare non sblocca).
+                      Per la prima chat con un altro dominio
+                      {sendError.blockedDomain ? ` (@${sendError.blockedDomain})` : ''}, occorre accettare la
+                      richiesta una volta in Gmail / Google Chat Web (le API non consentono l’accettazione da
+                      app esterne).
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                       <a
@@ -1073,7 +1094,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                         className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0c5aa0]"
                       >
                         <ExternalLink className="h-2.5 w-2.5" />
-                        Rispondi in Google Chat Web
+                        Apri Chat Web per accettare / rispondere
                       </a>
                       {draftMsg.trim() && (
                         <button
@@ -1109,21 +1130,21 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                     <p className="text-[10px] leading-snug opacity-90">
                       Admin Workspace:{' '}
                       <a
-                        href="https://admin.google.com/ac/owl/list?tab=configuredApps"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-semibold underline"
-                      >
-                        Controlli API (Attendibile)
-                      </a>
-                      {' · '}
-                      <a
                         href="https://admin.google.com/ac/apps/gmail/chat"
                         target="_blank"
                         rel="noopener noreferrer"
                         className="font-semibold underline"
                       >
-                        Impostazioni Google Chat
+                        Impostazioni Chat (Inviti chat)
+                      </a>
+                      {' · '}
+                      <a
+                        href="https://admin.google.com/ac/owl/list?tab=configuredApps"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold underline"
+                      >
+                        Controlli API
                       </a>
                     </p>
                   </>
@@ -1132,8 +1153,8 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                     <p className="font-semibold">Invio non consentito da Google Chat</p>
                     <p className="leading-snug opacity-90">
                       {isDm
-                        ? 'Puoi rispondere da Google Chat Web oppure verificare il consenso dell’account.'
-                        : 'Spazio di soli annunci, esterno oppure permessi Chat da riautorizzare.'}
+                        ? 'Se è la prima chat con questo contatto, accetta la richiesta su Google Chat Web; altrimenti verifica il consenso dell’account.'
+                        : 'Spazio con invito in attesa, di soli annunci oppure permessi Chat da riautorizzare.'}
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                       <a

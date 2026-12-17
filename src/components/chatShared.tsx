@@ -35,6 +35,7 @@ export interface GroupSpaceMemberItem {
   email?: string;
   userId?: string;
   role?: string;
+  state?: string;
 }
 
 export const PRESENCE_SORT_RANK: Record<ZenoPresenceStatus, number> = {

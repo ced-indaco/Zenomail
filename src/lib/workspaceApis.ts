@@ -1440,6 +1440,7 @@ export interface ChatSpace {
 export interface ChatMembership {
   name: string;
   role?: string;
+  state?: 'MEMBERSHIP_STATE_UNSPECIFIED' | 'JOINED' | 'INVITED' | 'NOT_A_MEMBER';
   member?: {
     name?: string;
     displayName?: string;
@@ -1529,7 +1530,7 @@ export async function listChatMembers(
     const all: ChatMembership[] = [];
     let pageToken = '';
     for (let page = 0; page < 4; page++) {
-      const qs = new URLSearchParams({ pageSize: '100' });
+      const qs = new URLSearchParams({ pageSize: '100', showInvited: 'true' });
       if (pageToken) qs.set('pageToken', pageToken);
       const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
       const res = await fetch(
