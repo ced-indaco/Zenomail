@@ -1464,6 +1464,37 @@ export interface ChatAttachmentMeta {
   source?: string;
 }
 
+export class ChatReactionScopeError extends Error {
+  constructor(message = 'Permesso Google Chat Reazioni non ancora autorizzato.') {
+    super(message);
+    this.name = 'ChatReactionScopeError';
+  }
+}
+
+export interface ChatEmoji {
+  unicode?: string;
+  customEmoji?: {
+    uid?: string;
+    name?: string;
+    emojiName?: string;
+  };
+}
+
+export interface ChatEmojiReactionSummary {
+  emoji?: ChatEmoji;
+  reactionCount?: number;
+}
+
+export interface ChatReaction {
+  name: string;
+  user?: {
+    name?: string;
+    displayName?: string;
+    type?: string;
+  };
+  emoji?: ChatEmoji;
+}
+
 export interface ChatMessage {
   name: string;
   text?: string;
@@ -1475,6 +1506,7 @@ export interface ChatMessage {
     type?: string;
   };
   attachment?: ChatAttachmentMeta[];
+  emojiReactionSummaries?: ChatEmojiReactionSummary[];
 }
 
 export interface UploadedChatAttachment {
@@ -1833,6 +1865,96 @@ export async function sendChatMessage(
     handleChatHttpError(res.status, await res.text());
   }
   return (await res.json()) as ChatMessage;
+}
+
+function isReactionScopeError(status: number, errBodyText: string): boolean {
+  if (status !== 403) return false;
+  const lower = errBodyText.toLowerCase();
+  return (
+    lower.includes('insufficient') ||
+    lower.includes('scope') ||
+    lower.includes('access_token_scope_insufficient') ||
+    lower.includes('request had insufficient authentication scopes')
+  );
+}
+
+export async function listChatMessageReactions(
+  token: string,
+  messageName: string
+): Promise<ChatReaction[]> {
+  const cleanMessageName = messageName.trim().replace(/^\/+/, '');
+  if (!cleanMessageName) return [];
+  const res = await fetch(
+    `https://chat.googleapis.com/v1/${cleanMessageName}/reactions?pageSize=100`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    const errText = await res.text();
+    if (isReactionScopeError(res.status, errText)) {
+      throw new ChatReactionScopeError(
+        'Autorizza il permesso Google Chat Reazioni cliccando su «Riautorizza Google Chat».'
+      );
+    }
+    handleChatHttpError(res.status, errText);
+  }
+  const data = (await res.json()) as { reactions?: ChatReaction[] };
+  return data.reactions || [];
+}
+
+export async function createChatReaction(
+  token: string,
+  messageName: string,
+  unicodeEmoji: string
+): Promise<ChatReaction> {
+  const cleanMessageName = messageName.trim().replace(/^\/+/, '');
+  const res = await fetch(`https://chat.googleapis.com/v1/${cleanMessageName}/reactions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      emoji: { unicode: unicodeEmoji },
+    }),
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    const errText = await res.text();
+    if (isReactionScopeError(res.status, errText)) {
+      throw new ChatReactionScopeError(
+        'Per aggiungere reazioni emoji devi cliccare su «Riautorizza Google Chat» e confermare il nuovo permesso.'
+      );
+    }
+    handleChatHttpError(res.status, errText);
+  }
+  return (await res.json()) as ChatReaction;
+}
+
+export async function deleteChatReaction(
+  token: string,
+  reactionName: string
+): Promise<void> {
+  const cleanReactionName = reactionName.trim().replace(/^\/+/, '');
+  if (!cleanReactionName) return;
+  const res = await fetch(`https://chat.googleapis.com/v1/${cleanReactionName}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    const errText = await res.text();
+    if (isReactionScopeError(res.status, errText)) {
+      throw new ChatReactionScopeError(
+        'Per rimuovere reazioni emoji devi cliccare su «Riautorizza Google Chat» e confermare il nuovo permesso.'
+      );
+    }
+    handleChatHttpError(res.status, errText);
+  }
 }
 
 // ==========================================

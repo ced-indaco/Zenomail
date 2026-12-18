@@ -48,6 +48,11 @@ import {
   normalizePersonText,
   PendingLocalAttachment,
 } from './chatShared';
+import {
+  ChatReactionsBar,
+  ChatReactionScopeBanner,
+  useChatReactions,
+} from './ChatReactionsBar';
 
 interface DetachedChatPopupProps {
   target: DetachedChatTarget;
@@ -350,6 +355,29 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     },
     [token, space.name, title, userName, minimized, onAuthExpired, onNotify]
   );
+
+  const reloadMessagesSilent = useCallback(() => {
+    return loadMessages(true);
+  }, [loadMessages]);
+
+  const {
+    reactionsByMessage,
+    busyByMessage,
+    scopePromptVisible: reactionScopePromptVisible,
+    dismissScopePrompt: dismissReactionScopePrompt,
+    ensureMessageReactions,
+    toggleReaction,
+  } = useChatReactions({
+    token,
+    spaceName: space.name,
+    messages,
+    myChatUserId,
+    userName,
+    onSetMessages: setMessages,
+    onReloadMessages: reloadMessagesSilent,
+    onAuthExpired,
+    onNotify,
+  });
 
   useEffect(() => {
     void loadMessages(false);
@@ -999,7 +1027,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
             return (
               <div
                 key={m.name}
-                className={`flex items-end gap-2 ${isSelf ? 'justify-end' : 'justify-start'}`}
+                className={`group flex items-end gap-2 ${isSelf ? 'justify-end' : 'justify-start'}`}
               >
                 {!isSelf && (
                   <UserAvatar
@@ -1014,59 +1042,77 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                   />
                 )}
                 <div
-                  className={`max-w-[82%] rounded-xl px-3 py-2 ${
-                    isSelf
-                      ? 'bg-[#0F6CBD] text-white'
-                      : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
+                  className={`flex max-w-[82%] flex-col ${
+                    isSelf ? 'items-end' : 'items-start'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-3">
-                    <span
-                      className={`text-[11px] font-semibold ${
-                        isSelf ? 'text-white/90' : 'text-slate-900 dark:text-white'
-                      }`}
-                    >
-                      {senderLabel}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
-                        isSelf ? 'text-white/75' : 'text-slate-400'
-                      }`}
-                    >
-                      <span>
-                        {m.createTime
-                          ? new Date(m.createTime).toLocaleString('it-IT', {
-                              day: '2-digit',
-                              month: 'short',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : ''}
+                  <div
+                    className={`w-fit max-w-full rounded-xl px-3 py-2 ${
+                      isSelf
+                        ? 'bg-[#0F6CBD] text-white'
+                        : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          isSelf ? 'text-white/90' : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {senderLabel}
                       </span>
-                      {chatTick && (
-                        <MessageStatusTicks
-                          state={chatTick.state}
-                          tone="blueBubble"
-                          tooltip={chatTick.tooltip}
+                      <span
+                        className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
+                          isSelf ? 'text-white/75' : 'text-slate-400'
+                        }`}
+                      >
+                        <span>
+                          {m.createTime
+                            ? new Date(m.createTime).toLocaleString('it-IT', {
+                                day: '2-digit',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : ''}
+                        </span>
+                        {chatTick && (
+                          <MessageStatusTicks
+                            state={chatTick.state}
+                            tone="blueBubble"
+                            tooltip={chatTick.tooltip}
+                          />
+                        )}
+                      </span>
+                    </div>
+                    {(m.text || m.formattedText) && (
+                      <p className="mt-0.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed">
+                        {m.text || m.formattedText}
+                      </p>
+                    )}
+                    {Array.isArray(m.attachment) &&
+                      m.attachment.length > 0 &&
+                      m.attachment.map((att, idx) => (
+                        <ChatAttachmentBubble
+                          key={att.name || `${m.name}-att-${idx}`}
+                          token={token}
+                          att={att}
+                          isSelf={isSelf}
                         />
-                      )}
-                    </span>
+                      ))}
                   </div>
-                  {(m.text || m.formattedText) && (
-                    <p className="mt-0.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed">
-                      {m.text || m.formattedText}
-                    </p>
-                  )}
-                  {Array.isArray(m.attachment) &&
-                    m.attachment.length > 0 &&
-                    m.attachment.map((att, idx) => (
-                      <ChatAttachmentBubble
-                        key={att.name || `${m.name}-att-${idx}`}
-                        token={token}
-                        att={att}
-                        isSelf={isSelf}
-                      />
-                    ))}
+                  <ChatReactionsBar
+                    message={m}
+                    isSelf={isSelf}
+                    myChatUserId={myChatUserId}
+                    userName={userName}
+                    detailedReactions={reactionsByMessage[m.name]}
+                    busyEmoji={busyByMessage[m.name]}
+                    preferPopoverDown={msgIdx <= 1}
+                    isCompact
+                    onEnsureDetails={ensureMessageReactions}
+                    onToggleReaction={toggleReaction}
+                  />
                 </div>
                 {isSelf && (
                   <UserAvatar
@@ -1094,6 +1140,12 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
           </div>
         ) : (
           <>
+        <ChatReactionScopeBanner
+          visible={reactionScopePromptVisible}
+          onReauthorizeChat={onReauthorizeChat}
+          onDismiss={dismissReactionScopePrompt}
+        />
+
         {sendError && (
           <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
             <div className="flex min-w-0 items-start gap-1.5">
