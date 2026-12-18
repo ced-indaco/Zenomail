@@ -112,6 +112,7 @@ import {
   modifyMessageLabels,
   modifyThreadLabels,
   OutgoingAttachment,
+  parseEmailAddress,
   ParsedListUnsubscribe,
   ParsedMessage,
   parseListUnsubscribe,
@@ -119,6 +120,7 @@ import {
   sendEmail,
   sendReadReceiptConfirmation,
   sortThreadsNewestFirst,
+  splitEmailHeaderList,
   ThreadSummary,
   trashMessage,
   trashThread,
@@ -225,6 +227,11 @@ import {
 } from '../lib/liveEmailService';
 import { AddToProjectModal } from './AddToProjectModal';
 import { LifecycleStartModal } from './LifecycleStartModal';
+import {
+  computeEmailMessageTickState,
+  computeThreadRowTickState,
+  MessageStatusTicks,
+} from './MessageStatusTicks';
 import { EmailToSheetModal, type EmailToSheetSource } from './EmailToSheetModal';
 import { WorkspaceQuickEditDrawer } from './WorkspaceQuickEditDrawer';
 import {
@@ -440,6 +447,86 @@ function isCachedThreadFresh(
     return false;
   }
   return true;
+}
+
+function resolveThreadRecipientDisplay(
+  thread: ThreadSummary,
+  selfEmail: string,
+  contactMap: Map<string, WorkspaceContact>
+): { primaryName: string; primaryEmail: string; displayText: string } {
+  const normSelf = normalizeEmailKey(selfEmail);
+  const msgs = thread.messages || [];
+  let rawToHeader = '';
+  let fallbackCc = '';
+  let fallbackBcc = '';
+
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    const isSelf =
+      (normSelf && normalizeEmailKey(m.fromEmail) === normSelf) ||
+      (m.labelIds || []).includes('SENT');
+    if (isSelf && (m.to || m.cc || m.bcc)) {
+      rawToHeader = m.to || '';
+      fallbackCc = m.cc || '';
+      fallbackBcc = m.bcc || '';
+      break;
+    }
+  }
+
+  if (!rawToHeader && thread.messageToList && thread.messageToList.length > 0) {
+    for (let i = thread.messageToList.length - 1; i >= 0; i--) {
+      const entry = thread.messageToList[i];
+      if (normSelf && normalizeEmailKey(entry.fromEmail) === normSelf && entry.to) {
+        rawToHeader = entry.to;
+        break;
+      }
+    }
+    if (!rawToHeader) {
+      const lastEntry = thread.messageToList[thread.messageToList.length - 1];
+      if (lastEntry?.to) rawToHeader = lastEntry.to;
+    }
+  }
+
+  if (!rawToHeader) {
+    rawToHeader = thread.lastMessage?.to || '';
+    fallbackCc = fallbackCc || thread.lastMessage?.cc || '';
+    fallbackBcc = fallbackBcc || thread.lastMessage?.bcc || '';
+  }
+
+  const combinedRaw = rawToHeader.trim() || fallbackCc.trim() || fallbackBcc.trim();
+  const tokens = splitEmailHeaderList(combinedRaw);
+  const parsed = tokens
+    .map((tok) => parseEmailAddress(tok))
+    .filter((p) => Boolean(p.email || p.name));
+
+  const nonSelfParsed = parsed.filter(
+    (p) => !normSelf || !p.email || normalizeEmailKey(p.email) !== normSelf
+  );
+  const chosen = nonSelfParsed.length > 0 ? nonSelfParsed : parsed;
+
+  if (chosen.length === 0) {
+    return {
+      primaryName: 'Nessun destinatario',
+      primaryEmail: '',
+      displayText: 'Nessun destinatario',
+    };
+  }
+
+  const first = chosen[0];
+  const firstEmailKey = (first.email || '').trim().toLowerCase();
+  const matchedContact = firstEmailKey ? contactMap.get(firstEmailKey) : undefined;
+  const primaryName =
+    matchedContact?.name?.trim() ||
+    (first.name && first.name.trim() && first.name.toLowerCase() !== firstEmailKey
+      ? first.name.trim()
+      : '') ||
+    first.email ||
+    'Destinatario';
+  const primaryEmail = first.email || '';
+  const displayText =
+    chosen.length > 1 ? `${primaryName} (+${chosen.length - 1})` : primaryName;
+
+  return { primaryName, primaryEmail, displayText };
 }
 
 export const MailView: React.FC<MailViewProps> = ({
@@ -898,11 +985,35 @@ export const MailView: React.FC<MailViewProps> = ({
     [lifecycles]
   );
 
+  const allEmailLifecycles = useMemo(
+    () => lifecycles.filter((item) => item.recordKind !== 'project'),
+    [lifecycles]
+  );
+
+  const followUpByThreadId = useMemo(() => {
+    const map = new Map<string, FollowUpItem>();
+    for (const item of followUpItems) {
+      if (item.threadId && !map.has(item.threadId)) {
+        map.set(item.threadId, item);
+      }
+    }
+    return map;
+  }, [followUpItems]);
+
   const lifecycleByThreadId = useMemo(() => {
     const map = new Map<string, ZenoEmailLifecycle>();
     for (const item of lifecycles) {
-      if (item.recordKind !== 'project') {
+      if (item.recordKind === 'project') continue;
+      if (item.gmailThreadId && !item.gmailThreadId.startsWith('none_')) {
         map.set(item.gmailThreadId, item);
+      }
+    }
+    for (const item of lifecycles) {
+      if (item.recordKind === 'project') continue;
+      for (const tid of item.linkedThreadIds || []) {
+        if (tid && !tid.startsWith('none_') && !map.has(tid)) {
+          map.set(tid, item);
+        }
       }
     }
     return map;
@@ -5937,6 +6048,14 @@ export const MailView: React.FC<MailViewProps> = ({
                 {thread.lastMessage.subject}
               </h1>
               <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                {activeFolder === 'SENT' && (
+                  <>
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      A: {resolveThreadRecipientDisplay(liveThread, userEmail, contactByEmail).displayText}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                  </>
+                )}
                 <span>
                   {msgs.length} {msgs.length === 1 ? 'messaggio' : 'messaggi nella conversazione'}
                 </span>
@@ -6325,10 +6444,10 @@ export const MailView: React.FC<MailViewProps> = ({
                       type="button"
                       onClick={() => setAddToProjectTarget(liveThread)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
-                      title="Collega questa conversazione a un progetto esistente o creane uno nuovo"
+                      title="Collega questa conversazione a un Progetto o a un Email Lifecycle esistente"
                     >
                       <FolderKanban className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                      Aggiungi a progetto
+                      Collega a Progetto / Lifecycle
                     </button>
                     {activeLc && stStyle ? (
                       <button
@@ -6898,6 +7017,28 @@ export const MailView: React.FC<MailViewProps> = ({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
+                    {(() => {
+                      const latestOutboundId = [...msgs]
+                        .reverse()
+                        .find(
+                          (m) =>
+                            !(m.labelIds || []).includes('DRAFT') &&
+                            !m.isDraft &&
+                            ((m.labelIds || []).includes('SENT') ||
+                              (Boolean(userEmail) &&
+                                normalizeEmailKey(m.fromEmail) === normalizeEmailKey(userEmail)))
+                        )?.id;
+                      const tick = computeEmailMessageTickState({
+                        msg,
+                        threadMessages: msgs,
+                        userEmail,
+                        followUp: followUpByThreadId.get(thread.id),
+                        lifecycle: lifecycleByThreadId.get(thread.id),
+                        isLatestOutboundInThread: msg.id === latestOutboundId,
+                      });
+                      if (!tick) return null;
+                      return <MessageStatusTicks state={tick.state} tooltip={tick.tooltip} />;
+                    })()}
                     <span
                       className={`font-mono text-xs tabular-nums ${
                         isHighlightedUnread
@@ -9322,15 +9463,21 @@ export const MailView: React.FC<MailViewProps> = ({
                             {job.subject}
                           </p>
                         </div>
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
-                          <Clock className="h-3 w-3" />
-                          {new Date(job.scheduledAt).toLocaleString('it-IT', {
-                            day: '2-digit',
-                            month: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <MessageStatusTicks
+                            state="sent"
+                            tooltip="Email in attesa di invio programmato"
+                          />
+                          <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                            <Clock className="h-3 w-3" />
+                            {new Date(job.scheduledAt).toLocaleString('it-IT', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <button
@@ -10051,54 +10198,88 @@ export const MailView: React.FC<MailViewProps> = ({
                             )}
                           </div>
 
-                          <UserAvatar
-                            name={last.fromName}
-                            email={last.fromEmail}
-                            contacts={contacts}
-                            selfEmail={userEmail}
-                            selfPhotoUrl={selfPhotoUrl}
-                            presenceStatus={resolvePresence(last.fromEmail)}
-                            size="md"
-                          />
+                          {(() => {
+                            const isSentDisplayRow =
+                              activeFolder === 'SENT' ||
+                              (activeFolder === 'DRAFT' &&
+                                (!last.fromEmail ||
+                                  normalizeEmailKey(last.fromEmail) ===
+                                    normalizeEmailKey(userEmail)));
+                            const sentRecip = isSentDisplayRow
+                              ? resolveThreadRecipientDisplay(t, userEmail, contactByEmail)
+                              : null;
+                            const rowAvatarName = sentRecip ? sentRecip.primaryName : last.fromName;
+                            const rowAvatarEmail = sentRecip
+                              ? sentRecip.primaryEmail
+                              : last.fromEmail;
+                            const rowTick = computeThreadRowTickState({
+                              thread: t,
+                              activeFolder,
+                              userEmail,
+                              followUp: followUpByThreadId.get(t.id),
+                              lifecycle: lifecycleByThreadId.get(t.id),
+                            });
+                            return (
+                              <>
+                                <UserAvatar
+                                  name={rowAvatarName}
+                                  email={rowAvatarEmail}
+                                  contacts={contacts}
+                                  selfEmail={userEmail}
+                                  selfPhotoUrl={selfPhotoUrl}
+                                  presenceStatus={resolvePresence(rowAvatarEmail)}
+                                  size="md"
+                                />
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                {t.isUnread && (
-                                  <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
-                                    Nuova
-                                  </span>
-                                )}
-                                <p
-                                  className={`truncate text-xs ${
-                                    t.isUnread
-                                      ? 'font-bold text-slate-950 dark:text-white'
-                                      : 'font-medium text-slate-700 dark:text-slate-200'
-                                  }`}
-                                >
-                                  {last.fromName}
-                                  {t.messageCount > 1 && (
-                                    <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
-                                      ({t.messageCount})
-                                    </span>
-                                  )}
-                                </p>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                {t.hasAttachments && (
-                                  <Paperclip className="h-3 w-3 text-slate-400" />
-                                )}
-                                <span
-                                  className={`font-mono text-[11px] tabular-nums ${
-                                    t.isUnread
-                                      ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
-                                      : 'text-slate-400'
-                                  }`}
-                                >
-                                  {formatOutlookDate(last.internalDate)}
-                                </span>
-                              </div>
-                            </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      {t.isUnread && (
+                                        <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                                          Nuova
+                                        </span>
+                                      )}
+                                      <p
+                                        className={`truncate text-xs ${
+                                          t.isUnread
+                                            ? 'font-bold text-slate-950 dark:text-white'
+                                            : 'font-medium text-slate-700 dark:text-slate-200'
+                                        }`}
+                                      >
+                                        {sentRecip && (
+                                          <span className="mr-1 font-normal text-slate-400 dark:text-slate-500">
+                                            A:
+                                          </span>
+                                        )}
+                                        {sentRecip ? sentRecip.displayText : last.fromName}
+                                        {t.messageCount > 1 && (
+                                          <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
+                                            ({t.messageCount})
+                                          </span>
+                                        )}
+                                      </p>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {t.hasAttachments && (
+                                        <Paperclip className="h-3 w-3 text-slate-400" />
+                                      )}
+                                      {rowTick && (
+                                        <MessageStatusTicks
+                                          state={rowTick.state}
+                                          tooltip={rowTick.tooltip}
+                                        />
+                                      )}
+                                      <span
+                                        className={`font-mono text-[11px] tabular-nums ${
+                                          t.isUnread
+                                            ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                                            : 'text-slate-400'
+                                        }`}
+                                      >
+                                        {formatOutlookDate(last.internalDate)}
+                                      </span>
+                                    </div>
+                                  </div>
 
                             <p
                               className={`mt-0.5 truncate text-xs ${
@@ -10178,6 +10359,9 @@ export const MailView: React.FC<MailViewProps> = ({
                               );
                             })()}
                           </div>
+                              </>
+                            );
+                          })()}
 
                           <div className="flex shrink-0 flex-col items-center gap-1">
                             {/* Quick hover star */}
@@ -11028,7 +11212,7 @@ export const MailView: React.FC<MailViewProps> = ({
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-slate-700 hover:bg-sky-50 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
           >
             <FolderKanban className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span>Aggiungi a progetto...</span>
+            <span>Collega a Progetto / Lifecycle...</span>
           </button>
 
           {(() => {
@@ -11995,6 +12179,10 @@ export const MailView: React.FC<MailViewProps> = ({
         open={Boolean(addToProjectTarget)}
         thread={addToProjectTarget}
         projects={allProjects}
+        lifecycles={allEmailLifecycles}
+        templates={
+          lifecycleTemplates.length > 0 ? lifecycleTemplates : DEFAULT_LIFECYCLE_TEMPLATES
+        }
         userEmail={userEmail}
         onClose={() => setAddToProjectTarget(null)}
         onAdded={(_projectId, _projectName, summaryText) => {
@@ -12008,6 +12196,11 @@ export const MailView: React.FC<MailViewProps> = ({
         onCreateNewProject={(th) => {
           setAddToProjectTarget(null);
           setLifecycleStartMode('project');
+          setLifecycleStartTarget(th);
+        }}
+        onCreateNewLifecycle={(th) => {
+          setAddToProjectTarget(null);
+          setLifecycleStartMode('lifecycle');
           setLifecycleStartTarget(th);
         }}
         onNotify={onNotify}

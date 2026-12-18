@@ -3597,11 +3597,39 @@ export async function toggleProjectStatus(params: {
   }
 }
 
+export function encodeItemStageStatus(stageId: string, stageLabel?: string): string {
+  const sid = clampText(stageId, 28);
+  if (!sid) return '';
+  const lbl = clampText(stageLabel || '', 28);
+  return lbl ? `${sid}|${lbl}`.slice(0, 60) : sid;
+}
+
+export function decodeItemStageStatus(
+  status?: string,
+  template?: ZenoLifecycleTemplate | null
+): { stageId: string; stageLabel: string } | null {
+  const raw = (status || '').trim();
+  if (!raw) return null;
+  const pipeIdx = raw.indexOf('|');
+  const sid = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
+  const storedLabel = (pipeIdx >= 0 ? raw.slice(pipeIdx + 1) : '').trim();
+  const matchedStage = template?.stages.find(
+    (s) => s.id === sid || s.label.toLowerCase() === raw.toLowerCase()
+  );
+  if (matchedStage) {
+    return { stageId: matchedStage.id, stageLabel: matchedStage.label };
+  }
+  if (storedLabel) return { stageId: sid, stageLabel: storedLabel };
+  return { stageId: sid, stageLabel: sid };
+}
+
 export async function addThreadToProject(params: {
   project: ZenoEmailLifecycle;
   thread: ThreadSummary;
   selfEmail: string;
   includeResources?: boolean;
+  stageId?: string;
+  stageLabel?: string;
 }): Promise<{
   alreadyLinked: boolean;
   addedAttachments: number;
@@ -3610,7 +3638,7 @@ export async function addThreadToProject(params: {
 }> {
   const actor = requireVerifiedUser();
   if (params.project.isClosed) {
-    throw new Error('Riapri il progetto prima di aggiungere nuove email.');
+    throw new Error('Riapri la scheda prima di aggiungere nuove email.');
   }
 
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
@@ -3626,15 +3654,16 @@ export async function addThreadToProject(params: {
   ]);
 
   if (liveParent.isClosed) {
-    throw new Error('Riapri il progetto prima di aggiungere nuove email.');
+    throw new Error('Riapri la scheda prima di aggiungere nuove email.');
   }
 
   const existingIds = new Set(liveParent.linkedThreadIds || params.project.linkedThreadIds || []);
-  if (
-    params.project.gmailThreadId &&
-    !params.project.gmailThreadId.startsWith('none_')
-  ) {
-    existingIds.add(params.project.gmailThreadId);
+  const primaryThreadId =
+    params.project.gmailThreadId && !params.project.gmailThreadId.startsWith('none_')
+      ? params.project.gmailThreadId
+      : '';
+  if (primaryThreadId) {
+    existingIds.add(primaryThreadId);
   }
   const threadItemId = buildProjectItemId('thread', cleanThreadId);
   const existingSubIds = listing.ids;
@@ -3662,6 +3691,52 @@ export async function addThreadToProject(params: {
     payload: Record<string, unknown>;
   }> = [];
 
+  // If this is a legacy Email Lifecycle whose primary email didn't have a subcollection item yet,
+  // seed it cleanly so the user sees all conversations & their stages together.
+  if (
+    params.project.recordKind !== 'project' &&
+    primaryThreadId &&
+    primaryThreadId !== cleanThreadId
+  ) {
+    const primaryItemId = buildProjectItemId('thread', primaryThreadId);
+    const primaryExists =
+      existingSubIds.has(primaryItemId) ||
+      (!listing.complete && (await projectItemExists(safeCaseId, primaryItemId)));
+    if (!primaryExists) {
+      existingSubIds.add(primaryItemId);
+      candidateSubCreates.push({
+        id: primaryItemId,
+        kind: 'thread',
+        payload: buildProjectItemPayload({
+          id: primaryItemId,
+          caseId: safeCaseId,
+          ownerUid: actor.uid,
+          kind: 'thread',
+          title: params.project.subject || '(senza oggetto)',
+          subtitle:
+            params.project.counterpartyName ||
+            params.project.counterpartyEmail ||
+            'Email iniziale',
+          refId: primaryThreadId,
+          email: params.project.counterpartyEmail || '',
+          status: encodeItemStageStatus(
+            params.project.stageId,
+            liveParent.stageLabel || params.project.stageLabel
+          ),
+          dateMs: toNonNegInt(params.project.createdAtMs, nowMs),
+          notes: liveParent.snippet || params.project.snippet || '',
+        }),
+      });
+    }
+  }
+
+  const resolvedStageStatus = params.stageId
+    ? encodeItemStageStatus(params.stageId, params.stageLabel)
+    : encodeItemStageStatus(
+        params.project.stageId,
+        liveParent.stageLabel || params.project.stageLabel
+      );
+
   if (!existingSubIds.has(threadItemId)) {
     existingSubIds.add(threadItemId);
     candidateSubCreates.push({
@@ -3677,6 +3752,7 @@ export async function addThreadToProject(params: {
         refId: cleanThreadId,
         secondaryRefId: last.id || '',
         email: last.fromEmail || '',
+        status: resolvedStageStatus,
         dateMs: toNonNegInt(last.internalDate, nowMs),
         notes: params.thread.snippet || last.snippet || '',
       }),
@@ -3776,6 +3852,7 @@ export async function addThreadToProject(params: {
     detail: clampText(
       [
         last.fromName || last.fromEmail,
+        params.stageLabel ? `Fase: ${params.stageLabel}` : '',
         addedAttachments > 0 ? `+${addedAttachments} allegati` : '',
         addedDriveLinks > 0 ? `+${addedDriveLinks} file Drive` : '',
         addedContacts > 0 ? `+${addedContacts} contatti` : '',
@@ -3785,7 +3862,10 @@ export async function addThreadToProject(params: {
       1000
     ),
     fromStageLabel: '',
-    toStageLabel: clampText(liveParent.stageLabel || params.project.stageLabel || 'Aperto', 40),
+    toStageLabel: clampText(
+      params.stageLabel || liveParent.stageLabel || params.project.stageLabel || 'Aperto',
+      40
+    ),
   };
 
   const nextSnippet = clampText(
@@ -3803,7 +3883,7 @@ export async function addThreadToProject(params: {
       historyCount: nextHistoryCount,
     },
     events: [{ id: eventId, data: ev }],
-    timeoutMessage: 'Collegamento conversazione al progetto scaduto: riprova.',
+    timeoutMessage: 'Collegamento conversazione scaduto: riprova.',
   });
 
   if (subCreates.length > 0) {
@@ -3829,13 +3909,13 @@ export async function removeThreadFromProject(
 ): Promise<void> {
   const actor = requireVerifiedUser();
   if (project.isClosed) {
-    throw new Error('Riapri il progetto per scollegare una conversazione.');
+    throw new Error('Riapri la scheda per scollegare una conversazione.');
   }
   const safeCaseId = sanitizeDocId(project.id, 'prj');
   const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
   const liveParent = await readLiveLifecycleParent(safeCaseId, project);
   if (liveParent.isClosed) {
-    throw new Error('Riapri il progetto per scollegare una conversazione.');
+    throw new Error('Riapri la scheda per scollegare una conversazione.');
   }
   const targetItemId = sanitizeDocId(
     itemDocId || buildProjectItemId('thread', gmailThreadId),
@@ -3851,7 +3931,7 @@ export async function removeThreadFromProject(
     caseId: safeCaseId,
     ownerUid: actor.uid,
     kind: 'note' as const,
-    title: 'Conversazione scollegata dal progetto',
+    title: 'Conversazione scollegata',
     detail: clampText(gmailThreadId, 1000),
     fromStageLabel: '',
     toStageLabel: clampText(liveParent.stageLabel || project.stageLabel || 'Aperto', 40),

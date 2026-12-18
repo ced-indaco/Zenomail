@@ -7,8 +7,10 @@ import {
   CheckCircle2,
   CheckSquare,
   Clock,
+  Download,
   ExternalLink,
   Eye,
+  FileSpreadsheet,
   FileText,
   FolderKanban,
   HardDrive,
@@ -17,6 +19,9 @@ import {
   Mail,
   MailCheck,
   MessageSquarePlus,
+  Paperclip,
+  Plus,
+  Presentation,
   RefreshCw,
   Reply,
   RotateCcw,
@@ -26,13 +31,19 @@ import {
   SlidersHorizontal,
   Trash2,
   Unlink,
+  UploadCloud,
   Workflow,
   X,
 } from 'lucide-react';
 import {
   addBusinessDaysAtNine,
   addLifecycleTimelineNote,
+  addProjectItem,
+  addThreadToProject,
+  decodeItemStageStatus,
   deleteEmailLifecycle,
+  deleteProjectItem,
+  encodeItemStageStatus,
   formatDaysInStage,
   formatShortDueDate,
   LIFECYCLE_COLOR_STYLES,
@@ -40,26 +51,37 @@ import {
   linkLifecycleDriveFile,
   linkLifecycleTask,
   PROJECT_TEMPLATE,
+  removeThreadFromProject,
   subscribeLifecycleEvents,
+  subscribeProjectItems,
   syncLifecyclesWithGmail,
   toggleProjectStatus,
   transitionLifecycleStage,
   updateLifecycleDetails,
+  updateProjectItem,
   type LifecycleEventKind,
   type LifecyclePriority,
   type LifecycleStageDef,
   type ZenoEmailLifecycle,
   type ZenoLifecycleEvent,
   type ZenoLifecycleTemplate,
+  type ZenoProjectItem,
 } from '../lib/lifecycleService';
+import {
+  downloadAttachment,
+  getThread,
+  listThreads,
+  type ThreadSummary,
+} from '../lib/gmailApi';
 import {
   createTask,
   listDriveFiles,
   listTaskLists,
+  uploadFileToDrive,
   type DriveFile,
   type WorkspaceContact,
 } from '../lib/workspaceApis';
-import type { WorkspaceDocLink } from '../lib/workspaceLinks';
+import { parseWorkspaceDocUrl, type WorkspaceDocLink } from '../lib/workspaceLinks';
 import type { ComposeInitialState } from './ComposeModal';
 import { LifecycleIcon } from './LifecycleIcon';
 import { LifecycleStartModal } from './LifecycleStartModal';
@@ -109,6 +131,25 @@ function formatEventDate(ms: number): string {
   });
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function parseAttachmentRef(item: ZenoProjectItem): { messageId: string; attachmentId: string } | null {
+  if (item.refId && item.refId.includes('::')) {
+    const [messageId, attachmentId] = item.refId.split('::');
+    if (messageId && attachmentId) return { messageId, attachmentId };
+  }
+  const m = (item.notes || '').match(/^msg:([^|]+)\|att:(.+)$/);
+  if (m && m[1] && m[2]) {
+    return { messageId: m[1], attachmentId: m[2] };
+  }
+  return null;
+}
+
 function renderEventIcon(kind: LifecycleEventKind) {
   const cls = 'h-3.5 w-3.5';
   switch (kind) {
@@ -120,6 +161,10 @@ function renderEventIcon(kind: LifecycleEventKind) {
       return <CheckSquare className={`${cls} text-sky-600 dark:text-sky-400`} />;
     case 'drive_linked':
       return <HardDrive className={`${cls} text-amber-600 dark:text-amber-400`} />;
+    case 'thread_linked':
+      return <Mail className={`${cls} text-sky-600 dark:text-sky-400`} />;
+    case 'attachment_linked':
+      return <Paperclip className={`${cls} text-slate-600 dark:text-slate-300`} />;
     case 'outbound_sent':
       return <Send className={`${cls} text-indigo-600 dark:text-indigo-400`} />;
     case 'reply_received':
@@ -186,12 +231,25 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingCase, setDeletingCase] = useState(false);
 
-  // Inline Drive file picker inside drawer
+  // Inline Drive file picker & multi-resource items inside Email Lifecycle drawer
   const [drivePickerOpen, setDrivePickerOpen] = useState(false);
   const [driveQuery, setDriveQuery] = useState('');
   const [driveFiles, setDriveFiles] = useState<DriveFile[]>([]);
   const [loadingDrive, setLoadingDrive] = useState(false);
   const [linkingDrive, setLinkingDrive] = useState(false);
+  const [manualLinkOpen, setManualLinkOpen] = useState(false);
+  const [manualDocUrl, setManualDocUrl] = useState('');
+  const [manualDocTitle, setManualDocTitle] = useState('');
+  const [caseItems, setCaseItems] = useState<ZenoProjectItem[]>([]);
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadQuery, setThreadQuery] = useState('');
+  const [threadResults, setThreadResults] = useState<ThreadSummary[]>([]);
+  const [searchingThreads, setSearchingThreads] = useState(false);
+  const [attachingThreadId, setAttachingThreadId] = useState<string | null>(null);
+  const [attachStageId, setAttachStageId] = useState<string>('');
+  const [moveCaseWithAttach, setMoveCaseWithAttach] = useState<boolean>(false);
+  const [updatingThreadStageKey, setUpdatingThreadStageKey] = useState<string | null>(null);
+  const [busyAttId, setBusyAttId] = useState<string | null>(null);
 
   const initializedTabRef = useRef(false);
 
@@ -276,7 +334,14 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   useEffect(() => {
     if (!selectedCase) {
       setTimelineEvents([]);
+      setCaseItems([]);
       setDrivePickerOpen(false);
+      setManualLinkOpen(false);
+      setThreadSearchOpen(false);
+      setThreadResults([]);
+      setThreadQuery('');
+      setAttachStageId('');
+      setMoveCaseWithAttach(false);
       setConfirmDelete(false);
       return;
     }
@@ -286,6 +351,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     setDraftAction(selectedCase.suggestedAction);
     setDraftDueStr(toDateInput(selectedCase.dueAtMs));
     setDraftNotes(selectedCase.notes);
+    setAttachStageId(selectedCase.stageId || '');
     setConfirmDelete(false);
   }, [
     selectedCase?.id,
@@ -295,18 +361,62 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     selectedCase?.suggestedAction,
     selectedCase?.dueAtMs,
     selectedCase?.notes,
+    selectedCase?.stageId,
   ]);
 
-  // Subscribe to timeline events for open Email Lifecycle drawer only (ProjectDetailDrawer subscribes itself)
+  // Subscribe to timeline events & multi-email / multi-Drive items for open Email Lifecycle drawer
   useEffect(() => {
-    if (!selectedCase?.id || selectedCase.recordKind === 'project') return;
-    const unsub = subscribeLifecycleEvents(
+    if (!selectedCase?.id || selectedCase.recordKind === 'project') {
+      setCaseItems([]);
+      return;
+    }
+    const unsubEvents = subscribeLifecycleEvents(
       selectedCase.id,
       (evs) => setTimelineEvents(evs),
       () => {}
     );
-    return () => unsub();
+    const unsubItems = subscribeProjectItems(
+      selectedCase.id,
+      (list) => setCaseItems(list),
+      () => {}
+    );
+    return () => {
+      unsubEvents();
+      unsubItems();
+    };
   }, [selectedCase?.id, selectedCase?.recordKind]);
+
+  const groupedCaseItems = useMemo(() => {
+    const threads: ZenoProjectItem[] = [];
+    const drive: ZenoProjectItem[] = [];
+    const attachments: ZenoProjectItem[] = [];
+    for (const it of caseItems) {
+      if (it.kind === 'thread') threads.push(it);
+      else if (it.kind === 'drive') drive.push(it);
+      else if (it.kind === 'attachment') attachments.push(it);
+    }
+    return { threads, drive, attachments };
+  }, [caseItems]);
+
+  const linkedThreadIdsSet = useMemo(() => {
+    const s = new Set<string>();
+    if (!selectedCase) return s;
+    if (selectedCase.gmailThreadId && !selectedCase.gmailThreadId.startsWith('none_')) {
+      s.add(selectedCase.gmailThreadId);
+    }
+    (selectedCase.linkedThreadIds || []).forEach((id) => {
+      if (id && !id.startsWith('none_')) s.add(id);
+    });
+    groupedCaseItems.threads.forEach((t) => {
+      if (t.refId) s.add(t.refId);
+    });
+    return s;
+  }, [selectedCase, groupedCaseItems.threads]);
+
+  const fallbackThreadIds = useMemo(() => {
+    const inItems = new Set(groupedCaseItems.threads.map((t) => t.refId));
+    return Array.from(linkedThreadIdsSet).filter((id) => !inItems.has(id));
+  }, [linkedThreadIdsSet, groupedCaseItems.threads]);
 
   // Escape closes pendingClose or detail drawer
   useEffect(() => {
@@ -617,21 +727,276 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     [token, onAuthExpired, onNotify]
   );
 
+  const handleSearchLifecycleThreads = useCallback(
+    async (queryStr: string) => {
+      if (!token || searchingThreads) return;
+      setSearchingThreads(true);
+      try {
+        const res = await listThreads(token, {
+          q: queryStr.trim() || undefined,
+          maxResults: 10,
+        });
+        setThreadResults(res.threads);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'WorkspaceAuthError') {
+          onAuthExpired();
+        } else {
+          onNotify('Impossibile cercare le conversazioni Gmail.', 'error');
+        }
+      } finally {
+        setSearchingThreads(false);
+      }
+    },
+    [token, searchingThreads, onAuthExpired, onNotify]
+  );
+
+  const handleAttachThreadToLifecycle = async (summary: ThreadSummary) => {
+    if (!selectedCase || selectedCase.isClosed || attachingThreadId) return;
+    const chosenStage =
+      selectedCaseTemplate?.stages.find((s) => s.id === attachStageId) ||
+      selectedCaseTemplate?.stages.find((s) => s.id === selectedCase.stageId) ||
+      selectedCaseTemplate?.stages[0];
+
+    setAttachingThreadId(summary.id);
+    try {
+      const fullThread = await getThread(token, summary.id);
+      const res = await addThreadToProject({
+        project: selectedCase,
+        thread: fullThread,
+        selfEmail: userEmail,
+        includeResources: true,
+        stageId: chosenStage?.id || selectedCase.stageId,
+        stageLabel: chosenStage?.label || selectedCase.stageLabel,
+      });
+      if (
+        !res.alreadyLinked &&
+        moveCaseWithAttach &&
+        chosenStage &&
+        selectedCaseTemplate &&
+        chosenStage.id !== selectedCase.stageId &&
+        !chosenStage.isTerminal
+      ) {
+        await transitionLifecycleStage({
+          item: selectedCase,
+          template: selectedCaseTemplate,
+          targetStageId: chosenStage.id,
+        });
+      }
+      if (res.alreadyLinked) {
+        onNotify('Conversazione già collegata a questo Email Lifecycle.', 'success');
+      } else {
+        onNotify(
+          chosenStage
+            ? `Email collegata (Fase: ${chosenStage.label}).`
+            : 'Email collegata al Lifecycle.',
+          'success'
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'WorkspaceAuthError') {
+        onAuthExpired();
+      } else {
+        onNotify(
+          err instanceof Error ? err.message : 'Impossibile collegare la conversazione.',
+          'error'
+        );
+      }
+    } finally {
+      setAttachingThreadId(null);
+    }
+  };
+
+  const handleChangeThreadItemStage = async (
+    thItem: ZenoProjectItem,
+    targetStage: LifecycleStageDef
+  ) => {
+    if (!selectedCase || selectedCase.isClosed || updatingThreadStageKey) return;
+    setUpdatingThreadStageKey(thItem.id);
+    try {
+      await updateProjectItem(selectedCase, thItem, {
+        status: encodeItemStageStatus(targetStage.id, targetStage.label),
+      });
+      onNotify(`Email assegnata alla fase “${targetStage.label}”.`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile aggiornare la fase dell’email.',
+        'error'
+      );
+    } finally {
+      setUpdatingThreadStageKey(null);
+    }
+  };
+
+  const handleSetFallbackThreadStage = async (
+    tid: string,
+    targetStage: LifecycleStageDef
+  ) => {
+    if (!selectedCase || selectedCase.isClosed || updatingThreadStageKey) return;
+    setUpdatingThreadStageKey(tid);
+    try {
+      const isPrimary = tid === selectedCase.gmailThreadId;
+      await addProjectItem(selectedCase, {
+        kind: 'thread',
+        uniqueKey: tid,
+        title: isPrimary ? selectedCase.subject : `Conversazione ${tid}`,
+        subtitle: isPrimary
+          ? selectedCase.counterpartyName || selectedCase.counterpartyEmail || 'Email iniziale'
+          : 'Conversazione Gmail',
+        refId: tid,
+        email: isPrimary ? selectedCase.counterpartyEmail : '',
+        status: encodeItemStageStatus(targetStage.id, targetStage.label),
+        dateMs: selectedCase.createdAtMs || Date.now(),
+        notes: isPrimary ? selectedCase.snippet : '',
+        eventTitle: `Fase email impostata su: ${targetStage.label}`,
+      });
+      onNotify(`Email posizionata nella fase “${targetStage.label}”.`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Impossibile impostare la fase dell’email.',
+        'error'
+      );
+    } finally {
+      setUpdatingThreadStageKey(null);
+    }
+  };
+
   const handleSelectDriveFile = async (file: DriveFile) => {
     if (!selectedCase || selectedCase.isClosed || linkingDrive) return;
     setLinkingDrive(true);
     try {
-      await linkLifecycleDriveFile(selectedCase, {
-        id: file.id,
-        name: file.name,
-        webViewLink: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
+      const res = await addProjectItem(selectedCase, {
+        kind: 'drive',
+        uniqueKey: file.id,
+        title: file.name,
+        subtitle: file.mimeType?.includes('spreadsheet')
+          ? 'Google Fogli'
+          : file.mimeType?.includes('document')
+          ? 'Google Docs'
+          : file.mimeType?.includes('presentation')
+          ? 'Google Presentazioni'
+          : 'Google Drive',
+        refId: file.id,
+        url: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
+        eventTitle: `Documento Drive collegato: ${file.name}`,
       });
       setDrivePickerOpen(false);
-      onNotify(`Collegato “${file.name}”.`, 'success');
+      onNotify(
+        res.alreadyExisted
+          ? 'Documento già collegato a questo Lifecycle.'
+          : `Collegato “${file.name}”.`,
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Errore collegamento Drive.', 'error');
     } finally {
       setLinkingDrive(false);
+    }
+  };
+
+  const handleAddManualDriveUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCase || selectedCase.isClosed || linkingDrive || !manualDocUrl.trim()) return;
+    const raw = manualDocUrl.trim();
+    if (!raw.startsWith('https://')) {
+      onNotify('Inserisci un URL HTTPS valido di Google Drive / Docs.', 'error');
+      return;
+    }
+    const parsed = parseWorkspaceDocUrl(raw, manualDocTitle.trim() || undefined);
+    setLinkingDrive(true);
+    try {
+      const title = manualDocTitle.trim() || parsed?.label || 'Documento Google Drive';
+      const uniqueKey = parsed?.fileId || raw.slice(0, 80);
+      await addProjectItem(selectedCase, {
+        kind: 'drive',
+        uniqueKey,
+        title,
+        subtitle: parsed
+          ? parsed.kind === 'spreadsheets'
+            ? 'Google Fogli'
+            : parsed.kind === 'presentation'
+            ? 'Google Presentazioni'
+            : 'Google Docs'
+          : 'Collegamento Drive',
+        refId: parsed?.fileId || '',
+        url: parsed?.originalUrl || raw,
+        eventTitle: `Documento collegato: ${title}`,
+      });
+      setManualDocUrl('');
+      setManualDocTitle('');
+      setManualLinkOpen(false);
+      onNotify(`Documento “${title}” aggiunto al Lifecycle.`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Errore aggiunta link.', 'error');
+    } finally {
+      setLinkingDrive(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (item: ZenoProjectItem) => {
+    const parsed = parseAttachmentRef(item);
+    if (!parsed || busyAttId) return;
+    setBusyAttId(item.id);
+    try {
+      const blob = await downloadAttachment(token, parsed.messageId, {
+        attachmentId: parsed.attachmentId,
+        filename: item.title,
+        mimeType: item.status || 'application/octet-stream',
+        size: item.sizeBytes || 0,
+      });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = item.title || 'allegato';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'WorkspaceAuthError') {
+        onAuthExpired();
+      } else {
+        onNotify('Impossibile scaricare l’allegato.', 'error');
+      }
+    } finally {
+      setBusyAttId(null);
+    }
+  };
+
+  const handleSaveAttachmentToDrive = async (item: ZenoProjectItem) => {
+    const parsed = parseAttachmentRef(item);
+    if (!parsed || busyAttId || !selectedCase || selectedCase.isClosed) return;
+    setBusyAttId(item.id);
+    try {
+      const blob = await downloadAttachment(token, parsed.messageId, {
+        attachmentId: parsed.attachmentId,
+        filename: item.title,
+        mimeType: item.status || 'application/octet-stream',
+        size: item.sizeBytes || 0,
+      });
+      const uploaded = await uploadFileToDrive(
+        token,
+        item.title,
+        item.status || 'application/octet-stream',
+        blob
+      );
+      await addProjectItem(selectedCase, {
+        kind: 'drive',
+        uniqueKey: uploaded.id,
+        title: uploaded.name || item.title,
+        subtitle: 'Salvato da allegato email',
+        refId: uploaded.id,
+        url: uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`,
+        eventTitle: `Allegato salvato su Drive: ${item.title}`,
+      });
+      onNotify(`“${item.title}” salvato su Google Drive e collegato al Lifecycle.`, 'success');
+    } catch (err) {
+      if (err instanceof Error && err.name === 'WorkspaceAuthError') {
+        onAuthExpired();
+      } else {
+        onNotify('Impossibile salvare l’allegato su Drive.', 'error');
+      }
+    } finally {
+      setBusyAttId(null);
     }
   };
 
@@ -1692,114 +2057,641 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                 )}
               </div>
 
-              {/* Linked Google Drive Document */}
+              {/* Linked Emails (multi-thread with per-email stage/phase selector) */}
               <div>
-                <h3 className="mb-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  Documento / Preventivo su Drive
-                </h3>
-                {selectedCase.driveFileId ? (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800/60">
-                    <a
-                      href={
-                        selectedCase.driveFileUrl ||
-                        `https://drive.google.com/file/d/${selectedCase.driveFileId}/view`
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex min-w-0 items-center gap-2 font-medium text-slate-800 hover:text-[#0F6CBD] dark:text-slate-100 dark:hover:text-[#479EF5]"
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Email collegate ({linkedThreadIdsSet.size})
+                  </h3>
+                  {!selectedCase.isClosed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const opening = !threadSearchOpen;
+                        setThreadSearchOpen(opening);
+                        if (opening) {
+                          setAttachStageId(selectedCase.stageId);
+                          void handleSearchLifecycleThreads('');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
                     >
-                      <FileText className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                      <span className="truncate">{selectedCase.driveFileName}</span>
-                      <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
-                    </a>
-                    {!selectedCase.isClosed && (
+                      <Plus className="h-3 w-3" />
+                      Collega email
+                    </button>
+                  )}
+                </div>
+
+                {threadSearchOpen && !selectedCase.isClosed && (
+                  <div className="mb-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 dark:border-slate-700 dark:bg-slate-800/50">
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        In quale fase o stadio posizionare l’email aggiunta?
+                      </label>
+                      <select
+                        value={attachStageId || selectedCase.stageId}
+                        onChange={(e) => setAttachStageId(e.target.value)}
+                        className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      >
+                        {selectedCaseTemplate.stages.map((st, idx) => (
+                          <option key={st.id} value={st.id}>
+                            {idx + 1}. {st.label}
+                          </option>
+                        ))}
+                      </select>
+                      {attachStageId &&
+                        attachStageId !== selectedCase.stageId &&
+                        !selectedCaseTemplate.stages.find((s) => s.id === attachStageId)
+                          ?.isTerminal && (
+                          <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={moveCaseWithAttach}
+                              onChange={(e) => setMoveCaseWithAttach(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                            />
+                            <span>Sposta anche la pratica in questa fase</span>
+                          </label>
+                        )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <div className="relative min-w-0 flex-1">
+                        <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          value={threadQuery}
+                          onChange={(e) => setThreadQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSearchLifecycleThreads(threadQuery);
+                            }
+                          }}
+                          placeholder="Cerca in Gmail (oggetto, mittente, parola)..."
+                          className="w-full rounded-md border border-slate-200 bg-white py-1 pl-7 pr-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                        />
+                      </div>
                       <button
                         type="button"
-                        onClick={() => void linkLifecycleDriveFile(selectedCase, null)}
-                        title="Scollega documento"
-                        className="shrink-0 rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        onClick={() => void handleSearchLifecycleThreads(threadQuery)}
+                        disabled={searchingThreads}
+                        className="rounded-md bg-[#0F6CBD] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0c5aa0]"
                       >
-                        <Unlink className="h-3.5 w-3.5" />
+                        Cerca
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => setThreadSearchOpen(false)}
+                        aria-label="Chiudi ricerca email"
+                        className="rounded p-1 text-slate-400 hover:text-slate-600"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="zeno-scroll max-h-48 divide-y divide-slate-200/70 overflow-y-auto rounded-md border border-slate-200 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-900">
+                      {searchingThreads ? (
+                        <div className="flex items-center justify-center py-4 text-xs text-slate-400">
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          Ricerca in Gmail...
+                        </div>
+                      ) : threadResults.length === 0 ? (
+                        <p className="py-3 text-center text-[11px] text-slate-400">
+                          Nessuna conversazione trovata.
+                        </p>
+                      ) : (
+                        threadResults.map((t) => {
+                          const already = linkedThreadIdsSet.has(t.id);
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              disabled={already || Boolean(attachingThreadId)}
+                              onClick={() => void handleAttachThreadToLifecycle(t)}
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs hover:bg-sky-50 disabled:opacity-60 dark:hover:bg-slate-800"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                  {t.lastMessage.subject || '(senza oggetto)'}
+                                </p>
+                                <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                  {t.lastMessage.fromName || t.lastMessage.fromEmail}
+                                </p>
+                              </div>
+                              {attachingThreadId === t.id ? (
+                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0F6CBD]" />
+                              ) : already ? (
+                                <span className="shrink-0 text-[10px] font-semibold text-emerald-600">
+                                  Collegata
+                                </span>
+                              ) : (
+                                <span className="shrink-0 text-[11px] font-semibold text-[#0F6CBD]">
+                                  + Collega
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
-                ) : !selectedCase.isClosed ? (
-                  <div>
-                    {!drivePickerOpen ? (
+                )}
+
+                <div className="space-y-2">
+                  {groupedCaseItems.threads.map((th) => {
+                    const parsedStage = decodeItemStageStatus(th.status, selectedCaseTemplate);
+                    const matchedStage =
+                      selectedCaseTemplate.stages.find(
+                        (s) => s.id === parsedStage?.stageId
+                      ) ||
+                      selectedCaseTemplate.stages.find(
+                        (s) => s.id === selectedCase.stageId
+                      ) ||
+                      selectedCaseTemplate.stages[0];
+                    const stColor = matchedStage
+                      ? LIFECYCLE_COLOR_STYLES[matchedStage.color] ||
+                        LIFECYCLE_COLOR_STYLES.blue
+                      : LIFECYCLE_COLOR_STYLES.blue;
+                    const isPrimaryThread = th.refId === selectedCase.gmailThreadId;
+                    return (
+                      <div
+                        key={th.id}
+                        className="rounded-lg border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                              {th.title}
+                            </p>
+                            <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {th.subtitle}
+                              {th.dateMs > 0 && ` · ${formatShortDueDate(th.dateMs)}`}
+                            </p>
+                          </div>
+                          {!selectedCase.isClosed && th.refId && !isPrimaryThread && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void removeThreadFromProject(selectedCase, th.refId, th.id)
+                              }
+                              title="Scollega conversazione"
+                              className="shrink-0 rounded p-1 text-slate-400 hover:text-rose-600"
+                            >
+                              <Unlink className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className={`h-2 w-2 shrink-0 rounded-full ${stColor.dot}`} />
+                            {!selectedCase.isClosed ? (
+                              <select
+                                aria-label="Fase assegnata all'email"
+                                disabled={updatingThreadStageKey === th.id}
+                                value={matchedStage?.id || selectedCase.stageId}
+                                onChange={(e) => {
+                                  const nextSt = selectedCaseTemplate.stages.find(
+                                    (s) => s.id === e.target.value
+                                  );
+                                  if (nextSt) void handleChangeThreadItemStage(th, nextSt);
+                                }}
+                                className={`max-w-[190px] rounded border px-1.5 py-0.5 text-[11px] font-semibold ${stColor.softBg} ${stColor.softBorder} ${stColor.softText}`}
+                              >
+                                {selectedCaseTemplate.stages.map((st, idx) => (
+                                  <option key={st.id} value={st.id}>
+                                    {idx + 1}. {st.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${stColor.softBg} ${stColor.softBorder} ${stColor.softText}`}
+                              >
+                                {parsedStage?.stageLabel || matchedStage?.label || selectedCase.stageLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            {th.refId && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenThreadInMail(th.refId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                              >
+                                <Mail className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                Apri
+                              </button>
+                            )}
+                            {th.email && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onComposeReply({
+                                    mode: 'reply',
+                                    to: th.email,
+                                    subject: /^re:/i.test(th.title)
+                                      ? th.title
+                                      : `Re: ${th.title}`,
+                                    threadId: th.refId,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-[#479EF5]"
+                              >
+                                <Reply className="h-3 w-3" />
+                                Rispondi
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {fallbackThreadIds.map((tid) => {
+                    const isPrimary = tid === selectedCase.gmailThreadId;
+                    const stColor =
+                      LIFECYCLE_COLOR_STYLES[selectedCase.stageColor] ||
+                      LIFECYCLE_COLOR_STYLES.blue;
+                    return (
+                      <div
+                        key={tid}
+                        className="rounded-lg border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                              {isPrimary ? selectedCase.subject : `Conversazione ${tid}`}
+                            </p>
+                            <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              {isPrimary
+                                ? `${selectedCase.counterpartyName || selectedCase.counterpartyEmail || 'Email principale'}`
+                                : 'Conversazione collegata'}
+                            </p>
+                          </div>
+                          {!selectedCase.isClosed && !isPrimary && (
+                            <button
+                              type="button"
+                              onClick={() => void removeThreadFromProject(selectedCase, tid)}
+                              title="Scollega conversazione"
+                              className="shrink-0 rounded p-1 text-slate-400 hover:text-rose-600"
+                            >
+                              <Unlink className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className={`h-2 w-2 shrink-0 rounded-full ${stColor.dot}`} />
+                            {!selectedCase.isClosed ? (
+                              <select
+                                aria-label="Fase assegnata all'email"
+                                disabled={updatingThreadStageKey === tid}
+                                value={selectedCase.stageId}
+                                onChange={(e) => {
+                                  const nextSt = selectedCaseTemplate.stages.find(
+                                    (s) => s.id === e.target.value
+                                  );
+                                  if (nextSt) void handleSetFallbackThreadStage(tid, nextSt);
+                                }}
+                                className={`max-w-[190px] rounded border px-1.5 py-0.5 text-[11px] font-semibold ${stColor.softBg} ${stColor.softBorder} ${stColor.softText}`}
+                              >
+                                {selectedCaseTemplate.stages.map((st, idx) => (
+                                  <option key={st.id} value={st.id}>
+                                    {idx + 1}. {st.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${stColor.softBg} ${stColor.softBorder} ${stColor.softText}`}
+                              >
+                                {selectedCase.stageLabel}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onOpenThreadInMail(tid)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            <Mail className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                            Apri
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Linked Google Drive Documents & Extracted Attachments */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Google Drive e Documenti
+                  </h3>
+                  {!selectedCase.isClosed && (
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => {
-                          setDrivePickerOpen(true);
+                          setManualLinkOpen((v) => !v);
+                          setDrivePickerOpen(false);
+                        }}
+                        className="text-[11px] font-medium text-slate-600 hover:underline dark:text-slate-300"
+                      >
+                        + Link URL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDrivePickerOpen((v) => !v);
+                          setManualLinkOpen(false);
                           setDriveQuery('');
                           void loadDrivePickerFiles('');
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
                       >
-                        <HardDrive className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                        Collega file da Google Drive
+                        <HardDrive className="h-3 w-3" />
+                        Collega da Drive
                       </button>
-                    ) : (
-                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-800/60">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={driveQuery}
-                            onChange={(e) => setDriveQuery(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void loadDrivePickerFiles(driveQuery);
-                              }
-                            }}
-                            placeholder="Cerca preventivo, PDF, foglio..."
-                            className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => void loadDrivePickerFiles(driveQuery)}
-                            className="rounded-md bg-[#0F6CBD] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0c5aa0]"
-                          >
-                            Cerca
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDrivePickerOpen(false)}
-                            aria-label="Chiudi ricerca Drive"
-                            className="rounded p-1 text-slate-400 hover:text-slate-600"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                    </div>
+                  )}
+                </div>
+
+                {manualLinkOpen && !selectedCase.isClosed && (
+                  <form
+                    onSubmit={handleAddManualDriveUrl}
+                    className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-800/60"
+                  >
+                    <input
+                      type="url"
+                      required
+                      value={manualDocUrl}
+                      onChange={(e) => setManualDocUrl(e.target.value)}
+                      placeholder="https://docs.google.com/..."
+                      className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={manualDocTitle}
+                        onChange={(e) => setManualDocTitle(e.target.value)}
+                        placeholder="Nome documento (opzionale)"
+                        className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="submit"
+                        disabled={linkingDrive}
+                        className="rounded-md bg-[#0F6CBD] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                      >
+                        Aggiungi
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {drivePickerOpen && !selectedCase.isClosed && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-800/60">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={driveQuery}
+                        onChange={(e) => setDriveQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void loadDrivePickerFiles(driveQuery);
+                          }
+                        }}
+                        placeholder="Cerca preventivo, PDF, foglio su Google Drive..."
+                        className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void loadDrivePickerFiles(driveQuery)}
+                        className="rounded-md bg-[#0F6CBD] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0c5aa0]"
+                      >
+                        Cerca
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrivePickerOpen(false)}
+                        aria-label="Chiudi ricerca Drive"
+                        className="rounded p-1 text-slate-400 hover:text-slate-600"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="zeno-scroll mt-2 max-h-40 divide-y divide-slate-200/70 overflow-y-auto rounded-md border border-slate-200 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-900">
+                      {loadingDrive ? (
+                        <div className="flex items-center justify-center py-4 text-xs text-slate-400">
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          Caricamento Drive...
                         </div>
-                        <div className="zeno-scroll mt-2 max-h-40 divide-y divide-slate-200/70 overflow-y-auto rounded-md border border-slate-200 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-900">
-                          {loadingDrive ? (
-                            <div className="flex items-center justify-center py-4 text-xs text-slate-400">
-                              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                              Caricamento Drive...
-                            </div>
-                          ) : driveFiles.length === 0 ? (
-                            <p className="py-3 text-center text-[11px] text-slate-400">
-                              Nessun file trovato.
-                            </p>
-                          ) : (
-                            driveFiles.map((f) => (
+                      ) : driveFiles.length === 0 ? (
+                        <p className="py-3 text-center text-[11px] text-slate-400">
+                          Nessun file trovato.
+                        </p>
+                      ) : (
+                        driveFiles.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            disabled={linkingDrive}
+                            onClick={() => void handleSelectDriveFile(f)}
+                            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            <span className="truncate">{f.name}</span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {!selectedCase.driveFileId && groupedCaseItems.drive.length === 0 ? (
+                  <p className="text-xs text-slate-400">Nessun file Google Drive collegato.</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {selectedCase.driveFileId && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800/60">
+                        <a
+                          href={
+                            selectedCase.driveFileUrl ||
+                            `https://drive.google.com/file/d/${selectedCase.driveFileId}/view`
+                          }
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex min-w-0 flex-1 items-center gap-2 font-medium text-slate-800 hover:text-[#0F6CBD] dark:text-slate-100 dark:hover:text-[#479EF5]"
+                        >
+                          <FileText className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="truncate">{selectedCase.driveFileName}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                        </a>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {(() => {
+                            const legacyUrl =
+                              selectedCase.driveFileUrl ||
+                              `https://drive.google.com/file/d/${selectedCase.driveFileId}/view`;
+                            const parsedLegacy = parseWorkspaceDocUrl(
+                              legacyUrl,
+                              selectedCase.driveFileName
+                            );
+                            if (!parsedLegacy) return null;
+                            return (
                               <button
-                                key={f.id}
                                 type="button"
-                                disabled={linkingDrive}
-                                onClick={() => void handleSelectDriveFile(f)}
-                                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                onClick={() => setQuickEditDoc(parsedLegacy)}
+                                className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-[#479EF5]"
                               >
-                                <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                                <span className="truncate">{f.name}</span>
+                                Apri qui
                               </button>
-                            ))
+                            );
+                          })()}
+                          {!selectedCase.isClosed && (
+                            <button
+                              type="button"
+                              onClick={() => void linkLifecycleDriveFile(selectedCase, null)}
+                              title="Scollega documento"
+                              className="shrink-0 rounded p-1 text-slate-400 hover:text-rose-600"
+                            >
+                              <Unlink className="h-3.5 w-3.5" />
+                            </button>
                           )}
                         </div>
                       </div>
                     )}
+
+                    {groupedCaseItems.drive.map((drv) => {
+                      const parsedDoc = drv.url ? parseWorkspaceDocUrl(drv.url, drv.title) : null;
+                      const IconComp =
+                        parsedDoc?.kind === 'spreadsheets'
+                          ? FileSpreadsheet
+                          : parsedDoc?.kind === 'presentation'
+                          ? Presentation
+                          : FileText;
+                      return (
+                        <div
+                          key={drv.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <IconComp className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-slate-900 dark:text-white">
+                                {drv.title}
+                              </p>
+                              {drv.subtitle && (
+                                <p className="truncate text-[10px] text-slate-400">
+                                  {drv.subtitle}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {parsedDoc && (
+                              <button
+                                type="button"
+                                onClick={() => setQuickEditDoc(parsedDoc)}
+                                className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-[#479EF5]"
+                              >
+                                Apri qui
+                              </button>
+                            )}
+                            {drv.url && (
+                              <a
+                                href={drv.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="rounded p-1 text-slate-400 hover:text-[#0F6CBD]"
+                                title="Apri su Drive"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            )}
+                            {!selectedCase.isClosed && (
+                              <button
+                                type="button"
+                                onClick={() => void deleteProjectItem(selectedCase, drv)}
+                                className="rounded p-1 text-slate-400 hover:text-rose-600"
+                                title="Rimuovi collegamento"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ) : (
-                  <p className="text-xs text-slate-400">Nessun documento collegato.</p>
+                )}
+
+                {groupedCaseItems.attachments.length > 0 && (
+                  <div className="pt-1">
+                    <h4 className="mb-1.5 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                      Allegati dalle email collegate ({groupedCaseItems.attachments.length})
+                    </h4>
+                    <div className="space-y-1.5">
+                      {groupedCaseItems.attachments.map((att) => {
+                        const ref = parseAttachmentRef(att);
+                        const busy = busyAttId === att.id;
+                        return (
+                          <div
+                            key={att.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              <div className="min-w-0">
+                                <p className="truncate font-medium text-slate-900 dark:text-white">
+                                  {att.title}
+                                </p>
+                                <p className="truncate text-[10px] text-slate-400">
+                                  {formatBytes(att.sizeBytes)}
+                                  {att.sizeBytes > 0 && att.subtitle ? ' · ' : ''}
+                                  {att.subtitle}
+                                </p>
+                              </div>
+                            </div>
+                            {ref && (
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleDownloadAttachment(att)}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                  title="Scarica allegato"
+                                >
+                                  {busy ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3 w-3" />
+                                  )}
+                                </button>
+                                {!selectedCase.isClosed && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleSaveAttachmentToDrive(att)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                                    title="Salva su Google Drive"
+                                  >
+                                    <UploadCloud className="h-3 w-3" />
+                                    Drive
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
               </div>
 

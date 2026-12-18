@@ -18,6 +18,7 @@ export interface DetachedChatTarget {
   knownUserEmails?: Record<string, string>;
   knownUserPhotos?: Record<string, string>;
   memberCount?: number;
+  hasInvitedPending?: boolean;
 }
 
 export interface PendingLocalAttachment {

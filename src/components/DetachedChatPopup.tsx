@@ -40,6 +40,7 @@ import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/pre
 import { ExternalMonitorPortal, openExternalMonitorWindow } from '../lib/externalMonitorWindow';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
+import { computeChatMessageTickState, MessageStatusTicks } from './MessageStatusTicks';
 import {
   ChatAttachmentBubble,
   DetachedChatTarget,
@@ -123,6 +124,9 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
   );
   const [memberEmails, setMemberEmails] = useState<string[]>([]);
   const [memberCount, setMemberCount] = useState<number>(target.memberCount || 0);
+  const [hasInvitedPending, setHasInvitedPending] = useState<boolean>(
+    Boolean(target.hasInvitedPending)
+  );
   const [resolvedMemberTitle, setResolvedMemberTitle] = useState<string>('');
 
   // Floating position / maximize / external 2nd-monitor state
@@ -183,6 +187,7 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
     setUserEmailMap(target.knownUserEmails || {});
     setUserPhotoMap(target.knownUserPhotos || {});
     setMemberCount(target.memberCount || 0);
+    setHasInvitedPending(Boolean(target.hasInvitedPending));
     setMemberEmails([]);
     setResolvedMemberTitle('');
     setMessages([]);
@@ -270,6 +275,11 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
         if (detectedSelfId && detectedSelfId !== myChatUserIdRef.current) {
           setMyChatUserId(detectedSelfId);
         }
+        setHasInvitedPending(
+          humans.some(
+            (m) => (!detectedSelfId || m.member?.name !== detectedSelfId) && m.state === 'INVITED'
+          )
+        );
         const nonSelfNames = humans
           .filter((m) => !detectedSelfId || m.member?.name !== detectedSelfId)
           .map((m) => m.member?.displayName?.trim() || '')
@@ -958,11 +968,21 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
             </p>
           </div>
         ) : (
-          messages.map((m) => {
+          messages.map((m, msgIdx) => {
             const isSelf = Boolean(
               (myChatUserId && m.sender?.name === myChatUserId) ||
                 (userName && m.sender?.displayName?.toLowerCase() === userName.toLowerCase())
             );
+            const chatTick = computeChatMessageTickState({
+              msg: m,
+              msgIndex: msgIdx,
+              allMessages: messages,
+              isSelf,
+              isBotDm: Boolean(space.singleUserBotDm),
+              hasInvitedPending,
+              myMemberId: myChatUserId,
+              userName,
+            });
             const senderLabel = isSelf
               ? 'Tu'
               : m.sender?.displayName ||
@@ -1009,18 +1029,27 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
                       {senderLabel}
                     </span>
                     <span
-                      className={`font-mono text-[10px] tabular-nums ${
+                      className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
                         isSelf ? 'text-white/75' : 'text-slate-400'
                       }`}
                     >
-                      {m.createTime
-                        ? new Date(m.createTime).toLocaleString('it-IT', {
-                            day: '2-digit',
-                            month: 'short',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })
-                        : ''}
+                      <span>
+                        {m.createTime
+                          ? new Date(m.createTime).toLocaleString('it-IT', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : ''}
+                      </span>
+                      {chatTick && (
+                        <MessageStatusTicks
+                          state={chatTick.state}
+                          tone="blueBubble"
+                          tooltip={chatTick.tooltip}
+                        />
+                      )}
                     </span>
                   </div>
                   {(m.text || m.formattedText) && (

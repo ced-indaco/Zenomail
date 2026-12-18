@@ -46,6 +46,7 @@ import { CHAT_STICKERS, ChatStickerDef, renderStickerToPngBlob } from '../lib/ch
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { EmojiPickerPanel } from './EmojiPickerPanel';
 import { UserAvatar } from './UserAvatar';
+import { computeChatMessageTickState, MessageStatusTicks } from './MessageStatusTicks';
 import {
   ChatAttachmentBubble,
   DetachedChatTarget,
@@ -114,6 +115,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     Record<string, GroupSpaceMemberItem[]>
   >({});
   const [myChatUserIds, setMyChatUserIds] = useState<Record<string, string>>({});
+  const [spaceInvitedPendingMap, setSpaceInvitedPendingMap] = useState<Record<string, boolean>>({});
   const [activeSpace, setActiveSpace] = useState<ChatSpace | null>(null);
   const [mobileThreadOpen, setMobileThreadOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -332,6 +334,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const emailUpdates: Record<string, string> = {};
       const partnerIdUpdates: Record<string, string> = {};
       const selfIdUpdates: Record<string, string> = {};
+      const invitedPendingUpdates: Record<string, boolean> = {};
       const userEmailUpdates: Record<string, string> = {};
       const userPhotoUpdates: Record<string, string> = {};
       const discoveredEmails: string[] = [];
@@ -367,6 +370,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
             if (selfMember?.member?.name) {
               selfIdUpdates[sp.name] = selfMember.member.name;
             }
+            invitedPendingUpdates[sp.name] = humanMembers.some(
+              (m) =>
+                (!selfMember || m.member?.name !== selfMember.member?.name) &&
+                m.state === 'INVITED'
+            );
 
             if (isGroup) {
               const otherHumans = humanMembers.filter(
@@ -616,6 +624,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (Object.keys(selfIdUpdates).length > 0) {
         setMyChatUserIds((prev) => ({ ...prev, ...selfIdUpdates }));
       }
+      if (Object.keys(invitedPendingUpdates).length > 0) {
+        setSpaceInvitedPendingMap((prev) => ({ ...prev, ...invitedPendingUpdates }));
+      }
       if (discoveredEmails.length > 0) {
         onDiscoverPresenceEmails?.(discoveredEmails);
       }
@@ -813,6 +824,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
         });
 
         setGroupSpaceMembers((prev) => ({ ...prev, [spaceName]: finalMembers }));
+        setSpaceInvitedPendingMap((prev) => ({
+          ...prev,
+          [spaceName]: finalMembers.some(
+            (m) => (!detectedSelfId || m.userId !== detectedSelfId) && m.state === 'INVITED'
+          ),
+        }));
         if (detectedSelfId) {
           setMyChatUserIds((prev) =>
             prev[spaceName] === detectedSelfId ? prev : { ...prev, [spaceName]: detectedSelfId }
@@ -2148,6 +2165,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           knownUserEmails: chatUserEmailMap,
                           knownUserPhotos: chatUserPhotoMap,
                           memberCount: groupSpaceMembers[activeSpace.name]?.length,
+                          hasInvitedPending: spaceInvitedPendingMap[activeSpace.name],
                         });
                       }}
                       className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
@@ -2217,13 +2235,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </div>
               ) : (
                 <>
-                  {messages.map((m) => {
+                  {messages.map((m, msgIdx) => {
                     const myMemberId = activeSpace ? myChatUserIds[activeSpace.name] : undefined;
                     const isSelf = Boolean(
                       (myMemberId && m.sender?.name === myMemberId) ||
                         (userName &&
                           m.sender?.displayName?.toLowerCase() === userName.toLowerCase())
                     );
+                    const chatTick = computeChatMessageTickState({
+                      msg: m,
+                      msgIndex: msgIdx,
+                      allMessages: messages,
+                      isSelf,
+                      isBotDm: Boolean(activeSpace?.singleUserBotDm),
+                      hasInvitedPending: Boolean(
+                        activeSpace && spaceInvitedPendingMap[activeSpace.name]
+                      ),
+                      myMemberId,
+                      userName,
+                    });
                     const partnerTitle = getSpaceTitle(activeSpace);
                     const partnerMail = getSpaceEmail(activeSpace);
                     const senderLabel = isSelf
@@ -2274,18 +2304,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               {senderLabel}
                             </span>
                             <span
-                              className={`font-mono text-[10px] tabular-nums ${
+                              className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
                                 isSelf ? 'text-white/75' : 'text-slate-400'
                               }`}
                             >
-                              {m.createTime
-                                ? new Date(m.createTime).toLocaleString('it-IT', {
-                                    day: '2-digit',
-                                    month: 'short',
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })
-                                : ''}
+                              <span>
+                                {m.createTime
+                                  ? new Date(m.createTime).toLocaleString('it-IT', {
+                                      day: '2-digit',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })
+                                  : ''}
+                              </span>
+                              {chatTick && (
+                                <MessageStatusTicks
+                                  state={chatTick.state}
+                                  tone="blueBubble"
+                                  tooltip={chatTick.tooltip}
+                                />
+                              )}
                             </span>
                           </div>
                           {(m.text || m.formattedText) && (
