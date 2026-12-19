@@ -1156,6 +1156,82 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ZenoPstRegistryEntry": {
+      "title": "ZenoPstRegistryEntry",
+      "description": "Lightweight metadata index recording which device/browser/PWA interface stores each user's local .PST archive (never stores .PST file content or emails).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ownerEmailHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["imported", "zeno"],
+          "maxLength": 16
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "totalMessages": {
+          "type": "integer"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "savedAtMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerEmailHash",
+        "filename",
+        "kind",
+        "sizeBytes",
+        "totalMessages",
+        "deviceId",
+        "deviceLabel",
+        "savedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1260,6 +1336,12 @@
         "$ref": "#/entities/ZenoPortalLink"
       },
       "description": "Shared corporate Portal links readable by internal workspace users and writable exclusively by fbalboni@indaco-servizi.eu and ced@indaco-servizi.eu."
+    },
+    "/zeno_pst_registry/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/ZenoPstRegistryEntry"
+      },
+      "description": "Per-user lightweight metadata registry indicating which device/browser/PWA interface holds each local .PST archive."
     }
   }
 }

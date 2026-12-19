@@ -2567,5 +2567,118 @@ service cloud.firestore {
       allow delete: if isPortalAdmin()
         && isValidDocId(linkId);
     }
+
+    function isValidPstRegistryEntry(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceId',
+          'deviceLabel',
+          'savedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceId',
+          'deviceLabel',
+          'savedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.filename is string
+        && data.filename.size() >= 1
+        && data.filename.size() <= 200
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 16
+        && data.kind in ['imported', 'zeno']
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 53687091200
+        && data.totalMessages is int
+        && data.totalMessages >= 0
+        && data.totalMessages <= 5000000
+        && data.deviceId is string
+        && data.deviceId.size() >= 4
+        && data.deviceId.size() <= 80
+        && data.deviceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.deviceLabel is string
+        && data.deviceLabel.size() >= 1
+        && data.deviceLabel.size() <= 120
+        && data.savedAtMs is int
+        && data.savedAtMs >= 0
+        && data.savedAtMs <= 9999999999999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_pst_registry/{entryId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && isValidPstRegistryEntry(incoming())
+        && incoming().id == entryId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && isValidPstRegistryEntry(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().deviceId == existing().deviceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceLabel',
+          'savedAtMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+    }
   }
 }

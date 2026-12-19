@@ -160,7 +160,7 @@ export const ShareThreadModal: React.FC<ShareThreadModalProps> = ({
       });
       onShared(res.sharedThreadId, res.updatedExisting);
     } catch (err) {
-      let msg = 'Impossibile condividere il thread in Threads.';
+      let msg = 'Impossibile aggiungere l’email a Discussioni.';
       if (err instanceof Error && err.message?.trim()) {
         const raw = err.message.trim();
         if (raw.startsWith('{')) {
@@ -192,7 +192,7 @@ export const ShareThreadModal: React.FC<ShareThreadModalProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Condividi thread con il team"
+      aria-label="Aggiungi email a Discussione"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
       }}
@@ -204,7 +204,7 @@ export const ShareThreadModal: React.FC<ShareThreadModalProps> = ({
             <div className="flex items-center gap-2">
               <Users className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
               <h2 className="font-display truncate text-base font-bold text-slate-900 dark:text-white">
-                Condividi thread con il team
+                Aggiungi a Discussione
               </h2>
             </div>
             <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
@@ -401,7 +401,7 @@ export const ShareThreadModal: React.FC<ShareThreadModalProps> = ({
               ) : (
                 <>
                   <Send className="h-3.5 w-3.5" />
-                  Condividi in Threads
+                  Aggiungi a Discussione
                 </>
               )}
             </button>

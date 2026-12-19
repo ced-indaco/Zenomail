@@ -14,16 +14,20 @@ import {
   Forward,
   GripVertical,
   HardDriveUpload,
+  Laptop,
   Loader2,
   Mail,
   MailCheck,
+  Monitor,
   Paperclip,
   Plus,
   Search,
+  Smartphone,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   parsePstArchive,
   PstAttachmentItem,
@@ -45,6 +49,16 @@ import {
   flattenPstFolderTree,
   formatPstSize,
 } from '../lib/pstTransfer';
+import { auth } from '../lib/workspaceAuth';
+import {
+  deletePstRegistryEntryByFilename,
+  deletePstRegistryEntryById,
+  getCurrentZenoInterfaceLabel,
+  getOrCreatePstDeviceId,
+  subscribePstRegistry,
+  upsertPstRegistryEntry,
+  ZenoPstRegistryEntry,
+} from '../lib/pstRegistryService';
 import { uploadFileToDrive, WorkspaceContact } from '../lib/workspaceApis';
 import {
   createLabel,
@@ -120,6 +134,14 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   selectedFolderRef.current = selectedFolder;
   const [selectedEmail, setSelectedEmail] = useState<PstEmailItem | null>(null);
   const [checkedEmailIds, setCheckedEmailIds] = useState<string[]>([]);
+
+  // Cross-device PST registry (metadata only: filename + which PWA/browser/PC holds it)
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+  const [registryEntries, setRegistryEntries] = useState<ZenoPstRegistryEntry[]>([]);
+  const [registryReady, setRegistryReady] = useState(false);
+  const currentDeviceId = useMemo(() => getOrCreatePstDeviceId(), []);
+  const currentInterfaceLabel = useMemo(() => getCurrentZenoInterfaceLabel(), []);
+  const localBackfilledRef = useRef<Set<string>>(new Set());
 
   // Create new Zeno .PST & new folder inside .PST
   const [showCreatePstBar, setShowCreatePstBar] = useState(false);
@@ -277,6 +299,84 @@ export const PstViewer: React.FC<PstViewerProps> = ({
       unsub();
     };
   }, [applyParsedArchive]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUid(user?.uid || null);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUid) {
+      setRegistryEntries([]);
+      setRegistryReady(false);
+      return;
+    }
+    setRegistryReady(false);
+    const unsub = subscribePstRegistry({
+      userUid: firebaseUid,
+      onUpdate: (entries) => {
+        setRegistryEntries(entries);
+        setRegistryReady(true);
+      },
+      onError: () => {
+        setRegistryReady(true);
+      },
+    });
+    return unsub;
+  }, [firebaseUid]);
+
+  // One-time per session backfill for local .PST archives imported before registry sync existed
+  useEffect(() => {
+    if (!firebaseUid || !registryReady || savedArchives.length === 0) return;
+    const myEntriesByName = new Map<string, ZenoPstRegistryEntry>();
+    for (const entry of registryEntries) {
+      if (entry.deviceId === currentDeviceId) {
+        myEntriesByName.set(entry.filename.trim().toLowerCase(), entry);
+      }
+    }
+
+    for (const meta of savedArchives) {
+      const key = `${meta.id}:${meta.sizeBytes}:${meta.savedAt}`;
+      if (localBackfilledRef.current.has(key)) continue;
+
+      const normName = meta.filename.trim().toLowerCase();
+      const existing = myEntriesByName.get(normName);
+      const activeMatches =
+        activeSavedId === meta.id && archiveInfo?.filename === meta.filename;
+      const desiredMsgCount = activeMatches ? archiveInfo.totalMessages : existing?.totalMessages || 0;
+
+      const alreadySynced =
+        existing &&
+        existing.sizeBytes === meta.sizeBytes &&
+        existing.deviceLabel === currentInterfaceLabel &&
+        existing.kind === (meta.kind === 'zeno' ? 'zeno' : 'imported') &&
+        (desiredMsgCount === 0 || existing.totalMessages === desiredMsgCount);
+
+      localBackfilledRef.current.add(key);
+      if (alreadySynced) continue;
+
+      void upsertPstRegistryEntry({
+        filename: meta.filename,
+        kind: meta.kind === 'zeno' ? 'zeno' : 'imported',
+        sizeBytes: meta.sizeBytes,
+        totalMessages: desiredMsgCount,
+        savedAtMs: meta.savedAt,
+      }).catch(() => {
+        localBackfilledRef.current.delete(key);
+      });
+    }
+  }, [
+    firebaseUid,
+    registryReady,
+    savedArchives,
+    registryEntries,
+    currentDeviceId,
+    currentInterfaceLabel,
+    activeSavedId,
+    archiveInfo,
+  ]);
 
   useEffect(() => {
     const urls = dragExportUrlsRef.current;
@@ -472,8 +572,16 @@ export const PstViewer: React.FC<PstViewerProps> = ({
         const list = await listSavedPstArchives();
         setSavedArchives(list);
         setActiveSavedId(savedMeta.id);
+        localBackfilledRef.current.add(`${savedMeta.id}:${savedMeta.sizeBytes}:${savedMeta.savedAt}`);
+        void upsertPstRegistryEntry({
+          filename: pstFile.name,
+          kind: 'imported',
+          sizeBytes: pstFile.size,
+          totalMessages: parsed.totalMessages,
+          savedAtMs: savedMeta.savedAt,
+        }).catch(() => {});
         onNotify(
-          `Archivio "${pstFile.name}" salvato sul PC (${parsed.totalMessages} email).`,
+          `Archivio "${pstFile.name}" salvato in locale (${parsed.totalMessages} email).`,
           'success'
         );
       } catch {
@@ -573,6 +681,10 @@ export const PstViewer: React.FC<PstViewerProps> = ({
   const handleDeleteSavedArchive = async (meta: SavedPstMeta) => {
     try {
       await deleteSavedPstArchive(meta.id);
+      void deletePstRegistryEntryByFilename(meta.filename).catch(() => {});
+      for (const k of Array.from(localBackfilledRef.current)) {
+        if (k.startsWith(`${meta.id}:`)) localBackfilledRef.current.delete(k);
+      }
       const updated = await listSavedPstArchives();
       setSavedArchives(updated);
       if (activeSavedId === meta.id) {
@@ -591,6 +703,15 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     }
   };
 
+  const handleDismissRemoteRegistryEntry = async (entry: ZenoPstRegistryEntry) => {
+    try {
+      await deletePstRegistryEntryById(entry.id);
+      onNotify(`Avviso per "${entry.filename}" rimosso.`, 'success');
+    } catch {
+      onNotify('Impossibile rimuovere l’avviso per questo archivio.', 'error');
+    }
+  };
+
   const handleCreateNewPstArchive = async () => {
     const clean = newPstName.trim();
     if (!clean || creatingPst) return;
@@ -599,10 +720,18 @@ export const PstViewer: React.FC<PstViewerProps> = ({
       const meta = await createZenoPstArchive(clean);
       setNewPstName('');
       setShowCreatePstBar(false);
+      localBackfilledRef.current.add(`${meta.id}:${meta.sizeBytes}:${meta.savedAt}`);
+      void upsertPstRegistryEntry({
+        filename: meta.filename,
+        kind: 'zeno',
+        sizeBytes: meta.sizeBytes,
+        totalMessages: 0,
+        savedAtMs: meta.savedAt,
+      }).catch(() => {});
       const updated = await listSavedPstArchives();
       setSavedArchives(updated);
       await openSavedById(meta.id);
-      onNotify(`Archivio "${meta.filename}" creato e memorizzato su questo PC.`, 'success');
+      onNotify(`Archivio "${meta.filename}" creato e memorizzato in locale.`, 'success');
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Impossibile creare il nuovo archivio .PST.',
@@ -1025,6 +1154,20 @@ export const PstViewer: React.FC<PstViewerProps> = ({
     filteredEntries.length > 0 && checkedEmailIds.length === filteredEntries.length;
 
   const activeArchiveMeta = savedArchives.find((a) => a.id === activeSavedId) || null;
+  const remoteOnlyEntries = useMemo(
+    () => registryEntries.filter((entry) => entry.deviceId !== currentDeviceId),
+    [registryEntries, currentDeviceId]
+  );
+
+  const renderDeviceIcon = (label: string) => {
+    if (/iPhone/i.test(label) || (/Android/i.test(label) && !/Tablet/i.test(label))) {
+      return <Smartphone className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />;
+    }
+    if (/PWA/i.test(label)) {
+      return <Laptop className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />;
+    }
+    return <Monitor className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />;
+  };
 
   return (
     <div className="flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
@@ -1044,7 +1187,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           {activeSavedId && (
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
               <Database className="h-3 w-3" />
-              Memorizzato in locale
+              Memorizzato in locale ({currentInterfaceLabel})
             </span>
           )}
         </div>
@@ -1166,7 +1309,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
           Ripristino archivi .PST salvati localmente...
         </div>
       ) : !archiveInfo ? (
-        <div className="flex flex-1 items-center justify-center p-6">
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 overflow-y-auto p-6">
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
@@ -1206,9 +1349,88 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               </button>
             </div>
           </div>
+
+          {remoteOnlyEntries.length > 0 && (
+            <div className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Archivi .PST presenti su altre interfacce / dispositivi
+              </p>
+              <ul className="mt-2.5 divide-y divide-slate-100 dark:divide-slate-800">
+                {remoteOnlyEntries.map((entry) => (
+                  <li key={entry.id} className="flex items-center justify-between gap-3 py-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {renderDeviceIcon(entry.deviceLabel)}
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {entry.filename}{' '}
+                          <span className="font-normal text-slate-500 dark:text-slate-400">
+                            inserito in{' '}
+                          </span>
+                          <span className="font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                            {entry.deviceLabel}
+                          </span>
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                          {entry.totalMessages > 0 ? `${entry.totalMessages} email · ` : ''}
+                          {formatPstSize(entry.sizeBytes)}
+                          {entry.savedAtMs
+                            ? ` · ${new Date(entry.savedAtMs).toLocaleDateString('it-IT')}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissRemoteRegistryEntry(entry)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-red-600 dark:hover:bg-slate-800 dark:hover:text-red-400"
+                      title="Rimuovi questo avviso (es. archivio già eliminato su quel dispositivo)"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                I file .PST restano memorizzati localmente nel dispositivo dove li hai caricati: aprili lì per consultarne le email.
+              </p>
+            </div>
+          )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {remoteOnlyEntries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-sky-200/80 bg-sky-50/80 px-4 py-2 text-xs text-slate-700 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-slate-200">
+              <span className="font-semibold text-slate-600 dark:text-slate-300">
+                Altri .PST:
+              </span>
+              {remoteOnlyEntries.map((entry) => (
+                <span
+                  key={entry.id}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-white px-2 py-0.5 text-[11px] shadow-xs ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-700"
+                >
+                  {renderDeviceIcon(entry.deviceLabel)}
+                  <strong className="font-semibold text-slate-900 dark:text-white">
+                    {entry.filename}
+                  </strong>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    inserito in{' '}
+                    <span className="font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                      {entry.deviceLabel}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDismissRemoteRegistryEntry(entry)}
+                    className="ml-0.5 rounded p-0.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                    title="Rimuovi questo avviso"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* PST Folder Tree */}
           <aside className="zeno-scroll w-56 shrink-0 overflow-y-auto border-r border-slate-200 bg-[#F8FAFC] p-2.5 dark:border-slate-800 dark:bg-slate-900/80">
             <div className="flex items-center justify-between px-2 py-1">
@@ -1714,6 +1936,7 @@ export const PstViewer: React.FC<PstViewerProps> = ({
               </div>
             )}
           </section>
+          </div>
         </div>
       )}
 

@@ -303,9 +303,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       {
         id: 'act-threads',
         section: 'Azioni',
-        title: 'Apri Threads (Commenti interni)',
+        title: 'Apri Discussioni (Commenti interni)',
         subtitle: 'Discuti privatamente email dei clienti con il team',
-        keywords: 'threads condivisione commenti interni team privati clienti',
+        keywords: 'discussioni threads condivisione commenti interni team privati clienti',
         icon: <MessagesSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
         onSelect: run(() => onNavigateModule('threads')),
       },
@@ -401,9 +401,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       },
       {
         id: 'threads',
-        title: 'Vai a Threads',
+        title: 'Vai a Discussioni',
         subtitle: 'Condivisione email e commenti interni del team',
-        keywords: 'threads condivisione commenti interni team clienti discussione',
+        keywords: 'discussioni threads condivisione commenti interni team clienti discussione',
         icon: <MessagesSquare className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {

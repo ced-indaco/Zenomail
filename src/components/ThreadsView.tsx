@@ -97,7 +97,7 @@ function formatThreadError(err: unknown, fallback: string): string {
       const parsed = JSON.parse(raw) as { error?: string };
       if (parsed?.error) {
         if (/permission|insufficient/i.test(parsed.error)) {
-          return 'Permessi insufficienti sul database Threads. Verifica l’accesso o riprova.';
+          return 'Permessi insufficienti sul database Discussioni. Verifica l’accesso o riprova.';
         }
         return String(parsed.error);
       }
@@ -517,11 +517,11 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
           <div className="flex items-center gap-2">
             <MessagesSquare className="h-5 w-5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
             <h1 className="font-display truncate text-base font-bold text-slate-900 dark:text-white">
-              Threads
+              Discussioni
             </h1>
           </div>
           <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
-            Condivisione email dei clienti e commenti privati del team senza inoltri esterni
+            Condivisione email dei clienti e discussioni private del team senza inoltri esterni
           </p>
         </div>
 
@@ -531,7 +531,7 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
             onClick={() => setRefreshTick((n) => n + 1)}
             disabled={loadingThreads}
             className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            title="Ricarica thread condivisi"
+            title="Ricarica discussioni condivise"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingThreads ? 'animate-spin' : ''}`} />
             Aggiorna
@@ -732,7 +732,7 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
                         type="button"
                         onClick={() => setSelectedId(null)}
                         className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
-                        aria-label="Torna alla lista Threads"
+                        aria-label="Torna alla lista Discussioni"
                       >
                         <ArrowLeft className="h-4 w-4" />
                       </button>
@@ -1304,7 +1304,7 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
           <div className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
               <div>
-                <h3 className="font-display text-sm font-bold">Scegli email da condividere in Threads</h3>
+                <h3 className="font-display text-sm font-bold">Scegli email da aggiungere a Discussione</h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Seleziona una conversazione dalla Posta in arrivo
                 </p>
@@ -1386,8 +1386,8 @@ export const ThreadsView: React.FC<ThreadsViewProps> = ({
           setStatusFilter('all');
           onNotify(
             updatedExisting
-              ? 'Thread condiviso aggiornato con i nuovi partecipanti.'
-              : 'Thread condiviso nello spazio privato Threads.',
+              ? 'Discussione aggiornata con i nuovi partecipanti.'
+              : 'Email aggiunta allo spazio privato Discussioni.',
             'success'
           );
         }}

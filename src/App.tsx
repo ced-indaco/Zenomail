@@ -2314,7 +2314,7 @@ export default function App() {
     { id: 'sheets', label: 'Fogli', title: 'Google Sheets (Editor)' },
     { id: 'docs', label: 'Docs', title: 'Google Docs (Editor)' },
     { id: 'notes', label: 'Note', title: 'Note rapide su Google Drive' },
-    { id: 'threads', label: 'Threads', title: 'Condivisione thread e commenti interni del team' },
+    { id: 'threads', label: 'Discussioni', title: 'Condivisione email e discussioni interne del team' },
     {
       id: 'lifecycle',
       label: 'Progetti',
