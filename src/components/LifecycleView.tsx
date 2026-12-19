@@ -32,6 +32,7 @@ import {
   Trash2,
   Unlink,
   UploadCloud,
+  Users,
   Workflow,
   X,
 } from 'lucide-react';
@@ -91,6 +92,7 @@ import { WorkspaceQuickEditDrawer } from './WorkspaceQuickEditDrawer';
 interface LifecycleViewProps {
   token: string;
   userEmail: string;
+  userName?: string;
   isMobile: boolean;
   items: ZenoEmailLifecycle[];
   templates: ZenoLifecycleTemplate[];
@@ -181,6 +183,7 @@ function renderEventIcon(kind: LifecycleEventKind) {
 export const LifecycleView: React.FC<LifecycleViewProps> = ({
   token,
   userEmail,
+  userName,
   isMobile,
   items,
   templates,
@@ -1551,6 +1554,15 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                               <h3 className="mt-1.5 line-clamp-2 text-xs font-semibold leading-snug text-slate-900 dark:text-white">
                                 {item.subject}
                               </h3>
+                              {item.recordKind === 'project' && (item.sharedWithHashes?.length || 0) > 1 && (
+                                <span
+                                  className="mt-1 inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                                  title={`Progetto condiviso (${(item.sharedWithHashes?.length || 1) - 1} colleghi)`}
+                                >
+                                  <Users className="h-2.5 w-2.5" />
+                                  Condiviso ({(item.sharedWithHashes?.length || 1) - 1})
+                                </span>
+                              )}
 
                               {(item.projectRef || item.estimatedValue) && (
                                 <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
@@ -1691,6 +1703,12 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                                   Progetto
                                 </span>
                               )}
+                              {isProject && (item.sharedWithHashes?.length || 0) > 1 && (
+                                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                  <Users className="h-2.5 w-2.5" />
+                                  Condiviso ({(item.sharedWithHashes?.length || 1) - 1})
+                                </span>
+                              )}
                               <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                                 {item.subject}
                               </p>
@@ -1791,6 +1809,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
             project={selectedCase}
             token={token}
             userEmail={userEmail}
+            userName={userName}
             isMobile={isMobile}
             contacts={contacts}
             onClose={() => setSelectedCaseId(null)}

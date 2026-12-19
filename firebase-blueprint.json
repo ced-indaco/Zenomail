@@ -717,6 +717,25 @@
         "ownerEmailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
         "recordKind": { "type": "string", "enum": ["lifecycle", "project"], "maxLength": 16 },
         "linkedThreadIds": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 80 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "sharedWithHashes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+          "maxItems": 25
+        },
+        "sharedWith": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "emailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+              "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+              "displayName": { "type": "string", "minLength": 1, "maxLength": 120 }
+            },
+            "required": ["emailHash", "email", "displayName"]
+          },
+          "maxItems": 25
+        },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1287,19 +1306,19 @@
       "schema": {
         "$ref": "#/entities/ZenoEmailLifecycle"
       },
-      "description": "Private Email Lifecycle tracking instances bound to Gmail threads and restricted strictly to their verified owner."
+      "description": "Email Lifecycle and Project tracking instances restricted strictly to their verified owner and explicitly invited collaborators."
     },
     "/zeno_lifecycles/{caseId}/events/{eventId}": {
       "schema": {
         "$ref": "#/entities/ZenoLifecycleEvent"
       },
-      "description": "Immutable Email Lifecycle and Project timeline audit events bound synchronously to the parent owner."
+      "description": "Immutable Email Lifecycle and Project timeline audit events accessible to the parent owner and invited collaborators."
     },
     "/zeno_lifecycles/{caseId}/items/{itemId}": {
       "schema": {
         "$ref": "#/entities/ZenoProjectItem"
       },
-      "description": "Linked threads, attachments, Drive docs, contacts, Google Tasks, Calendar events, and notes bound to a parent Zeno Project or Lifecycle."
+      "description": "Linked threads, attachments, Drive docs, contacts, Google Tasks, Calendar events, and notes bound to a parent Zeno Project or Lifecycle (accessible to owner and invited collaborators)."
     },
     "/zeno_collab_drafts/{draftId}": {
       "schema": {

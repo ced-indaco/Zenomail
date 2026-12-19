@@ -72,12 +72,16 @@ import {
   type WorkspaceEvent,
 } from '../lib/workspaceApis';
 import { parseWorkspaceDocUrl, type WorkspaceDocLink } from '../lib/workspaceLinks';
+import { auth } from '../lib/workspaceAuth';
+import { normalizeEmailKey } from '../lib/presenceService';
 import type { ComposeInitialState } from './ComposeModal';
+import { ShareProjectModal } from './ShareProjectModal';
 
 interface ProjectDetailDrawerProps {
   project: ZenoEmailLifecycle;
   token: string;
   userEmail: string;
+  userName?: string;
   isMobile: boolean;
   contacts: WorkspaceContact[];
   onClose: () => void;
@@ -162,6 +166,7 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
   project,
   token,
   userEmail,
+  userName,
   isMobile,
   contacts,
   onClose,
@@ -189,6 +194,21 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
   const [statusBusy, setStatusBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+
+  const isProjectOwner = useMemo(() => {
+    const uid = auth.currentUser?.uid;
+    if (uid && project.ownerUid) return project.ownerUid === uid;
+    return normalizeEmailKey(project.ownerEmail) === normalizeEmailKey(userEmail);
+  }, [project.ownerUid, project.ownerEmail, userEmail]);
+
+  const sharedColleagueCount = useMemo(() => {
+    const ownerEmail = normalizeEmailKey(project.ownerEmail || '');
+    if (Array.isArray(project.sharedWith) && project.sharedWith.length > 0) {
+      return project.sharedWith.filter((p) => normalizeEmailKey(p.email) !== ownerEmail).length;
+    }
+    return Math.max(0, (project.sharedWithHashes?.length || 0) - 1);
+  }, [project.sharedWith, project.sharedWithHashes, project.ownerEmail]);
 
   // Overview timeline note
   const [newTimelineNote, setNewTimelineNote] = useState('');
@@ -912,6 +932,19 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
                   · {project.projectRef}
                 </span>
               )}
+              {!isProjectOwner ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                  <Users className="h-3 w-3" />
+                  Condiviso da {project.ownerName || project.ownerEmail}
+                </span>
+              ) : (
+                sharedColleagueCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                    <Users className="h-3 w-3" />
+                    Condiviso ({sharedColleagueCount})
+                  </span>
+                )
+              )}
             </div>
             <h2 className="mt-1 text-sm font-bold leading-snug text-slate-900 dark:text-white">
               {project.subject}
@@ -935,25 +968,42 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
 
         {/* Action Strip */}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={statusBusy}
-            onClick={() => void handleToggleOpenClosed()}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 ${
-              project.isClosed
-                ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
-            }`}
-          >
-            {statusBusy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : project.isClosed ? (
-              <RotateCcw className="h-3.5 w-3.5" />
-            ) : (
-              <CheckCircle2 className="h-3.5 w-3.5" />
-            )}
-            {project.isClosed ? 'Riapri progetto' : 'Chiudi progetto'}
-          </button>
+          {isProjectOwner && (
+            <button
+              type="button"
+              disabled={statusBusy}
+              onClick={() => void handleToggleOpenClosed()}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 ${
+                project.isClosed
+                  ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+              }`}
+            >
+              {statusBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : project.isClosed ? (
+                <RotateCcw className="h-3.5 w-3.5" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              )}
+              {project.isClosed ? 'Riapri progetto' : 'Chiudi progetto'}
+            </button>
+          )}
+
+          {isProjectOwner && (
+            <button
+              type="button"
+              onClick={() => setShareModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                sharedColleagueCount > 0
+                  ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              {sharedColleagueCount > 0 ? `Condiviso (${sharedColleagueCount})` : 'Condividi'}
+            </button>
+          )}
 
           {project.counterpartyEmail && (
             <button
@@ -972,7 +1022,13 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
             </button>
           )}
 
-          {!confirmDelete ? (
+          {!isProjectOwner && (
+            <span className="ml-auto text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Collaboratore
+            </span>
+          )}
+
+          {isProjectOwner && (!confirmDelete ? (
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
@@ -999,7 +1055,7 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
                 No
               </button>
             </div>
-          )}
+          ))}
         </div>
 
         {/* Sub-navigation tabs */}
@@ -1428,7 +1484,11 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
                       )}
                     </div>
                     {th.notes && (
-                      <p className="mt-1.5 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-300">
+                      <p
+                        className={`mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 ${
+                          sharedColleagueCount > 0 ? 'line-clamp-5' : 'line-clamp-2'
+                        }`}
+                      >
                         {th.notes}
                       </p>
                     )}
@@ -2285,6 +2345,16 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
           </div>
         )}
       </div>
+
+      <ShareProjectModal
+        open={shareModalOpen}
+        project={project}
+        userEmail={userEmail}
+        userName={userName || userEmail}
+        contacts={contacts}
+        onClose={() => setShareModalOpen(false)}
+        onNotify={onNotify}
+      />
     </aside>
   );
 };

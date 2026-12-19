@@ -128,6 +128,12 @@ export interface ZenoLifecycleTemplate {
   stages: LifecycleStageDef[];
 }
 
+export interface ProjectCollaborator {
+  emailHash: string;
+  email: string;
+  displayName: string;
+}
+
 export interface ZenoEmailLifecycle {
   id: string;
   recordKind: LifecycleRecordKind;
@@ -165,6 +171,9 @@ export interface ZenoEmailLifecycle {
   ownerUid: string;
   ownerEmail: string;
   ownerEmailHash: string;
+  ownerName?: string;
+  sharedWithHashes?: string[];
+  sharedWith?: ProjectCollaborator[];
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -814,6 +823,9 @@ const LIFECYCLE_ALLOWED_KEYS = new Set([
   ...LIFECYCLE_REQUIRED_KEYS,
   'recordKind',
   'linkedThreadIds',
+  'ownerName',
+  'sharedWithHashes',
+  'sharedWith',
 ]);
 
 async function diagnoseLifecyclePermissionError(
@@ -1329,6 +1341,26 @@ function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLi
       ? [gmailThreadId]
       : [];
 
+  const rawSharedHashes = Array.isArray(data.sharedWithHashes)
+    ? data.sharedWithHashes
+        .map((h) => String(h || '').trim().toLowerCase())
+        .filter((h) => /^[a-f0-9]{64}$/.test(h))
+        .slice(0, 25)
+    : [];
+  const rawSharedWith: ProjectCollaborator[] = Array.isArray(data.sharedWith)
+    ? data.sharedWith
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          const emailHash = String(obj.emailHash || '').trim().toLowerCase();
+          const email = normalizeEmailKey(String(obj.email || ''));
+          const displayName = String(obj.displayName || email || '').trim().slice(0, 120);
+          if (!/^[a-f0-9]{64}$/.test(emailHash) || email.length < 3 || !displayName) return null;
+          return { emailHash, email: email.slice(0, 254), displayName };
+        })
+        .filter((x): x is ProjectCollaborator => Boolean(x))
+        .slice(0, 25)
+    : [];
+
   return {
     id,
     recordKind,
@@ -1368,6 +1400,9 @@ function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLi
     ownerUid: String(data.ownerUid || ''),
     ownerEmail: String(data.ownerEmail || ''),
     ownerEmailHash: String(data.ownerEmailHash || ''),
+    ownerName: typeof data.ownerName === 'string' ? data.ownerName.slice(0, 120) : undefined,
+    sharedWithHashes: rawSharedHashes.length > 0 ? rawSharedHashes : undefined,
+    sharedWith: rawSharedWith.length > 0 ? rawSharedWith : undefined,
     createdAtMs: toMillis(data.createdAt),
     updatedAtMs: toMillis(data.updatedAt),
   };
@@ -2627,7 +2662,7 @@ export function subscribeEmailLifecycles(params: {
   onError?: (err: unknown) => void;
 }): Unsubscribe {
   let disposed = false;
-  let activeUnsub: Unsubscribe | null = null;
+  let activeUnsubs: Unsubscribe[] = [];
   let attachedUid = '';
   let fallbackTimer: number | null = null;
   let mutatedHandler: (() => void) | null = null;
@@ -2641,38 +2676,65 @@ export function subscribeEmailLifecycles(params: {
       window.removeEventListener(LIFECYCLES_MUTATED_EVENT, mutatedHandler);
       mutatedHandler = null;
     }
-    if (activeUnsub) {
-      activeUnsub();
-      activeUnsub = null;
-    }
+    for (const u of activeUnsubs) u();
+    activeUnsubs = [];
     attachedUid = '';
   };
 
-  const attach = (user: User | null) => {
+  const attach = async (user: User | null) => {
     if (disposed) return;
     if (!user || !user.emailVerified) {
       stop();
       params.onUpdate([]);
       return;
     }
-    if (attachedUid === user.uid && activeUnsub) return;
+    if (attachedUid === user.uid && activeUnsubs.length > 0) return;
     stop();
     attachedUid = user.uid;
 
+    const authEmail = normalizeEmailKey(user.email || '');
+    const authHash = authEmail ? await emailToPresenceId(authEmail).catch(() => '') : '';
+    if (disposed || attachedUid !== user.uid) return;
+
+    const ownedMap = new Map<string, ZenoEmailLifecycle>();
+    const sharedMap = new Map<string, ZenoEmailLifecycle>();
     let delivered = false;
+
+    const emitMerged = () => {
+      if (disposed) return;
+      const merged = new Map<string, ZenoEmailLifecycle>();
+      sharedMap.forEach((v, k) => merged.set(k, v));
+      ownedMap.forEach((v, k) => merged.set(k, v));
+      const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      params.onUpdate(list);
+    };
+
     const fetchRest = async () => {
       if (disposed || attachedUid !== user.uid) return;
       try {
-        const rows = await runQueryRest({
-          collectionId: LIFECYCLES_COLLECTION,
-          filters: [{ fieldPath: 'ownerUid', op: 'EQUAL', value: user.uid }],
-          limit: 150,
-        });
+        const queries = [
+          runQueryRest({
+            collectionId: LIFECYCLES_COLLECTION,
+            filters: [{ fieldPath: 'ownerUid', op: 'EQUAL', value: user.uid }],
+            limit: 150,
+          }),
+        ];
+        if (/^[a-f0-9]{64}$/.test(authHash)) {
+          queries.push(
+            runQueryRest({
+              collectionId: LIFECYCLES_COLLECTION,
+              filters: [{ fieldPath: 'sharedWithHashes', op: 'ARRAY_CONTAINS', value: authHash }],
+              limit: 100,
+            }).catch(() => [])
+          );
+        }
+        const [ownedRows, sharedRows = []] = await Promise.all(queries);
         if (disposed) return;
-        const list = rows
-          .map((r) => mapLifecycleDoc(r.id, r.data))
-          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        params.onUpdate(list);
+        ownedMap.clear();
+        ownedRows.forEach((r) => ownedMap.set(r.id, mapLifecycleDoc(r.id, r.data)));
+        sharedMap.clear();
+        sharedRows.forEach((r) => sharedMap.set(r.id, mapLifecycleDoc(r.id, r.data)));
+        emitMerged();
       } catch (err) {
         if (!delivered) params.onError?.(err);
       }
@@ -2688,39 +2750,69 @@ export function subscribeEmailLifecycles(params: {
       window.addEventListener(LIFECYCLES_MUTATED_EVENT, mutatedHandler);
     }
 
-    const q = query(
+    const qOwned = query(
       collection(db, LIFECYCLES_COLLECTION),
       where('ownerUid', '==', user.uid),
       limit(150)
     );
-    activeUnsub = onSnapshot(
-      q,
-      (snap) => {
-        if (disposed) return;
-        delivered = true;
-        const list = snap.docs
-          .map((d) => mapLifecycleDoc(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        params.onUpdate(list);
-      },
-      (err) => {
-        if (disposed) return;
-        if (isFirestoreQuotaError(err)) {
-          params.onError?.(
-            new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
-          );
-          return;
+    activeUnsubs.push(
+      onSnapshot(
+        qOwned,
+        (snap) => {
+          if (disposed) return;
+          delivered = true;
+          ownedMap.clear();
+          snap.docs.forEach((d) => {
+            ownedMap.set(d.id, mapLifecycleDoc(d.id, d.data() as Record<string, unknown>));
+          });
+          emitMerged();
+        },
+        (err) => {
+          if (disposed) return;
+          if (isFirestoreQuotaError(err)) {
+            params.onError?.(
+              new Error('Limite giornaliero Firestore raggiunto (reset automatico a mezzanotte Pacific).')
+            );
+            return;
+          }
+          if (params.onError) params.onError(err);
+          else handleFirestoreError(err, OperationType.LIST, LIFECYCLES_COLLECTION);
         }
-        if (params.onError) params.onError(err);
-        else handleFirestoreError(err, OperationType.LIST, LIFECYCLES_COLLECTION);
-      }
+      )
     );
+
+    if (/^[a-f0-9]{64}$/.test(authHash)) {
+      const qShared = query(
+        collection(db, LIFECYCLES_COLLECTION),
+        where('sharedWithHashes', 'array-contains', authHash),
+        limit(100)
+      );
+      activeUnsubs.push(
+        onSnapshot(
+          qShared,
+          (snap) => {
+            if (disposed) return;
+            delivered = true;
+            sharedMap.clear();
+            snap.docs.forEach((d) => {
+              sharedMap.set(d.id, mapLifecycleDoc(d.id, d.data() as Record<string, unknown>));
+            });
+            emitMerged();
+          },
+          () => {
+            // Non-fatal fallback: keep owned projects active
+          }
+        )
+      );
+    }
   };
 
   if (auth.currentUser?.emailVerified) {
-    attach(auth.currentUser);
+    void attach(auth.currentUser);
   }
-  const unsubAuth = onAuthStateChanged(auth, attach);
+  const unsubAuth = onAuthStateChanged(auth, (u) => {
+    void attach(u);
+  });
 
   return () => {
     disposed = true;
@@ -3739,6 +3831,13 @@ export async function addThreadToProject(params: {
 
   if (!existingSubIds.has(threadItemId)) {
     existingSubIds.add(threadItemId);
+    const plainPreview = (
+      last.textBody ||
+      (last.htmlBody ? last.htmlBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '') ||
+      params.thread.snippet ||
+      last.snippet ||
+      ''
+    ).trim();
     candidateSubCreates.push({
       id: threadItemId,
       kind: 'thread',
@@ -3754,7 +3853,7 @@ export async function addThreadToProject(params: {
         email: last.fromEmail || '',
         status: resolvedStageStatus,
         dateMs: toNonNegInt(last.internalDate, nowMs),
-        notes: params.thread.snippet || last.snippet || '',
+        notes: plainPreview.slice(0, 1900),
       }),
     });
   }
@@ -4262,4 +4361,112 @@ export function subscribeProjectItems(
     unsubAuth();
     stop();
   };
+}
+
+export async function updateProjectSharing(params: {
+  project: ZenoEmailLifecycle;
+  teammateEmails: string[];
+  contacts?: Array<{ email?: string; name?: string }>;
+  ownerDisplayName?: string;
+}): Promise<{ sharedWith: ProjectCollaborator[]; sharedWithHashes: string[] }> {
+  const actor = requireVerifiedUser();
+  if (params.project.ownerUid !== actor.uid) {
+    throw new Error('Solo il proprietario del progetto può gestire la condivisione.');
+  }
+
+  const safeCaseId = sanitizeDocId(params.project.id, 'prj');
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project);
+  const ownerEmail = normalizeEmailKey(params.project.ownerEmail || actor.email);
+  const ownerHash =
+    params.project.ownerEmailHash && /^[a-f0-9]{64}$/.test(params.project.ownerEmailHash)
+      ? params.project.ownerEmailHash
+      : await emailToPresenceId(ownerEmail);
+  const ownerName = clampText(
+    params.ownerDisplayName || params.project.ownerName || auth.currentUser?.displayName || ownerEmail,
+    120,
+    ownerEmail
+  );
+
+  const nameLookup = new Map<string, string>();
+  for (const prev of params.project.sharedWith || []) {
+    if (prev.email && prev.displayName) {
+      nameLookup.set(normalizeEmailKey(prev.email), prev.displayName);
+    }
+  }
+  for (const c of params.contacts || []) {
+    const em = normalizeEmailKey(c.email || '');
+    if (em && c.name?.trim()) {
+      nameLookup.set(em, c.name.trim());
+    }
+  }
+
+  const uniqueEmails = Array.from(
+    new Set(
+      params.teammateEmails
+        .map((e) => normalizeEmailKey(e))
+        .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && e !== ownerEmail)
+    )
+  ).slice(0, 24);
+
+  let sharedWith: ProjectCollaborator[] = [];
+  let sharedWithHashes: string[] = [];
+
+  if (uniqueEmails.length > 0) {
+    const ownerRecord: ProjectCollaborator = {
+      emailHash: ownerHash,
+      email: ownerEmail.slice(0, 254),
+      displayName: ownerName,
+    };
+    const teammateRecords = await Promise.all(
+      uniqueEmails.map(async (em): Promise<ProjectCollaborator> => {
+        const hash = await emailToPresenceId(em);
+        const displayName = clampText(nameLookup.get(em) || em.split('@')[0] || em, 120, em);
+        return { emailHash: hash, email: em.slice(0, 254), displayName };
+      })
+    );
+    sharedWith = [ownerRecord, ...teammateRecords].slice(0, 25);
+    sharedWithHashes = Array.from(new Set(sharedWith.map((p) => p.emailHash))).slice(0, 25);
+  }
+
+  const eventId = makeEventId('sh');
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
+  const eventTitle =
+    uniqueEmails.length > 0
+      ? `Progetto condiviso con ${uniqueEmails.length} ${uniqueEmails.length === 1 ? 'collega' : 'colleghi'}`
+      : 'Condivisione progetto rimossa (ora privato)';
+  const eventDetail =
+    uniqueEmails.length > 0
+      ? sharedWith
+          .slice(1)
+          .map((p) => p.displayName || p.email)
+          .join(', ')
+      : '';
+
+  await commitParentUpdateThenEvents({
+    safeCaseId,
+    updateFields: {
+      ownerName,
+      sharedWithHashes,
+      sharedWith,
+      historyCount: nextHistoryCount,
+    },
+    events: [
+      {
+        id: eventId,
+        data: {
+          id: eventId,
+          caseId: safeCaseId,
+          ownerUid: actor.uid,
+          kind: 'note',
+          title: clampText(eventTitle, 160),
+          detail: clampText(eventDetail, 1000),
+          fromStageLabel: '',
+          toStageLabel: clampText(liveParent.stageLabel || params.project.stageLabel || 'Aperto', 40),
+        },
+      },
+    ],
+    timeoutMessage: 'Aggiornamento condivisione progetto scaduto: riprova.',
+  });
+
+  return { sharedWith, sharedWithHashes };
 }

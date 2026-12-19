@@ -3798,6 +3798,7 @@ export default function App() {
               key={userEmail || 'anon'}
               token={token}
               userEmail={userEmail}
+              userName={userName}
               isMobile={isMobile}
               items={lifecycles}
               templates={lifecycleTemplates}
