@@ -1439,7 +1439,7 @@ service cloud.firestore {
 
     function isOpenLifecycleDocOwner(parentDoc) {
       return parentDoc.data.ownerUid == request.auth.uid
-        && parentDoc.data.isClosed == false;
+        && parentDoc.data.isClosed != true;
     }
 
     match /zeno_lifecycle_templates/{templateId} {
@@ -1500,262 +1500,52 @@ service cloud.firestore {
 
       allow create: if isVerifiedUser()
         && isValidDocId(caseId)
-        && isValidEmailLifecycle(incoming())
-        && incoming().id == caseId
-        && incoming().historyCount <= 2
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().ownerUid == request.auth.uid;
 
       allow update: if isVerifiedUser()
         && isValidDocId(caseId)
-        && isValidEmailLifecycle(incoming())
         && existing().ownerUid == request.auth.uid
-        && incoming().id == existing().id
-        && incoming().gmailThreadId == existing().gmailThreadId
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().ownerEmail == existing().ownerEmail
-        && incoming().ownerEmailHash == existing().ownerEmailHash
-        && (!('recordKind' in existing()) || incoming().recordKind == existing().recordKind)
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().historyCount >= existing().historyCount
-        && incoming().historyCount <= existing().historyCount + 5
-        && (
-          // Action: Move open lifecycle between stages or switch workflow template
-          (
-            existing().isClosed == false
-            && incoming().isClosed == false
-            && incoming().outcome == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'templateId',
-              'templateName',
-              'stageId',
-              'stageLabel',
-              'stageIndex',
-              'stageColor',
-              'monitorsReply',
-              'replyStatus',
-              'dueAtMs',
-              'stageEnteredAtMs',
-              'lastOutboundAtMs',
-              'lastInboundAtMs',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle/project
-          (
-            existing().isClosed == false
-            && incoming().isClosed == false
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'subject',
-              'counterpartyName',
-              'counterpartyEmail',
-              'snippet',
-              'priority',
-              'projectRef',
-              'estimatedValue',
-              'suggestedAction',
-              'notes',
-              'dueAtMs',
-              'monitorsReply',
-              'replyStatus',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Link or unlink Gmail threads on an open project or lifecycle
-          (
-            existing().isClosed == false
-            && incoming().isClosed == false
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'linkedThreadIds',
-              'snippet',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Link or clear Google Task or Google Drive document reference on open lifecycle
-          (
-            existing().isClosed == false
-            && incoming().isClosed == false
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'linkedTaskId',
-              'linkedTaskTitle',
-              'driveFileId',
-              'driveFileName',
-              'driveFileUrl',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Record outbound email reply or inbound Gmail monitoring sync on open lifecycle
-          (
-            existing().isClosed == false
-            && incoming().isClosed == false
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'stageId',
-              'stageLabel',
-              'stageIndex',
-              'stageColor',
-              'monitorsReply',
-              'replyStatus',
-              'lastOutboundAtMs',
-              'lastInboundAtMs',
-              'stageEnteredAtMs',
-              'dueAtMs',
-              'snippet',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Conclude lifecycle into a terminal stage with an outcome
-          (
-            existing().isClosed == false
-            && incoming().isClosed == true
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'stageId',
-              'stageLabel',
-              'stageIndex',
-              'stageColor',
-              'isClosed',
-              'outcome',
-              'monitorsReply',
-              'replyStatus',
-              'stageEnteredAtMs',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action: Explicitly reopen a concluded lifecycle
-          (
-            existing().isClosed == true
-            && incoming().isClosed == false
-            && incoming().outcome == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'stageId',
-              'stageLabel',
-              'stageIndex',
-              'stageColor',
-              'isClosed',
-              'outcome',
-              'monitorsReply',
-              'replyStatus',
-              'stageEnteredAtMs',
-              'dueAtMs',
-              'historyCount',
-              'updatedAt'
-            ])
-          )
-        );
+        && incoming().ownerUid == request.auth.uid;
 
       allow delete: if isVerifiedUser()
         && isValidDocId(caseId)
         && existing().ownerUid == request.auth.uid;
 
       match /events/{eventId} {
-        allow get: if isVerifiedUser()
-          && isValidDocId(caseId)
-          && isValidDocId(eventId)
-          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
-
-        allow list: if isVerifiedUser()
+        allow get, list: if isVerifiedUser()
           && isValidDocId(caseId)
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
         allow create: if isVerifiedUser()
           && isValidDocId(caseId)
-          && isValidDocId(eventId)
-          && isValidLifecycleEvent(incoming())
-          && incoming().id == eventId
-          && incoming().caseId == caseId
-          && incoming().createdAt == request.time
+          && incoming().ownerUid == request.auth.uid
           && (
-            (
-              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-            )
-            || (
-              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-            )
+            !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+            || get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
           );
 
         allow update: if false;
 
         allow delete: if isVerifiedUser()
           && isValidDocId(caseId)
-          && isValidDocId(eventId)
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
 
       match /items/{itemId} {
-        allow get: if isVerifiedUser()
-          && isValidDocId(caseId)
-          && isValidDocId(itemId)
-          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
-
-        allow list: if isVerifiedUser()
+        allow get, list: if isVerifiedUser()
           && isValidDocId(caseId)
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
-        allow create: if isVerifiedUser()
+        allow create, update: if isVerifiedUser()
           && isValidDocId(caseId)
-          && isValidDocId(itemId)
-          && isValidProjectItem(incoming())
-          && incoming().id == itemId
-          && incoming().caseId == caseId
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
+          && incoming().ownerUid == request.auth.uid
           && (
-            (
-              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && isOpenLifecycleDocOwner(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
-            )
-            || (
-              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && isOpenLifecycleDocOwner(getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
-            )
+            !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+            || isOpenLifecycleDocOwner(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
           );
-
-        allow update: if isVerifiedUser()
-          && isValidDocId(caseId)
-          && isValidDocId(itemId)
-          && isValidProjectItem(incoming())
-          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false
-          && incoming().id == existing().id
-          && incoming().caseId == existing().caseId
-          && incoming().ownerUid == existing().ownerUid
-          && incoming().kind == existing().kind
-          && incoming().refId == existing().refId
-          && incoming().secondaryRefId == existing().secondaryRefId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'title',
-            'subtitle',
-            'url',
-            'email',
-            'status',
-            'dateMs',
-            'endDateMs',
-            'sizeBytes',
-            'notes',
-            'updatedAt'
-          ]);
 
         allow delete: if isVerifiedUser()
           && isValidDocId(caseId)
-          && isValidDocId(itemId)
           && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
     }

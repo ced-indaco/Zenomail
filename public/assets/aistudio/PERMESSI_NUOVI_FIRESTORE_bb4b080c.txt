@@ -1,0 +1,3021 @@
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 254;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSha256(id) {
+      return id is string
+        && id.size() == 64
+        && id.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidNoteId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDocId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function currentUserEmailLower() {
+      return request.auth.token.email.trim().lower();
+    }
+
+    function currentUserEmailHash() {
+      return hashing.sha256(currentUserEmailLower().toUtf8()).toHexString().lower();
+    }
+
+    function userEmailParts() {
+      return currentUserEmailLower().split('@');
+    }
+
+    function userEmailDomain() {
+      return userEmailParts().size() == 2 ? userEmailParts()[1] : '';
+    }
+
+    function isPublicMailDomain(domain) {
+      return domain in [
+        'gmail.com',
+        'googlemail.com',
+        'outlook.com',
+        'hotmail.com',
+        'live.com',
+        'yahoo.com',
+        'icloud.com'
+      ];
+    }
+
+    function isInternalWorkspaceGroupDomain(domain) {
+      return domain in [
+        'indaco-servizi.eu',
+        'ks-servizi.eu',
+        'spmitalia.it',
+        'mcpitalia.it',
+        'itco-italia.it',
+        'whybrid.it',
+        'am-italia.it',
+        'am-italia.eu',
+        'esa-italia.it',
+        'esa-italia.eu',
+        'giorgi-italia.it',
+        'gf-italia.it',
+        'cams.srl',
+        'ergata.it',
+        'gruppoks.it',
+        'klimec.it',
+        'masrl.it',
+        'mcautomationsrl.it'
+      ];
+    }
+
+    function isDefaultHelpdeskOperator() {
+      return isVerifiedUser()
+        && currentUserEmailLower() in [
+          'fbalboni@indaco-servizi.eu',
+          'gmarino@indaco-servizi.eu'
+        ];
+    }
+
+    function isHelpdeskAdmin() {
+      return isVerifiedUser()
+        && currentUserEmailLower() == 'ced@indaco-servizi.eu';
+    }
+
+    function isHelpdeskOperator() {
+      return isDefaultHelpdeskOperator()
+        || (isVerifiedUser()
+          && exists(/databases/$(database)/documents/zeno_helpdesk_operators/$(currentUserEmailHash())));
+    }
+
+    function isValidPresence(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'emailHash',
+          'domain',
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'emailHash',
+          'domain',
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.emailHash is string
+        && isValidSha256(data.emailHash)
+        && data.domain is string
+        && data.domain.size() >= 3
+        && data.domain.size() <= 120
+        && data.domain == userEmailDomain()
+        && data.status is string
+        && data.status.size() >= 4
+        && data.status.size() <= 16
+        && data.status in ['online', 'busy', 'vacation', 'sick', 'offline']
+        && data.manualBusy is bool
+        && data.autoAbsenceType is string
+        && data.autoAbsenceType.size() >= 4
+        && data.autoAbsenceType.size() <= 16
+        && data.autoAbsenceType in ['none', 'ferie', 'malattia']
+        && data.autoAbsenceUntil is int
+        && data.autoAbsenceUntil >= 0
+        && data.inMeeting is bool
+        && data.lastSeenMs is int
+        && data.lastSeenMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedNote(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'title',
+          'content',
+          'color',
+          'pinned',
+          'size',
+          'heightRows',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'title',
+          'content',
+          'color',
+          'pinned',
+          'size',
+          'heightRows',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidNoteId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 120
+        && data.sharedWithHashes is list
+        && data.sharedWithHashes.size() >= 1
+        && data.sharedWithHashes.size() <= 20
+        && isValidSha256(data.sharedWithHashes[0])
+        && data.title is string
+        && data.title.size() <= 200
+        && data.content is string
+        && data.content.size() <= 20000
+        && data.color is string
+        && data.color.size() >= 3
+        && data.color.size() <= 16
+        && data.color in ['amber', 'sky', 'emerald', 'slate']
+        && data.pinned is bool
+        && data.size is string
+        && data.size.size() >= 4
+        && data.size.size() <= 16
+        && data.size in ['compact', 'normal', 'wide', 'full']
+        && data.heightRows is int
+        && data.heightRows >= 4
+        && data.heightRows <= 24
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByName is string
+        && data.updatedByName.size() >= 1
+        && data.updatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHelpdeskOperator(data) {
+      return data.keys().hasAll([
+          'emailHash',
+          'email',
+          'displayName',
+          'addedByUid',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'emailHash',
+          'email',
+          'displayName',
+          'addedByUid',
+          'createdAt'
+        ])
+        && isValidSha256(data.emailHash)
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.addedByUid is string
+        && data.addedByUid.size() >= 1
+        && data.addedByUid.size() <= 128
+        && data.addedByUid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTicket(data) {
+      return data.keys().hasAll([
+          'id',
+          'ticketNumber',
+          'subject',
+          'category',
+          'priority',
+          'status',
+          'requesterUid',
+          'requesterEmail',
+          'requesterEmailHash',
+          'requesterName',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ticketNumber',
+          'subject',
+          'category',
+          'priority',
+          'status',
+          'requesterUid',
+          'requesterEmail',
+          'requesterEmailHash',
+          'requesterName',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ticketNumber is string
+        && data.ticketNumber.size() >= 4
+        && data.ticketNumber.size() <= 24
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 200
+        && data.category is string
+        && data.category.size() >= 3
+        && data.category.size() <= 24
+        && data.category in ['it_support', 'hardware', 'software', 'accessi', 'altro']
+        && data.priority is string
+        && data.priority.size() >= 4
+        && data.priority.size() <= 16
+        && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.status is string
+        && data.status.size() >= 5
+        && data.status.size() <= 20
+        && data.status in ['nuovo', 'in_lavorazione', 'chiuso']
+        && data.requesterUid is string
+        && data.requesterUid.size() >= 1
+        && data.requesterUid.size() <= 128
+        && data.requesterEmail is string
+        && data.requesterEmail.size() >= 3
+        && data.requesterEmail.size() <= 254
+        && isValidSha256(data.requesterEmailHash)
+        && data.requesterName is string
+        && data.requesterName.size() >= 1
+        && data.requesterName.size() <= 120
+        && data.assignedToEmail is string
+        && data.assignedToEmail.size() <= 254
+        && data.assignedToName is string
+        && data.assignedToName.size() <= 120
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 300
+        && data.messageCount is int
+        && data.messageCount >= 1
+        && data.messageCount <= 1000
+        && data.closedAtMs is int
+        && data.closedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTicketAttachmentItem(att) {
+      return att is map
+        && att.keys().hasAll(['name', 'mimeType', 'size', 'driveFileId', 'webViewLink', 'isImage'])
+        && att.keys().hasOnly(['name', 'mimeType', 'size', 'driveFileId', 'webViewLink', 'isImage'])
+        && att.name is string
+        && att.name.size() >= 1
+        && att.name.size() <= 255
+        && att.mimeType is string
+        && att.mimeType.size() >= 1
+        && att.mimeType.size() <= 128
+        && att.size is int
+        && att.size >= 0
+        && att.driveFileId is string
+        && att.driveFileId.size() >= 1
+        && att.driveFileId.size() <= 128
+        && att.webViewLink is string
+        && att.webViewLink.size() <= 512
+        && att.isImage is bool;
+    }
+
+    function isValidTicketMessage(data) {
+      return data.keys().hasAll([
+          'id',
+          'ticketId',
+          'senderUid',
+          'senderEmail',
+          'senderName',
+          'senderRole',
+          'kind',
+          'body',
+          'attachments',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ticketId',
+          'senderUid',
+          'senderEmail',
+          'senderName',
+          'senderRole',
+          'kind',
+          'body',
+          'attachments',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.ticketId)
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid == request.auth.uid
+        && data.senderEmail is string
+        && data.senderEmail.size() >= 3
+        && data.senderEmail.size() <= 254
+        && data.senderEmail == currentUserEmailLower()
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 120
+        && data.senderRole is string
+        && data.senderRole.size() >= 6
+        && data.senderRole.size() <= 16
+        && data.senderRole in ['requester', 'helpdesk']
+        && data.kind is string
+        && data.kind.size() >= 5
+        && data.kind.size() <= 16
+        && data.kind in ['message', 'status_change']
+        && data.body is string
+        && data.body.size() <= 10000
+        && data.attachments is list
+        && data.attachments.size() <= 10
+        && (data.attachments.size() == 0 || isValidTicketAttachmentItem(data.attachments[0]))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEmailSnapshotItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'fromName', 'fromEmail', 'to', 'cc', 'dateMs', 'bodyText'])
+        && item.keys().hasOnly(['id', 'fromName', 'fromEmail', 'to', 'cc', 'dateMs', 'bodyText'])
+        && item.id is string
+        && item.id.size() >= 1
+        && item.id.size() <= 128
+        && item.fromName is string
+        && item.fromName.size() <= 120
+        && item.fromEmail is string
+        && item.fromEmail.size() <= 254
+        && item.to is string
+        && item.to.size() <= 500
+        && item.cc is string
+        && item.cc.size() <= 500
+        && item.dateMs is int
+        && item.dateMs >= 0
+        && item.bodyText is string
+        && item.bodyText.size() <= 8000;
+    }
+
+    function isValidThreadParticipantItem(item) {
+      return item is map
+        && item.keys().hasAll(['emailHash', 'email', 'displayName'])
+        && item.keys().hasOnly(['emailHash', 'email', 'displayName'])
+        && isValidSha256(item.emailHash)
+        && item.email is string
+        && item.email.size() >= 3
+        && item.email.size() <= 254
+        && item.displayName is string
+        && item.displayName.size() >= 1
+        && item.displayName.size() <= 120;
+    }
+
+    function isValidSharedThread(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'customerName',
+          'customerEmail',
+          'snippet',
+          'emailSnapshots',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'participantHashes',
+          'participants',
+          'status',
+          'lastCommentPreview',
+          'lastCommentAuthor',
+          'commentCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'customerName',
+          'customerEmail',
+          'snippet',
+          'emailSnapshots',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'participantHashes',
+          'participants',
+          'status',
+          'lastCommentPreview',
+          'lastCommentAuthor',
+          'commentCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.gmailThreadId is string
+        && data.gmailThreadId.size() >= 1
+        && data.gmailThreadId.size() <= 128
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 240
+        && data.customerName is string
+        && data.customerName.size() <= 120
+        && data.customerEmail is string
+        && data.customerEmail.size() <= 254
+        && data.snippet is string
+        && data.snippet.size() <= 300
+        && data.emailSnapshots is list
+        && data.emailSnapshots.size() >= 1
+        && data.emailSnapshots.size() <= 15
+        && isValidEmailSnapshotItem(data.emailSnapshots[0])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 3
+        && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 120
+        && data.participantHashes is list
+        && data.participantHashes.size() >= 1
+        && data.participantHashes.size() <= 25
+        && isValidSha256(data.participantHashes[0])
+        && data.participants is list
+        && data.participants.size() >= 1
+        && data.participants.size() <= 25
+        && isValidThreadParticipantItem(data.participants[0])
+        && data.status is string
+        && data.status.size() >= 6
+        && data.status.size() <= 16
+        && data.status in ['aperto', 'risolto']
+        && data.lastCommentPreview is string
+        && data.lastCommentPreview.size() <= 300
+        && data.lastCommentAuthor is string
+        && data.lastCommentAuthor.size() <= 120
+        && data.commentCount is int
+        && data.commentCount >= 0
+        && data.commentCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedThreadComment(data) {
+      return data.keys().hasAll([
+          'id',
+          'threadDocId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'kind',
+          'body',
+          'mentionHashes',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'threadDocId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'kind',
+          'body',
+          'mentionHashes',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.threadDocId)
+        && data.authorUid is string
+        && data.authorUid.size() >= 1
+        && data.authorUid.size() <= 128
+        && data.authorUid == request.auth.uid
+        && data.authorEmail is string
+        && data.authorEmail.size() >= 3
+        && data.authorEmail.size() <= 254
+        && data.authorEmail == currentUserEmailLower()
+        && isValidSha256(data.authorEmailHash)
+        && data.authorEmailHash == currentUserEmailHash()
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 120
+        && data.kind is string
+        && data.kind.size() >= 7
+        && data.kind.size() <= 24
+        && data.kind in ['comment', 'status_change', 'participants_update']
+        && data.body is string
+        && data.body.size() >= 1
+        && data.body.size() <= 10000
+        && data.mentionHashes is list
+        && data.mentionHashes.size() <= 20
+        && (data.mentionHashes.size() == 0 || isValidSha256(data.mentionHashes[0]))
+        && data.createdAt is timestamp;
+    }
+
+    match /zeno_presence/{presenceId} {
+      // Only authenticated, email-verified Zeno Mail users can read presence records.
+      allow get: if isVerifiedUser() && isValidSha256(presenceId);
+
+      // List queries are strictly limited to the user's own organization domain
+      // (or the verified internal Gruppo KS workspace domains), excluding consumer email domains.
+      allow list: if isVerifiedUser()
+        && !isPublicMailDomain(userEmailDomain())
+        && (
+          existing().domain == userEmailDomain()
+          || (
+            isInternalWorkspaceGroupDomain(userEmailDomain())
+            && isInternalWorkspaceGroupDomain(existing().domain)
+          )
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidSha256(presenceId)
+        && isValidPresence(incoming())
+        && incoming().emailHash == presenceId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidSha256(presenceId)
+        && isValidPresence(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().emailHash == existing().emailHash
+        && incoming().domain == existing().domain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'manualBusy',
+          'autoAbsenceType',
+          'autoAbsenceUntil',
+          'inMeeting',
+          'lastSeenMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    match /zeno_shared_notes/{noteId} {
+      allow get: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().sharedWithHashes
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || currentUserEmailHash() in existing().sharedWithHashes
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && isValidSharedNote(incoming())
+        && incoming().id == noteId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && isValidSharedNote(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().ownerName == existing().ownerName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'content',
+              'color',
+              'pinned',
+              'size',
+              'heightRows',
+              'sharedWithHashes',
+              'updatedByUid',
+              'updatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            currentUserEmailHash() in existing().sharedWithHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'content',
+              'color',
+              'updatedByUid',
+              'updatedByName',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidNoteId(noteId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /zeno_helpdesk_operators/{emailHash} {
+      // Any verified user can check ONLY their own emailHash document to verify operator status;
+      // operators and helpdesk admin can inspect any operator record.
+      allow get: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && (
+          emailHash == currentUserEmailHash()
+          || isHelpdeskOperator()
+          || isHelpdeskAdmin()
+        );
+
+      // Only active helpdesk operators or helpdesk admin can list all operators.
+      allow list: if isHelpdeskOperator() || isHelpdeskAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && isValidHelpdeskOperator(incoming())
+        && incoming().emailHash == emailHash
+        && incoming().createdAt == request.time
+        && (isHelpdeskOperator() || isHelpdeskAdmin());
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidSha256(emailHash)
+        && (isHelpdeskOperator() || isHelpdeskAdmin());
+    }
+
+    match /zeno_tickets/{ticketId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && (
+          resource == null
+          || isHelpdeskOperator()
+          || isHelpdeskAdmin()
+          || existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          isHelpdeskOperator()
+          || isHelpdeskAdmin()
+          || existing().requesterUid == request.auth.uid
+          || existing().requesterEmailHash == currentUserEmailHash()
+        );
+
+      // Any verified user across any Workspace domain can open a new ticket.
+      allow create: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && isValidTicket(incoming())
+        && incoming().id == ticketId
+        && incoming().requesterUid == request.auth.uid
+        && incoming().requesterEmail == currentUserEmailLower()
+        && incoming().requesterEmailHash == currentUserEmailHash()
+        && incoming().status == 'nuovo'
+        && incoming().assignedToEmail == ''
+        && incoming().assignedToName == ''
+        && incoming().messageCount == 1
+        && incoming().closedAtMs == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Only members of helpdesk@gruppoks.it can take over, reply, close, or reopen tickets.
+      allow update: if isVerifiedUser()
+        && isValidDocId(ticketId)
+        && isValidTicket(incoming())
+        && isHelpdeskOperator()
+        && incoming().id == existing().id
+        && incoming().ticketNumber == existing().ticketNumber
+        && incoming().subject == existing().subject
+        && incoming().category == existing().category
+        && incoming().priority == existing().priority
+        && incoming().requesterUid == existing().requesterUid
+        && incoming().requesterEmail == existing().requesterEmail
+        && incoming().requesterEmailHash == existing().requesterEmailHash
+        && incoming().requesterName == existing().requesterName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().messageCount >= existing().messageCount
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'assignedToEmail',
+          'assignedToName',
+          'lastMessagePreview',
+          'messageCount',
+          'closedAtMs',
+          'updatedAt'
+        ])
+        && (
+          (incoming().status == 'chiuso' && incoming().closedAtMs > 0)
+          || (incoming().status != 'chiuso' && incoming().closedAtMs == 0)
+        );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && isValidDocId(messageId)
+          && (
+            isHelpdeskOperator()
+            || isHelpdeskAdmin()
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
+          );
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && (
+            isHelpdeskOperator()
+            || isHelpdeskAdmin()
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterEmailHash == currentUserEmailHash()
+          );
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(ticketId)
+          && isValidDocId(messageId)
+          && isValidTicketMessage(incoming())
+          && incoming().id == messageId
+          && incoming().ticketId == ticketId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId))
+          && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.updatedAt == request.time
+          && (
+            // Helpdesk operators can reply and log workflow transitions
+            (
+              incoming().senderRole == 'helpdesk'
+              && isHelpdeskOperator()
+            )
+            ||
+            // Any verified user can create ONLY the initial message atomically when creating a new ticket
+            (
+              incoming().senderRole == 'requester'
+              && incoming().kind == 'message'
+              && !exists(/databases/$(database)/documents/zeno_tickets/$(ticketId))
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.requesterUid == request.auth.uid
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.messageCount == 1
+              && getAfter(/databases/$(database)/documents/zeno_tickets/$(ticketId)).data.status == 'nuovo'
+            )
+          );
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /zeno_shared_threads/{threadId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+          || currentUserEmailHash() in existing().participantHashes
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+          || currentUserEmailHash() in existing().participantHashes
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && isValidSharedThread(incoming())
+        && incoming().id == threadId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().ownerEmailHash in incoming().participantHashes
+        && incoming().status == 'aperto'
+        && incoming().commentCount <= 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && isValidSharedThread(incoming())
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().ownerName == existing().ownerName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Thread owner can manage participants, refresh email snapshots, comment, or toggle status
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().ownerEmailHash in incoming().participantHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'snippet',
+              'emailSnapshots',
+              'participantHashes',
+              'participants',
+              'status',
+              'lastCommentPreview',
+              'lastCommentAuthor',
+              'commentCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Tier 2: Invited teammates can add comments or update open/resolved status
+          (
+            currentUserEmailHash() in existing().participantHashes
+            && incoming().commentCount >= existing().commentCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'lastCommentPreview',
+              'lastCommentAuthor',
+              'commentCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(threadId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerEmailHash == currentUserEmailHash()
+            || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerEmailHash == currentUserEmailHash()
+            || currentUserEmailHash() in get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && isValidSharedThreadComment(incoming())
+          && incoming().id == commentId
+          && incoming().threadDocId == threadId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId))
+          && getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.updatedAt == request.time
+          && (
+            getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid
+            || currentUserEmailHash() in getAfter(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.participantHashes
+          );
+
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidDocId(threadId)
+          && isValidDocId(commentId)
+          && get(/databases/$(database)/documents/zeno_shared_threads/$(threadId)).data.ownerUid == request.auth.uid;
+      }
+    }
+
+    function isValidLifecycleColor(c) {
+      return c is string
+        && c.size() >= 4
+        && c.size() <= 10
+        && c in ['slate', 'blue', 'indigo', 'violet', 'amber', 'emerald', 'rose', 'teal'];
+    }
+
+    function isValidLifecycleIcon(icon) {
+      return icon is string
+        && icon.size() >= 5
+        && icon.size() <= 16
+        && icon in [
+          'briefcase',
+          'headset',
+          'receipt',
+          'truck',
+          'user_check',
+          'layers',
+          'file_text',
+          'wrench',
+          'shield'
+        ];
+    }
+
+    function isValidLifecycleStageId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 40
+        && id.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidLifecycleStageItem(item) {
+      return item is map
+        && item.keys().hasAll([
+          'id',
+          'label',
+          'description',
+          'color',
+          'monitorsReply',
+          'autoOnOutbound',
+          'isTerminal'
+        ])
+        && item.keys().hasOnly([
+          'id',
+          'label',
+          'description',
+          'color',
+          'monitorsReply',
+          'autoOnOutbound',
+          'isTerminal'
+        ])
+        && isValidLifecycleStageId(item.id)
+        && item.label is string
+        && item.label.size() >= 1
+        && item.label.size() <= 40
+        && item.description is string
+        && item.description.size() <= 140
+        && isValidLifecycleColor(item.color)
+        && item.monitorsReply is bool
+        && item.autoOnOutbound is bool
+        && item.isTerminal is bool;
+    }
+
+    function isValidLifecycleTemplate(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() <= 240
+        && isValidLifecycleIcon(data.iconKey)
+        && isValidLifecycleColor(data.accentColor)
+        && data.keywords is list
+        && data.keywords.size() <= 25
+        && (
+          data.keywords.size() == 0
+          || (data.keywords[0] is string && data.keywords[0].size() >= 1 && data.keywords[0].size() <= 48)
+        )
+        && data.defaultTaskPrefix is string
+        && data.defaultTaskPrefix.size() <= 80
+        && data.defaultFollowUpDays is int
+        && data.defaultFollowUpDays >= 1
+        && data.defaultFollowUpDays <= 60
+        && data.outcomeOptions is list
+        && data.outcomeOptions.size() >= 1
+        && data.outcomeOptions.size() <= 8
+        && data.outcomeOptions[0] is string
+        && data.outcomeOptions[0].size() >= 1
+        && data.outcomeOptions[0].size() <= 40
+        && data.stages is list
+        && data.stages.size() >= 2
+        && data.stages.size() <= 10
+        && isValidLifecycleStageItem(data.stages[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailLifecycle(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'recordKind',
+          'linkedThreadIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && (!('recordKind' in data) || (
+          data.recordKind is string
+          && data.recordKind in ['lifecycle', 'project']
+        ))
+        && (!('linkedThreadIds' in data) || (
+          data.linkedThreadIds is list
+          && data.linkedThreadIds.size() <= 80
+          && (
+            data.linkedThreadIds.size() == 0
+            || (
+              data.linkedThreadIds[0] is string
+              && data.linkedThreadIds[0].size() >= 1
+              && data.linkedThreadIds[0].size() <= 128
+            )
+          )
+        ))
+        && isValidDocId(data.id)
+        && data.gmailThreadId is string
+        && data.gmailThreadId.size() >= 1
+        && data.gmailThreadId.size() <= 128
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 240
+        && data.counterpartyName is string
+        && data.counterpartyName.size() <= 120
+        && data.counterpartyEmail is string
+        && data.counterpartyEmail.size() <= 254
+        && data.snippet is string
+        && data.snippet.size() <= 300
+        && data.templateId is string
+        && data.templateId.size() >= 1
+        && data.templateId.size() <= 128
+        && data.templateName is string
+        && data.templateName.size() >= 1
+        && data.templateName.size() <= 80
+        && isValidLifecycleStageId(data.stageId)
+        && data.stageLabel is string
+        && data.stageLabel.size() >= 1
+        && data.stageLabel.size() <= 40
+        && data.stageIndex is int
+        && data.stageIndex >= 0
+        && data.stageIndex <= 9
+        && isValidLifecycleColor(data.stageColor)
+        && data.isClosed is bool
+        && data.outcome is string
+        && data.outcome.size() <= 60
+        && data.priority is string
+        && data.priority.size() >= 4
+        && data.priority.size() <= 16
+        && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.projectRef is string
+        && data.projectRef.size() <= 120
+        && data.estimatedValue is string
+        && data.estimatedValue.size() <= 40
+        && data.driveFileId is string
+        && data.driveFileId.size() <= 128
+        && data.driveFileName is string
+        && data.driveFileName.size() <= 200
+        && data.driveFileUrl is string
+        && data.driveFileUrl.size() <= 512
+        && data.linkedTaskId is string
+        && data.linkedTaskId.size() <= 128
+        && data.linkedTaskTitle is string
+        && data.linkedTaskTitle.size() <= 200
+        && data.suggestedAction is string
+        && data.suggestedAction.size() <= 240
+        && data.notes is string
+        && data.notes.size() <= 4000
+        && data.dueAtMs is int
+        && data.dueAtMs >= 0
+        && data.monitorsReply is bool
+        && data.replyStatus is string
+        && data.replyStatus.size() >= 4
+        && data.replyStatus.size() <= 12
+        && data.replyStatus in ['none', 'waiting', 'replied', 'overdue']
+        && data.lastOutboundAtMs is int
+        && data.lastOutboundAtMs >= 0
+        && data.lastInboundAtMs is int
+        && data.lastInboundAtMs >= 0
+        && data.stageEnteredAtMs is int
+        && data.stageEnteredAtMs >= 0
+        && data.historyCount is int
+        && data.historyCount >= 0
+        && data.historyCount <= 2000
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 3
+        && data.ownerEmail.size() <= 254
+        && data.ownerEmail.lower() == currentUserEmailLower()
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLifecycleEvent(data) {
+      return data.keys().hasAll([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'detail',
+          'fromStageLabel',
+          'toStageLabel',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'detail',
+          'fromStageLabel',
+          'toStageLabel',
+          'createdAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.caseId)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 24
+        && data.kind in [
+          'created',
+          'stage_change',
+          'task_created',
+          'drive_linked',
+          'thread_linked',
+          'attachment_linked',
+          'contact_linked',
+          'calendar_linked',
+          'outbound_sent',
+          'reply_received',
+          'note',
+          'closed',
+          'reopened'
+        ]
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.detail is string
+        && data.detail.size() <= 1000
+        && data.fromStageLabel is string
+        && data.fromStageLabel.size() <= 40
+        && data.toStageLabel is string
+        && data.toStageLabel.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProjectItem(data) {
+      return data.keys().hasAll([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'subtitle',
+          'refId',
+          'secondaryRefId',
+          'url',
+          'email',
+          'status',
+          'dateMs',
+          'endDateMs',
+          'sizeBytes',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'caseId',
+          'ownerUid',
+          'kind',
+          'title',
+          'subtitle',
+          'refId',
+          'secondaryRefId',
+          'url',
+          'email',
+          'status',
+          'dateMs',
+          'endDateMs',
+          'sizeBytes',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.caseId)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 20
+        && data.kind in ['thread', 'attachment', 'drive', 'contact', 'task', 'calendar', 'note']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 240
+        && data.subtitle is string
+        && data.subtitle.size() <= 300
+        && data.refId is string
+        && data.refId.size() <= 200
+        && data.secondaryRefId is string
+        && data.secondaryRefId.size() <= 200
+        && data.url is string
+        && data.url.size() <= 512
+        && (data.url == '' || data.url.matches('^https://.*'))
+        && data.email is string
+        && data.email.size() <= 254
+        && data.status is string
+        && data.status.size() <= 60
+        && data.dateMs is int
+        && data.dateMs >= 0
+        && data.endDateMs is int
+        && data.endDateMs >= 0
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.notes is string
+        && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isOpenLifecycleDocOwner(parentDoc) {
+      return parentDoc.data.ownerUid == request.auth.uid
+        && parentDoc.data.isClosed == false;
+    }
+
+    match /zeno_lifecycle_templates/{templateId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+        );
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && isValidLifecycleTemplate(incoming())
+        && incoming().id == templateId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && isValidLifecycleTemplate(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'description',
+          'iconKey',
+          'accentColor',
+          'keywords',
+          'defaultTaskPrefix',
+          'defaultFollowUpDays',
+          'outcomeOptions',
+          'stages',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(templateId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /zeno_lifecycles/{caseId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+        );
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && isValidEmailLifecycle(incoming())
+        && incoming().id == caseId
+        && incoming().historyCount <= 2
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && isValidEmailLifecycle(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && (!('recordKind' in existing()) || incoming().recordKind == existing().recordKind)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().historyCount >= existing().historyCount
+        && incoming().historyCount <= existing().historyCount + 5
+        && (
+          // Action: Move open lifecycle between stages or switch workflow template
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'templateId',
+              'templateName',
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'dueAtMs',
+              'stageEnteredAtMs',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle/project
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or unlink Gmail threads on an open project or lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedThreadIds',
+              'snippet',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or clear Google Task or Google Drive document reference on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Record outbound email reply or inbound Gmail monitoring sync on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'snippet',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Conclude lifecycle into a terminal stage with an outcome
+          (
+            existing().isClosed == false
+            && incoming().isClosed == true
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Explicitly reopen a concluded lifecycle
+          (
+            existing().isClosed == true
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(caseId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /events/{eventId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && isValidLifecycleEvent(incoming())
+          && incoming().id == eventId
+          && incoming().caseId == caseId
+          && incoming().createdAt == request.time
+          && (
+            (
+              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+            )
+            || (
+              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+            )
+          );
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(eventId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+      }
+
+      match /items/{itemId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && incoming().id == itemId
+          && incoming().caseId == caseId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (
+              exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && isOpenLifecycleDocOwner(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+            )
+            || (
+              !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && existsAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
+              && isOpenLifecycleDocOwner(getAfter(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+            )
+          );
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false
+          && incoming().id == existing().id
+          && incoming().caseId == existing().caseId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().kind == existing().kind
+          && incoming().refId == existing().refId
+          && incoming().secondaryRefId == existing().secondaryRefId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'subtitle',
+            'url',
+            'email',
+            'status',
+            'dateMs',
+            'endDateMs',
+            'sizeBytes',
+            'notes',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(caseId)
+          && isValidDocId(itemId)
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
+      }
+    }
+
+    // =========================================================
+    // COLLABORATIVE EMAIL DRAFTS & SYNCHRONIZED LIVE BLOCKS
+    // =========================================================
+
+    // Uses global isInternalWorkspaceGroupDomain(domain) defined above.
+
+    function canCollaborateInWorkspace(ownerDomain, callerDomain) {
+      return ownerDomain is string
+        && callerDomain is string
+        && ownerDomain.size() > 0
+        && callerDomain.size() > 0
+        && !isPublicMailDomain(ownerDomain)
+        && !isPublicMailDomain(callerDomain)
+        && (
+          ownerDomain == callerDomain
+          || (isInternalWorkspaceGroupDomain(ownerDomain) && isInternalWorkspaceGroupDomain(callerDomain))
+        );
+    }
+
+    function isValidCollabDraft(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'collaboratorHashes',
+          'collaborators',
+          'to',
+          'cc',
+          'bcc',
+          'subject',
+          'bodyHtml',
+          'liveBlockIds',
+          'status',
+          'reviewStatus',
+          'sentThreadId',
+          'gmailDraftId',
+          'revision',
+          'commentCount',
+          'unresolvedCommentCount',
+          'lastEditorUid',
+          'lastEditorEmail',
+          'lastEditorName',
+          'lastEditorSessionId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'collaboratorHashes',
+          'collaborators',
+          'to',
+          'cc',
+          'bcc',
+          'subject',
+          'bodyHtml',
+          'liveBlockIds',
+          'status',
+          'reviewStatus',
+          'sentThreadId',
+          'gmailDraftId',
+          'revision',
+          'commentCount',
+          'unresolvedCommentCount',
+          'lastEditorUid',
+          'lastEditorEmail',
+          'lastEditorName',
+          'lastEditorSessionId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.workspaceDomain is string && data.workspaceDomain.size() >= 3 && data.workspaceDomain.size() <= 120
+        && !isPublicMailDomain(data.workspaceDomain)
+        && data.collaboratorHashes is list && data.collaboratorHashes.size() <= 15
+        && data.collaborators is list && data.collaborators.size() <= 15
+        && data.collaboratorHashes.size() == data.collaborators.size()
+        && data.to is string && data.to.size() <= 4000
+        && data.cc is string && data.cc.size() <= 4000
+        && data.bcc is string && data.bcc.size() <= 4000
+        && data.subject is string && data.subject.size() <= 500
+        && data.bodyHtml is string && data.bodyHtml.size() <= 120000
+        && data.liveBlockIds is list && data.liveBlockIds.size() <= 8
+        && data.status in ['draft', 'sent']
+        && data.reviewStatus in ['editing', 'ready']
+        && data.sentThreadId is string && data.sentThreadId.size() <= 128
+        && data.gmailDraftId is string && data.gmailDraftId.size() <= 128
+        && data.revision is int && data.revision >= 0 && data.revision <= 1000000
+        && data.commentCount is int && data.commentCount >= 0 && data.commentCount <= 5000
+        && data.unresolvedCommentCount is int && data.unresolvedCommentCount >= 0 && data.unresolvedCommentCount <= 5000
+        && data.lastEditorUid is string && data.lastEditorUid.size() <= 128
+        && data.lastEditorEmail is string && data.lastEditorEmail.size() <= 254
+        && data.lastEditorName is string && data.lastEditorName.size() <= 120
+        && data.lastEditorSessionId is string && data.lastEditorSessionId.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isCollabDraftMemberData(draftData) {
+      return isVerifiedUser()
+        && (
+          draftData.ownerUid == request.auth.uid
+          || (
+            currentUserEmailHash() in draftData.collaboratorHashes
+            && canCollaborateInWorkspace(draftData.workspaceDomain, userEmailDomain())
+          )
+        );
+    }
+
+    function isCollabDraftMember(draftId) {
+      return exists(/databases/$(database)/documents/zeno_collab_drafts/$(draftId))
+        && isCollabDraftMemberData(get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data);
+    }
+
+    function isValidCollabCursor(data) {
+      return data.keys().hasAll([
+          'emailHash',
+          'ownerUid',
+          'email',
+          'name',
+          'color',
+          'field',
+          'charOffset',
+          'selectionEnd',
+          'caretX',
+          'caretY',
+          'active',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'emailHash',
+          'ownerUid',
+          'email',
+          'name',
+          'color',
+          'field',
+          'charOffset',
+          'selectionEnd',
+          'caretX',
+          'caretY',
+          'active',
+          'updatedAt'
+        ])
+        && isValidSha256(data.emailHash)
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.name is string && data.name.size() <= 120
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 20
+        && data.field in ['to', 'cc', 'bcc', 'subject', 'editor', 'idle']
+        && data.charOffset is int && data.charOffset >= 0 && data.charOffset <= 120000
+        && data.selectionEnd is int && data.selectionEnd >= 0 && data.selectionEnd <= 120000
+        && data.caretX is int && data.caretX >= 0 && data.caretX <= 10000
+        && data.caretY is int && data.caretY >= 0 && data.caretY <= 50000
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCollabComment(data) {
+      return data.keys().hasAll([
+          'id',
+          'draftId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'authorColor',
+          'quote',
+          'body',
+          'resolved',
+          'resolvedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'draftId',
+          'authorUid',
+          'authorEmail',
+          'authorEmailHash',
+          'authorName',
+          'authorColor',
+          'quote',
+          'body',
+          'resolved',
+          'resolvedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && isValidDocId(data.draftId)
+        && data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128
+        && data.authorEmail is string && data.authorEmail.size() >= 3 && data.authorEmail.size() <= 254
+        && isValidSha256(data.authorEmailHash)
+        && data.authorName is string && data.authorName.size() <= 120
+        && data.authorColor is string && data.authorColor.size() >= 4 && data.authorColor.size() <= 20
+        && data.quote is string && data.quote.size() <= 280
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1500
+        && data.resolved is bool
+        && data.resolvedByName is string && data.resolvedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveBlock(data) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'title',
+          'subtitle',
+          'status',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'allowOrgAccess',
+          'participantHashes',
+          'allowMultiple',
+          'approvalMode',
+          'options',
+          'items',
+          'columns',
+          'rows',
+          'syncProvider',
+          'syncResourceId',
+          'syncSubId',
+          'syncTitle',
+          'syncUrl',
+          'lastSyncedAtMs',
+          'pendingExternalPush',
+          'lastUpdatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'kind',
+          'title',
+          'subtitle',
+          'status',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'workspaceDomain',
+          'allowOrgAccess',
+          'participantHashes',
+          'allowMultiple',
+          'approvalMode',
+          'options',
+          'items',
+          'columns',
+          'rows',
+          'syncProvider',
+          'syncResourceId',
+          'syncSubId',
+          'syncTitle',
+          'syncUrl',
+          'lastSyncedAtMs',
+          'pendingExternalPush',
+          'lastUpdatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.kind in ['poll', 'checklist', 'table']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.subtitle is string && data.subtitle.size() <= 280
+        && data.status in ['open', 'locked']
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.workspaceDomain is string && data.workspaceDomain.size() <= 120
+        && data.allowOrgAccess is bool
+        && data.participantHashes is list && data.participantHashes.size() <= 30
+        && data.allowMultiple is bool
+        && data.approvalMode is bool
+        && data.options is list && data.options.size() <= 8
+        && data.items is list && data.items.size() <= 12
+        && data.columns is list && data.columns.size() <= 5
+        && data.rows is list && data.rows.size() <= 12
+        && data.syncProvider in ['none', 'tasks', 'sheets']
+        && data.syncResourceId is string && data.syncResourceId.size() <= 200
+        && data.syncSubId is string && data.syncSubId.size() <= 200
+        && data.syncTitle is string && data.syncTitle.size() <= 200
+        && data.syncUrl is string && data.syncUrl.size() <= 500
+        && (data.syncUrl == '' || data.syncUrl.matches('^https://.*'))
+        && data.lastSyncedAtMs is int && data.lastSyncedAtMs >= 0 && data.lastSyncedAtMs <= 9999999999999
+        && data.pendingExternalPush is bool
+        && data.lastUpdatedByName is string && data.lastUpdatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canAccessLiveBlockData(blockData) {
+      return isVerifiedUser()
+        && (
+          blockData.ownerUid == request.auth.uid
+          || currentUserEmailHash() in blockData.participantHashes
+          || (
+            blockData.allowOrgAccess == true
+            && canCollaborateInWorkspace(blockData.workspaceDomain, userEmailDomain())
+          )
+        );
+    }
+
+    function isValidLiveBlockVote(data) {
+      return data.keys().hasAll([
+          'blockId',
+          'voterUid',
+          'voterEmail',
+          'voterEmailHash',
+          'voterName',
+          'optionIds',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'blockId',
+          'voterUid',
+          'voterEmail',
+          'voterEmailHash',
+          'voterName',
+          'optionIds',
+          'updatedAt'
+        ])
+        && isValidDocId(data.blockId)
+        && data.voterUid is string && data.voterUid.size() >= 1 && data.voterUid.size() <= 128
+        && data.voterEmail is string && data.voterEmail.size() >= 3 && data.voterEmail.size() <= 254
+        && isValidSha256(data.voterEmailHash)
+        && data.voterName is string && data.voterName.size() <= 120
+        && data.optionIds is list && data.optionIds.size() <= 8
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_collab_drafts/{draftId} {
+      allow get: if isValidDocId(draftId)
+        && isCollabDraftMemberData(existing());
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || (
+            currentUserEmailHash() in existing().collaboratorHashes
+            && !isPublicMailDomain(userEmailDomain())
+          )
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(draftId)
+        && isValidCollabDraft(incoming())
+        && incoming().id == draftId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().workspaceDomain == userEmailDomain()
+        && incoming().status == 'draft'
+        && incoming().reviewStatus == 'editing'
+        && incoming().sentThreadId == ''
+        && incoming().revision == 1
+        && incoming().commentCount == 0
+        && incoming().unresolvedCommentCount == 0
+        && incoming().lastEditorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidDocId(draftId)
+        && isValidCollabDraft(incoming())
+        && isCollabDraftMemberData(existing())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().workspaceDomain == existing().workspaceDomain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Collaborative content edit while draft is open
+          (
+            existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().lastEditorUid == request.auth.uid
+            && incoming().revision >= existing().revision
+            && incoming().revision <= existing().revision + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'to',
+              'cc',
+              'bcc',
+              'subject',
+              'bodyHtml',
+              'liveBlockIds',
+              'gmailDraftId',
+              'revision',
+              'lastEditorUid',
+              'lastEditorEmail',
+              'lastEditorName',
+              'lastEditorSessionId',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Toggle collaborator readiness state while draft is open
+          (
+            existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reviewStatus',
+              'lastEditorUid',
+              'lastEditorEmail',
+              'lastEditorName',
+              'updatedAt'
+            ])
+            && incoming().lastEditorUid == request.auth.uid
+          )
+          ||
+          // Action: Update comment counters synchronously with margin comment changes
+          (
+            incoming().commentCount >= 0
+            && incoming().unresolvedCommentCount >= 0
+            && incoming().unresolvedCommentCount <= incoming().commentCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'commentCount',
+              'unresolvedCommentCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner manages invited same-domain collaborators while draft is open
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'collaboratorHashes',
+              'collaborators',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner marks draft as sent (terminal lock)
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'draft'
+            && incoming().status == 'sent'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'sentThreadId',
+              'liveBlockIds',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(draftId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /cursors/{emailHash} {
+        allow get: if isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && isCollabDraftMember(draftId);
+
+        allow list: if isValidDocId(draftId)
+          && isCollabDraftMember(draftId);
+
+        allow create, update: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && emailHash == currentUserEmailHash()
+          && isCollabDraftMember(draftId)
+          && isValidCollabCursor(incoming())
+          && incoming().emailHash == emailHash
+          && incoming().ownerUid == request.auth.uid
+          && incoming().email.lower() == currentUserEmailLower()
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidSha256(emailHash)
+          && (
+            emailHash == currentUserEmailHash()
+            || get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data.ownerUid == request.auth.uid
+          );
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId);
+
+        allow list: if isValidDocId(draftId)
+          && isCollabDraftMember(draftId);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && isValidCollabComment(incoming())
+          && incoming().id == commentId
+          && incoming().draftId == draftId
+          && incoming().authorUid == request.auth.uid
+          && incoming().authorEmail.lower() == currentUserEmailLower()
+          && incoming().authorEmailHash == currentUserEmailHash()
+          && incoming().resolved == false
+          && incoming().resolvedByName == ''
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && isValidCollabComment(incoming())
+          && incoming().id == existing().id
+          && incoming().draftId == existing().draftId
+          && incoming().authorUid == existing().authorUid
+          && incoming().authorEmail == existing().authorEmail
+          && incoming().authorEmailHash == existing().authorEmailHash
+          && incoming().authorName == existing().authorName
+          && incoming().authorColor == existing().authorColor
+          && incoming().quote == existing().quote
+          && incoming().body == existing().body
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'resolved',
+            'resolvedByName',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(draftId)
+          && isValidDocId(commentId)
+          && isCollabDraftMember(draftId)
+          && (
+            existing().authorUid == request.auth.uid
+            || get(/databases/$(database)/documents/zeno_collab_drafts/$(draftId)).data.ownerUid == request.auth.uid
+          );
+      }
+    }
+
+    match /zeno_live_blocks/{blockId} {
+      allow get: if isValidDocId(blockId)
+        && canAccessLiveBlockData(existing());
+
+      allow list: if isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(blockId)
+        && isValidLiveBlock(incoming())
+        && incoming().id == blockId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().workspaceDomain == userEmailDomain()
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidDocId(blockId)
+        && isValidLiveBlock(incoming())
+        && canAccessLiveBlockData(existing())
+        && incoming().id == existing().id
+        && incoming().kind == existing().kind
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().workspaceDomain == existing().workspaceDomain
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Participant updates interactive checklist items while block is open
+          (
+            existing().kind == 'checklist'
+            && existing().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'items',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Participant updates interactive progress table rows while block is open
+          (
+            existing().kind == 'table'
+            && existing().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'rows',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Owner grants recipient hashes or toggles access / lock status / external sync metadata
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'participantHashes',
+              'allowOrgAccess',
+              'status',
+              'syncProvider',
+              'syncResourceId',
+              'syncSubId',
+              'syncTitle',
+              'syncUrl',
+              'lastSyncedAtMs',
+              'pendingExternalPush',
+              'items',
+              'columns',
+              'rows',
+              'lastUpdatedByName',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(blockId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /votes/{voterEmailHash} {
+        allow get: if isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data);
+
+        allow list: if isValidDocId(blockId)
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data);
+
+        allow create, update: if isVerifiedUser()
+          && isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && voterEmailHash == currentUserEmailHash()
+          && exists(/databases/$(database)/documents/zeno_live_blocks/$(blockId))
+          && get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.kind == 'poll'
+          && get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.status == 'open'
+          && canAccessLiveBlockData(get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data)
+          && isValidLiveBlockVote(incoming())
+          && incoming().blockId == blockId
+          && incoming().voterUid == request.auth.uid
+          && incoming().voterEmail.lower() == currentUserEmailLower()
+          && incoming().voterEmailHash == voterEmailHash
+          && (
+            get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.allowMultiple == true
+            || incoming().optionIds.size() <= 1
+          )
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(blockId)
+          && isValidSha256(voterEmailHash)
+          && (
+            voterEmailHash == currentUserEmailHash()
+            || get(/databases/$(database)/documents/zeno_live_blocks/$(blockId)).data.ownerUid == request.auth.uid
+          );
+      }
+    }
+
+    function isPortalAdmin() {
+      return isVerifiedUser()
+        && currentUserEmailLower() in [
+          'fbalboni@indaco-servizi.eu',
+          'ced@indaco-servizi.eu'
+        ];
+    }
+
+    function isValidPortalLink(data) {
+      return data.keys().hasAll([
+          'id',
+          'scope',
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'scope',
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.scope is string
+        && data.scope.size() >= 1
+        && data.scope.size() <= 16
+        && data.scope == 'gruppoks'
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.url is string
+        && data.url.size() >= 10
+        && data.url.size() <= 512
+        && data.url.matches('^https?://.+')
+        && data.category is string
+        && data.category.size() >= 4
+        && data.category.size() <= 20
+        && data.category in ['appsheet', 'portali', 'gestionali', 'strumenti']
+        && data.description is string
+        && data.description.size() <= 240
+        && data.color is string
+        && data.color.size() == 7
+        && data.color.matches('^#[0-9a-fA-F]{6}$')
+        && data.imageUrl is string
+        && data.imageUrl.size() <= 65536
+        && (
+          data.imageUrl == ''
+          || data.imageUrl.matches('^data:image/(png|webp);base64,[A-Za-z0-9+/=]+$')
+          || data.imageUrl.matches('^https://.+')
+        )
+        && data.imageMode is string
+        && data.imageMode.size() >= 4
+        && data.imageMode.size() <= 16
+        && data.imageMode in ['icon', 'button']
+        && data.createdByUid is string
+        && data.createdByUid.size() >= 1
+        && data.createdByUid.size() <= 128
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_portal_links/{linkId} {
+      allow get: if isValidDocId(linkId)
+        && (
+          isPortalAdmin()
+          || (
+            isVerifiedUser()
+            && isInternalWorkspaceGroupDomain(userEmailDomain())
+            && (resource == null || existing().scope == 'gruppoks')
+          )
+        );
+
+      allow list: if isPortalAdmin()
+        || (
+          isVerifiedUser()
+          && isInternalWorkspaceGroupDomain(userEmailDomain())
+          && existing().scope == 'gruppoks'
+        );
+
+      allow create: if isPortalAdmin()
+        && isValidDocId(linkId)
+        && isValidPortalLink(incoming())
+        && incoming().id == linkId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isPortalAdmin()
+        && isValidDocId(linkId)
+        && isValidPortalLink(incoming())
+        && incoming().id == existing().id
+        && incoming().scope == existing().scope
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'url',
+          'category',
+          'description',
+          'color',
+          'imageUrl',
+          'imageMode',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isPortalAdmin()
+        && isValidDocId(linkId);
+    }
+
+    function isValidPstRegistryEntry(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceId',
+          'deviceLabel',
+          'savedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'ownerEmailHash',
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceId',
+          'deviceLabel',
+          'savedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
+        && data.filename is string
+        && data.filename.size() >= 1
+        && data.filename.size() <= 200
+        && data.kind is string
+        && data.kind.size() >= 4
+        && data.kind.size() <= 16
+        && data.kind in ['imported', 'zeno']
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 53687091200
+        && data.totalMessages is int
+        && data.totalMessages >= 0
+        && data.totalMessages <= 5000000
+        && data.deviceId is string
+        && data.deviceId.size() >= 4
+        && data.deviceId.size() <= 80
+        && data.deviceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.deviceLabel is string
+        && data.deviceLabel.size() >= 1
+        && data.deviceLabel.size() <= 120
+        && data.savedAtMs is int
+        && data.savedAtMs >= 0
+        && data.savedAtMs <= 9999999999999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /zeno_pst_registry/{entryId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && (
+          resource == null
+          || existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && isValidPstRegistryEntry(incoming())
+        && incoming().id == entryId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && isValidPstRegistryEntry(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().deviceId == existing().deviceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'filename',
+          'kind',
+          'sizeBytes',
+          'totalMessages',
+          'deviceLabel',
+          'savedAtMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(entryId)
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().ownerEmailHash == currentUserEmailHash()
+        );
+    }
+
+    // =========================================================
+    // SHARED PROJECTS (isolated from private zeno_lifecycles)
+    // =========================================================
+
+    function isValidSharedProject(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'linkedThreadIds',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'recordKind',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'sharedWith',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'linkedThreadIds',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'recordKind',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'sharedWith',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.recordKind == 'project'
+        && data.gmailThreadId is string && data.gmailThreadId.size() >= 1 && data.gmailThreadId.size() <= 128
+        && data.linkedThreadIds is list && data.linkedThreadIds.size() <= 80
+        && (data.linkedThreadIds.size() == 0 || (data.linkedThreadIds[0] is string && data.linkedThreadIds[0].size() <= 128))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && data.counterpartyName is string && data.counterpartyName.size() <= 120
+        && data.counterpartyEmail is string && data.counterpartyEmail.size() <= 254
+        && data.snippet is string && data.snippet.size() <= 300
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 128
+        && data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 80
+        && isValidLifecycleStageId(data.stageId)
+        && data.stageLabel is string && data.stageLabel.size() >= 1 && data.stageLabel.size() <= 40
+        && data.stageIndex is int && data.stageIndex >= 0 && data.stageIndex <= 9
+        && isValidLifecycleColor(data.stageColor)
+        && data.isClosed is bool
+        && data.outcome is string && data.outcome.size() <= 60
+        && data.priority is string && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.projectRef is string && data.projectRef.size() <= 120
+        && data.estimatedValue is string && data.estimatedValue.size() <= 40
+        && data.driveFileId is string && data.driveFileId.size() <= 128
+        && data.driveFileName is string && data.driveFileName.size() <= 200
+        && data.driveFileUrl is string && data.driveFileUrl.size() <= 512
+        && data.linkedTaskId is string && data.linkedTaskId.size() <= 128
+        && data.linkedTaskTitle is string && data.linkedTaskTitle.size() <= 200
+        && data.suggestedAction is string && data.suggestedAction.size() <= 240
+        && data.notes is string && data.notes.size() <= 4000
+        && data.dueAtMs is int && data.dueAtMs >= 0
+        && data.monitorsReply is bool
+        && data.replyStatus is string && data.replyStatus in ['none', 'waiting', 'replied', 'overdue']
+        && data.lastOutboundAtMs is int && data.lastOutboundAtMs >= 0
+        && data.lastInboundAtMs is int && data.lastInboundAtMs >= 0
+        && data.stageEnteredAtMs is int && data.stageEnteredAtMs >= 0
+        && data.historyCount is int && data.historyCount >= 0 && data.historyCount <= 2000
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+        && data.sharedWithHashes is list && data.sharedWithHashes.size() >= 1 && data.sharedWithHashes.size() <= 25
+        && isValidSha256(data.sharedWithHashes[0])
+        && data.sharedWith is list && data.sharedWith.size() >= 1 && data.sharedWith.size() <= 25
+        && isValidThreadParticipantItem(data.sharedWith[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canAccessSharedProjectData(data) {
+      return data.ownerUid == request.auth.uid
+        || currentUserEmailHash() in data.sharedWithHashes;
+    }
+
+    match /zeno_shared_projects/{projectId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && (
+          resource == null
+          || canAccessSharedProjectData(existing())
+        );
+
+      allow list: if isVerifiedUser()
+        && canAccessSharedProjectData(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && isValidSharedProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().ownerEmailHash in incoming().sharedWithHashes
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && isValidSharedProject(incoming())
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().recordKind == existing().recordKind
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().ownerEmailHash in incoming().sharedWithHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'sharedWithHashes',
+              'sharedWith',
+              'ownerName',
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'linkedThreadIds',
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'stageEnteredAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            currentUserEmailHash() in existing().sharedWithHashes
+            && existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'linkedThreadIds',
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /events/{eventId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && isValidLifecycleEvent(incoming())
+          && incoming().id == eventId
+          && incoming().caseId == projectId
+          && incoming().createdAt == request.time
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.ownerUid == request.auth.uid
+            || (
+              canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+              && existing().ownerUid == request.auth.uid
+            )
+          );
+      }
+
+      match /items/{itemId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && incoming().id == itemId
+          && incoming().caseId == projectId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+          && get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.isClosed == false;
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+          && get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.isClosed == false
+          && incoming().id == existing().id
+          && incoming().caseId == existing().caseId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().kind == existing().kind
+          && incoming().refId == existing().refId
+          && incoming().secondaryRefId == existing().secondaryRefId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'subtitle',
+            'url',
+            'email',
+            'status',
+            'dateMs',
+            'endDateMs',
+            'sizeBytes',
+            'notes',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.ownerUid == request.auth.uid
+            || (
+              canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+              && existing().ownerUid == request.auth.uid
+            )
+          );
+      }
+    }
+  }
+}
