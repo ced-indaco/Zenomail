@@ -297,18 +297,20 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
     const unsubItems = subscribeProjectItems(
       project.id,
       (rows) => setProjectItems(rows),
-      () => {}
+      () => {},
+      Boolean(project.isSharedRecord)
     );
     const unsubEvents = subscribeLifecycleEvents(
       project.id,
       (evs) => setTimelineEvents(evs),
-      () => {}
+      () => {},
+      Boolean(project.isSharedRecord)
     );
     return () => {
       unsubItems();
       unsubEvents();
     };
-  }, [project.id]);
+  }, [project.id, project.isSharedRecord]);
 
   const grouped = useMemo(() => {
     const threads: ZenoProjectItem[] = [];
@@ -416,7 +418,7 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
     if (deletingProject) return;
     setDeletingProject(true);
     try {
-      await deleteEmailLifecycle(project.id);
+      await deleteEmailLifecycle(project.id, { isSharedRecord: Boolean(project.isSharedRecord) });
       onNotify('Progetto eliminato (le email originali restano in Gmail).', 'success');
       onClose();
     } catch (err) {

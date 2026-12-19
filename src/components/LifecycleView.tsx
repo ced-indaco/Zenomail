@@ -1021,7 +1021,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     if (!selectedCase || deletingCase) return;
     setDeletingCase(true);
     try {
-      await deleteEmailLifecycle(selectedCase.id);
+      await deleteEmailLifecycle(selectedCase.id, { isSharedRecord: Boolean(selectedCase.isSharedRecord) });
       setSelectedCaseId(null);
       setConfirmDelete(false);
       onNotify('Ciclo di vita rimosso (l’email originale rimane in Gmail).', 'success');

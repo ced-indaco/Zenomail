@@ -42,9 +42,18 @@ import { askGeminiAssist } from './geminiClient';
 import { extractWorkspaceDocLinksFromMessage } from './workspaceLinks';
 
 const LIFECYCLES_COLLECTION = 'zeno_lifecycles';
+const SHARED_PROJECTS_COLLECTION = 'zeno_shared_projects';
 const TEMPLATES_COLLECTION = 'zeno_lifecycle_templates';
 const LIFECYCLES_MUTATED_EVENT = 'zeno:lifecycles-mutated';
 const TEMPLATES_MUTATED_EVENT = 'zeno:lifecycle-templates-mutated';
+
+function getRecordCollection(item?: Pick<ZenoEmailLifecycle, 'isSharedRecord'> | null): string {
+  return item?.isSharedRecord ? SHARED_PROJECTS_COLLECTION : LIFECYCLES_COLLECTION;
+}
+
+function getCollectionName(isShared?: boolean): string {
+  return isShared ? SHARED_PROJECTS_COLLECTION : LIFECYCLES_COLLECTION;
+}
 
 export const LIFECYCLE_COLORS = [
   'slate',
@@ -174,6 +183,8 @@ export interface ZenoEmailLifecycle {
   ownerName?: string;
   sharedWithHashes?: string[];
   sharedWith?: ProjectCollaborator[];
+  /** True when backed by the isolated zeno_shared_projects collection. */
+  isSharedRecord?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -823,9 +834,6 @@ const LIFECYCLE_ALLOWED_KEYS = new Set([
   ...LIFECYCLE_REQUIRED_KEYS,
   'recordKind',
   'linkedThreadIds',
-  'ownerName',
-  'sharedWithHashes',
-  'sharedWith',
 ]);
 
 async function diagnoseLifecyclePermissionError(
@@ -836,8 +844,8 @@ async function diagnoseLifecyclePermissionError(
   try {
     const parts = path.split('/').filter(Boolean);
     const parentPath =
-      parts[0] === LIFECYCLES_COLLECTION && parts[1]
-        ? `${LIFECYCLES_COLLECTION}/${parts[1]}`
+      (parts[0] === LIFECYCLES_COLLECTION || parts[0] === SHARED_PROJECTS_COLLECTION) && parts[1]
+        ? `${parts[0]}/${parts[1]}`
         : path;
     const opsSummary = restOps
       .map((op) => {
@@ -920,7 +928,10 @@ async function commitBatchWithFallback(
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent(eventName));
         }
-      } else if (isPermDenied && path.startsWith(LIFECYCLES_COLLECTION)) {
+      } else if (
+        isPermDenied &&
+        (path.startsWith(LIFECYCLES_COLLECTION) || path.startsWith(SHARED_PROJECTS_COLLECTION))
+      ) {
         let restErrMsg = '';
         try {
           await commitRestWrites(restOps, 10000, timeoutMessage);
@@ -944,15 +955,17 @@ async function commitBatchWithFallback(
 
 async function commitParentUpdateThenEvents(params: {
   safeCaseId: string;
+  collectionName?: string;
   updateFields: Record<string, unknown>;
   events?: Array<{ id: string; data: Record<string, unknown> }>;
   timeoutMessage: string;
 }): Promise<void> {
-  const docPath = `${LIFECYCLES_COLLECTION}/${params.safeCaseId}`;
+  const coll = params.collectionName || LIFECYCLES_COLLECTION;
+  const docPath = `${coll}/${params.safeCaseId}`;
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, params.safeCaseId), {
+      batch.update(doc(db, coll, params.safeCaseId), {
         ...params.updateFields,
         updatedAt: serverTimestamp(),
       });
@@ -978,7 +991,7 @@ async function commitParentUpdateThenEvents(params: {
     await commitBatchWithFallback(
       () => {
         const batch = writeBatch(db);
-        batch.set(doc(db, LIFECYCLES_COLLECTION, params.safeCaseId, 'events', ev.id), {
+        batch.set(doc(db, coll, params.safeCaseId, 'events', ev.id), {
           ...ev.data,
           createdAt: serverTimestamp(),
         });
@@ -1093,7 +1106,8 @@ function sanitizeHttpsUrl(raw: string | undefined): string {
 
 async function readLiveLifecycleParent(
   safeCaseId: string,
-  fallback: ZenoEmailLifecycle
+  fallback: ZenoEmailLifecycle,
+  collectionName?: string
 ): Promise<{
   historyCount: number;
   isClosed: boolean;
@@ -1104,8 +1118,10 @@ async function readLiveLifecycleParent(
   lastOutboundAtMs: number;
   lastInboundAtMs: number;
   stageEnteredAtMs: number;
+  mapped?: ZenoEmailLifecycle;
 }> {
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const coll = collectionName || getRecordCollection(fallback);
+  const docPath = `${coll}/${safeCaseId}`;
   let raw: Record<string, unknown> | null = null;
   try {
     const rest = await getDocumentRest(docPath, 4500);
@@ -1116,7 +1132,7 @@ async function readLiveLifecycleParent(
   if (!raw) {
     try {
       const snap = await withTimeout(
-        getDocFromServer(doc(db, LIFECYCLES_COLLECTION, safeCaseId)),
+        getDocFromServer(doc(db, coll, safeCaseId)),
         3500,
         'SDK_GET_TIMEOUT'
       );
@@ -1140,7 +1156,7 @@ async function readLiveLifecycleParent(
       stageEnteredAtMs: toNonNegInt(fallback.stageEnteredAtMs, Date.now()),
     };
   }
-  const mapped = mapLifecycleDoc(safeCaseId, raw);
+  const mapped = mapLifecycleDoc(safeCaseId, raw, coll === SHARED_PROJECTS_COLLECTION);
   return {
     historyCount: mapped.historyCount,
     isClosed: mapped.isClosed,
@@ -1151,6 +1167,7 @@ async function readLiveLifecycleParent(
     lastOutboundAtMs: mapped.lastOutboundAtMs,
     lastInboundAtMs: mapped.lastInboundAtMs,
     stageEnteredAtMs: mapped.stageEnteredAtMs,
+    mapped,
   };
 }
 
@@ -1327,7 +1344,11 @@ export function mergeLifecycleTemplates(
   return [...mergedBuiltIns, ...customOnly];
 }
 
-function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLifecycle {
+function mapLifecycleDoc(
+  id: string,
+  data: Record<string, unknown>,
+  isSharedRecord = false
+): ZenoEmailLifecycle {
   const gmailThreadId = String(data.gmailThreadId || '');
   const recordKind: LifecycleRecordKind =
     data.recordKind === 'project' || data.templateId === 'project' ? 'project' : 'lifecycle';
@@ -1403,6 +1424,7 @@ function mapLifecycleDoc(id: string, data: Record<string, unknown>): ZenoEmailLi
     ownerName: typeof data.ownerName === 'string' ? data.ownerName.slice(0, 120) : undefined,
     sharedWithHashes: rawSharedHashes.length > 0 ? rawSharedHashes : undefined,
     sharedWith: rawSharedWith.length > 0 ? rawSharedWith : undefined,
+    isSharedRecord,
     createdAtMs: toMillis(data.createdAt),
     updatedAtMs: toMillis(data.updatedAt),
   };
@@ -2068,7 +2090,8 @@ export async function updateLifecycleDetails(
     throw new Error('Riapri la scheda per modificarne i dettagli.');
   }
   const safeCaseId = sanitizeDocId(item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const coll = getRecordCollection(item);
+  const docPath = `${coll}/${safeCaseId}`;
   const nowMs = Date.now();
   const nextMonitors =
     patch.monitorsReply !== undefined ? Boolean(patch.monitorsReply) : item.monitorsReply;
@@ -2123,7 +2146,7 @@ export async function updateLifecycleDetails(
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId), {
+      batch.update(doc(db, coll, safeCaseId), {
         ...nextFields,
         updatedAt: serverTimestamp(),
       });
@@ -2156,8 +2179,8 @@ export async function addLifecycleTimelineNote(
   const cleanBody = clampText(body, 1000);
   if (!cleanBody) return;
   const safeCaseId = sanitizeDocId(item.id, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
-  const liveParent = await readLiveLifecycleParent(safeCaseId, item);
+  const coll = getRecordCollection(item);
+  const liveParent = await readLiveLifecycleParent(safeCaseId, item, coll);
   if (liveParent.isClosed) {
     throw new Error('Riapri la pratica per aggiungere una nota alla cronologia.');
   }
@@ -2177,6 +2200,7 @@ export async function addLifecycleTimelineNote(
 
   await commitParentUpdateThenEvents({
     safeCaseId,
+    collectionName: coll,
     updateFields: { historyCount: nextHistoryCount },
     events: [{ id: eventId, data: ev }],
     timeoutMessage: 'Salvataggio nota scaduto: riprova.',
@@ -2426,13 +2450,15 @@ export async function syncLifecyclesWithGmail(
   return { checked, repliedCount, overdueCount };
 }
 
-export async function deleteEmailLifecycle(caseId: string): Promise<void> {
-  requireVerifiedUser();
-  const safeCaseId = sanitizeDocId(caseId, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+async function deleteCollectionDocWithSubcollections(
+  coll: string,
+  safeCaseId: string,
+  timeoutMessage: string
+): Promise<void> {
+  const docPath = `${coll}/${safeCaseId}`;
   const [eventIds, itemIds] = await Promise.all([
     withTimeout(
-      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'events'), limit(200))),
+      getDocs(query(collection(db, coll, safeCaseId, 'events'), limit(200))),
       3500,
       'SDK_LIST_TIMEOUT'
     )
@@ -2446,7 +2472,7 @@ export async function deleteEmailLifecycle(caseId: string): Promise<void> {
         return rows.map((r) => r.id);
       }),
     withTimeout(
-      getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
+      getDocs(query(collection(db, coll, safeCaseId, 'items'), limit(250))),
       3500,
       'SDK_LIST_TIMEOUT'
     )
@@ -2480,17 +2506,44 @@ export async function deleteEmailLifecycle(caseId: string): Promise<void> {
     () => {
       const batch = writeBatch(db);
       eventIds.forEach((eid) => {
-        batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'events', eid));
+        batch.delete(doc(db, coll, safeCaseId, 'events', eid));
       });
       itemIds.forEach((iid) => {
-        batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', iid));
+        batch.delete(doc(db, coll, safeCaseId, 'items', iid));
       });
-      batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId));
+      batch.delete(doc(db, coll, safeCaseId));
       return batch;
     },
     restOps,
     docPath,
     LIFECYCLES_MUTATED_EVENT,
+    timeoutMessage
+  );
+}
+
+export async function deleteEmailLifecycle(
+  caseId: string,
+  options?: { isSharedRecord?: boolean }
+): Promise<void> {
+  requireVerifiedUser();
+  const safeCaseId = sanitizeDocId(caseId, 'lc');
+  if (options?.isSharedRecord) {
+    await deleteCollectionDocWithSubcollections(
+      SHARED_PROJECTS_COLLECTION,
+      safeCaseId,
+      'Eliminazione progetto condiviso scaduta: riprova.'
+    );
+    // Clean up owner's original private backup record in zeno_lifecycles if present.
+    await deleteCollectionDocWithSubcollections(
+      LIFECYCLES_COLLECTION,
+      safeCaseId,
+      'Pulizia copia privata progetto scaduta.'
+    ).catch(() => {});
+    return;
+  }
+  await deleteCollectionDocWithSubcollections(
+    LIFECYCLES_COLLECTION,
+    safeCaseId,
     'Eliminazione scheda scaduta: riprova.'
   );
 }
@@ -2703,8 +2756,9 @@ export function subscribeEmailLifecycles(params: {
     const emitMerged = () => {
       if (disposed) return;
       const merged = new Map<string, ZenoEmailLifecycle>();
-      sharedMap.forEach((v, k) => merged.set(k, v));
+      // Owned private docs first, then shared docs override same id so owner collaborates on the single live shared record.
       ownedMap.forEach((v, k) => merged.set(k, v));
+      sharedMap.forEach((v, k) => merged.set(k, v));
       const list = Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       params.onUpdate(list);
     };
@@ -2722,7 +2776,7 @@ export function subscribeEmailLifecycles(params: {
         if (/^[a-f0-9]{64}$/.test(authHash)) {
           queries.push(
             runQueryRest({
-              collectionId: LIFECYCLES_COLLECTION,
+              collectionId: SHARED_PROJECTS_COLLECTION,
               filters: [{ fieldPath: 'sharedWithHashes', op: 'ARRAY_CONTAINS', value: authHash }],
               limit: 100,
             }).catch(() => [])
@@ -2731,9 +2785,9 @@ export function subscribeEmailLifecycles(params: {
         const [ownedRows, sharedRows = []] = await Promise.all(queries);
         if (disposed) return;
         ownedMap.clear();
-        ownedRows.forEach((r) => ownedMap.set(r.id, mapLifecycleDoc(r.id, r.data)));
+        ownedRows.forEach((r) => ownedMap.set(r.id, mapLifecycleDoc(r.id, r.data, false)));
         sharedMap.clear();
-        sharedRows.forEach((r) => sharedMap.set(r.id, mapLifecycleDoc(r.id, r.data)));
+        sharedRows.forEach((r) => sharedMap.set(r.id, mapLifecycleDoc(r.id, r.data, true)));
         emitMerged();
       } catch (err) {
         if (!delivered) params.onError?.(err);
@@ -2783,7 +2837,7 @@ export function subscribeEmailLifecycles(params: {
 
     if (/^[a-f0-9]{64}$/.test(authHash)) {
       const qShared = query(
-        collection(db, LIFECYCLES_COLLECTION),
+        collection(db, SHARED_PROJECTS_COLLECTION),
         where('sharedWithHashes', 'array-contains', authHash),
         limit(100)
       );
@@ -2795,12 +2849,12 @@ export function subscribeEmailLifecycles(params: {
             delivered = true;
             sharedMap.clear();
             snap.docs.forEach((d) => {
-              sharedMap.set(d.id, mapLifecycleDoc(d.id, d.data() as Record<string, unknown>));
+              sharedMap.set(d.id, mapLifecycleDoc(d.id, d.data() as Record<string, unknown>, true));
             });
             emitMerged();
           },
           () => {
-            // Non-fatal fallback: keep owned projects active
+            // Non-fatal fallback: keep owned projects and lifecycles active
           }
         )
       );
@@ -2930,15 +2984,17 @@ export function subscribeLifecycleTemplates(params: {
 export function subscribeLifecycleEvents(
   caseId: string,
   onUpdate: (events: ZenoLifecycleEvent[]) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  isSharedRecord = false
 ): Unsubscribe {
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
   let attachedUid = '';
   let fallbackTimer: number | null = null;
   let mutatedHandler: (() => void) | null = null;
+  const coll = getCollectionName(isSharedRecord);
   const safeId = sanitizeDocId(caseId, 'lc');
-  const path = `${LIFECYCLES_COLLECTION}/${safeId}/events`;
+  const path = `${coll}/${safeId}/events`;
 
   const stop = () => {
     if (fallbackTimer !== null) {
@@ -2972,7 +3028,7 @@ export function subscribeLifecycleEvents(
       if (disposed || attachedUid !== user.uid) return;
       try {
         const rows = await runQueryRest({
-          parentPath: `${LIFECYCLES_COLLECTION}/${safeId}`,
+          parentPath: `${coll}/${safeId}`,
           collectionId: 'events',
           orderBy: { fieldPath: 'createdAt', direction: 'DESCENDING' },
           limit: 120,
@@ -2996,7 +3052,7 @@ export function subscribeLifecycleEvents(
     }
 
     const q = query(
-      collection(db, LIFECYCLES_COLLECTION, safeId, 'events'),
+      collection(db, coll, safeId, 'events'),
       orderBy('createdAt', 'desc'),
       limit(120)
     );
@@ -3171,10 +3227,11 @@ function buildProjectItemPayload(params: {
 }
 
 async function listExistingProjectItemIds(
-  caseId: string
+  caseId: string,
+  collectionName = LIFECYCLES_COLLECTION
 ): Promise<{ ids: Set<string>; complete: boolean }> {
   const safeCaseId = sanitizeDocId(caseId, 'lc');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const docPath = `${collectionName}/${safeCaseId}`;
   try {
     const rows = await runQueryRest({
       parentPath: docPath,
@@ -3188,7 +3245,7 @@ async function listExistingProjectItemIds(
   } catch {
     try {
       const snap = await withTimeout(
-        getDocs(query(collection(db, LIFECYCLES_COLLECTION, safeCaseId, 'items'), limit(250))),
+        getDocs(query(collection(db, collectionName, safeCaseId, 'items'), limit(250))),
         3500,
         'SDK_LIST_TIMEOUT'
       );
@@ -3202,15 +3259,19 @@ async function listExistingProjectItemIds(
   }
 }
 
-async function projectItemExists(safeCaseId: string, safeItemId: string): Promise<boolean> {
-  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+async function projectItemExists(
+  safeCaseId: string,
+  safeItemId: string,
+  collectionName = LIFECYCLES_COLLECTION
+): Promise<boolean> {
+  const itemPath = `${collectionName}/${safeCaseId}/items/${safeItemId}`;
   try {
     const rest = await getDocumentRest(itemPath, 4000);
     return Boolean(rest);
   } catch {
     try {
       const snap = await withTimeout(
-        getDocFromServer(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId)),
+        getDocFromServer(doc(db, collectionName, safeCaseId, 'items', safeItemId)),
         3000,
         'SDK_GET_TIMEOUT'
       );
@@ -3224,9 +3285,10 @@ async function projectItemExists(safeCaseId: string, safeItemId: string): Promis
 async function commitProjectItemChunks(
   safeCaseId: string,
   items: Array<{ id: string; payload: Record<string, unknown> }>,
-  timeoutMessage: string
+  timeoutMessage: string,
+  collectionName = LIFECYCLES_COLLECTION
 ): Promise<void> {
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const docPath = `${collectionName}/${safeCaseId}`;
   // Keep each follow-up batch <= 3 items (<= 9 rule lookups) to stay safely under both 10 and 20 lookup caps.
   for (let i = 0; i < items.length; i += 3) {
     const chunk = items.slice(i, i + 3);
@@ -3235,7 +3297,7 @@ async function commitProjectItemChunks(
         () => {
           const batch = writeBatch(db);
           for (const it of chunk) {
-            batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+            batch.set(doc(db, collectionName, safeCaseId, 'items', it.id), {
               ...it.payload,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -3260,12 +3322,12 @@ async function commitProjectItemChunks(
     } catch {
       // Fallback per-item so an already-existing item never blocks new items in the same chunk.
       for (const it of chunk) {
-        const already = await projectItemExists(safeCaseId, it.id);
+        const already = await projectItemExists(safeCaseId, it.id, collectionName);
         if (already) continue;
         await commitBatchWithFallback(
           () => {
             const batch = writeBatch(db);
-            batch.set(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', it.id), {
+            batch.set(doc(db, collectionName, safeCaseId, 'items', it.id), {
               ...it.payload,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -3619,7 +3681,8 @@ export async function toggleProjectStatus(params: {
 }): Promise<void> {
   const actor = requireVerifiedUser();
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
-  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project);
+  const coll = getRecordCollection(params.project);
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project, coll);
   const eventId = makeEventId(params.nextClosed ? 'cls' : 'rop');
   const nowMs = Date.now();
   const noteText = clampText(params.note || '', 1000);
@@ -3652,6 +3715,7 @@ export async function toggleProjectStatus(params: {
     };
     await commitParentUpdateThenEvents({
       safeCaseId,
+      collectionName: coll,
       updateFields,
       events: [{ id: eventId, data: ev }],
       timeoutMessage: 'Chiusura progetto scaduta: riprova.',
@@ -3682,6 +3746,7 @@ export async function toggleProjectStatus(params: {
     };
     await commitParentUpdateThenEvents({
       safeCaseId,
+      collectionName: coll,
       updateFields,
       events: [{ id: eventId, data: ev }],
       timeoutMessage: 'Riapertura progetto scaduta: riprova.',
@@ -3734,15 +3799,15 @@ export async function addThreadToProject(params: {
   }
 
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const coll = getRecordCollection(params.project);
   const cleanThreadId = clampText(params.thread.id, 128);
   if (!cleanThreadId) {
     throw new Error('Thread email non valido.');
   }
 
   const [liveParent, listing] = await Promise.all([
-    readLiveLifecycleParent(safeCaseId, params.project),
-    listExistingProjectItemIds(safeCaseId),
+    readLiveLifecycleParent(safeCaseId, params.project, coll),
+    listExistingProjectItemIds(safeCaseId, coll),
   ]);
 
   if (liveParent.isClosed) {
@@ -3760,7 +3825,7 @@ export async function addThreadToProject(params: {
   const threadItemId = buildProjectItemId('thread', cleanThreadId);
   const existingSubIds = listing.ids;
   if (!listing.complete && !existingSubIds.has(threadItemId)) {
-    if (await projectItemExists(safeCaseId, threadItemId)) {
+    if (await projectItemExists(safeCaseId, threadItemId, coll)) {
       existingSubIds.add(threadItemId);
     }
   }
@@ -3793,7 +3858,7 @@ export async function addThreadToProject(params: {
     const primaryItemId = buildProjectItemId('thread', primaryThreadId);
     const primaryExists =
       existingSubIds.has(primaryItemId) ||
-      (!listing.complete && (await projectItemExists(safeCaseId, primaryItemId)));
+      (!listing.complete && (await projectItemExists(safeCaseId, primaryItemId, coll)));
     if (!primaryExists) {
       existingSubIds.add(primaryItemId);
       candidateSubCreates.push({
@@ -3931,7 +3996,7 @@ export async function addThreadToProject(params: {
     const existenceChecks = await Promise.all(
       subCreates.map(async (it) => ({
         it,
-        exists: it.id === threadItemId ? false : await projectItemExists(safeCaseId, it.id),
+        exists: it.id === threadItemId ? false : await projectItemExists(safeCaseId, it.id, coll),
       }))
     );
     subCreates = existenceChecks.filter((entry) => !entry.exists).map((entry) => entry.it);
@@ -3976,6 +4041,7 @@ export async function addThreadToProject(params: {
 
   await commitParentUpdateThenEvents({
     safeCaseId,
+    collectionName: coll,
     updateFields: {
       linkedThreadIds: nextThreadIds,
       snippet: nextSnippet,
@@ -3989,7 +4055,8 @@ export async function addThreadToProject(params: {
     await commitProjectItemChunks(
       safeCaseId,
       subCreates,
-      'Salvataggio risorse collegate alla conversazione scaduto: riprova.'
+      'Salvataggio risorse collegate alla conversazione scaduto: riprova.',
+      coll
     );
   }
 
@@ -4011,8 +4078,9 @@ export async function removeThreadFromProject(
     throw new Error('Riapri la scheda per scollegare una conversazione.');
   }
   const safeCaseId = sanitizeDocId(project.id, 'prj');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
-  const liveParent = await readLiveLifecycleParent(safeCaseId, project);
+  const coll = getRecordCollection(project);
+  const docPath = `${coll}/${safeCaseId}`;
+  const liveParent = await readLiveLifecycleParent(safeCaseId, project, coll);
   if (liveParent.isClosed) {
     throw new Error('Riapri la scheda per scollegare una conversazione.');
   }
@@ -4038,6 +4106,7 @@ export async function removeThreadFromProject(
 
   await commitParentUpdateThenEvents({
     safeCaseId,
+    collectionName: coll,
     updateFields: {
       linkedThreadIds: nextThreadIds,
       historyCount: nextHistoryCount,
@@ -4050,7 +4119,7 @@ export async function removeThreadFromProject(
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', targetItemId));
+      batch.delete(doc(db, coll, safeCaseId, 'items', targetItemId));
       return batch;
     },
     [{ type: 'delete', path: itemPath }],
@@ -4084,16 +4153,17 @@ export async function addProjectItem(
     throw new Error('Riapri la scheda per aggiungere elementi.');
   }
   const safeCaseId = sanitizeDocId(project.id, 'prj');
-  const docPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const coll = getRecordCollection(project);
+  const docPath = `${coll}/${safeCaseId}`;
   const itemId = draft.uniqueKey
     ? buildProjectItemId(draft.kind, draft.uniqueKey)
     : makeEventId(draft.kind.slice(0, 3));
   const itemPath = `${docPath}/items/${itemId}`;
-  const itemRef = doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', itemId);
+  const itemRef = doc(db, coll, safeCaseId, 'items', itemId);
 
   const [liveParent, exists] = await Promise.all([
-    readLiveLifecycleParent(safeCaseId, project),
-    projectItemExists(safeCaseId, itemId),
+    readLiveLifecycleParent(safeCaseId, project, coll),
+    projectItemExists(safeCaseId, itemId, coll),
   ]);
 
   if (liveParent.isClosed) {
@@ -4172,6 +4242,7 @@ export async function addProjectItem(
 
   await commitParentUpdateThenEvents({
     safeCaseId,
+    collectionName: coll,
     updateFields: { historyCount: nextHistoryCount },
     events: [{ id: eventId, data: ev }],
     timeoutMessage: 'Aggiornamento cronologia progetto scaduto: riprova.',
@@ -4195,8 +4266,9 @@ export async function updateProjectItem(
     throw new Error('Riapri la scheda per aggiornare gli elementi.');
   }
   const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const coll = getRecordCollection(project);
   const safeItemId = sanitizeDocId(item.id, 'it');
-  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+  const itemPath = `${coll}/${safeCaseId}/items/${safeItemId}`;
   const updateData = {
     title: patch.title !== undefined ? clampText(patch.title, 240, item.title) : item.title,
     subtitle: patch.subtitle !== undefined ? clampText(patch.subtitle, 300) : item.subtitle,
@@ -4213,7 +4285,7 @@ export async function updateProjectItem(
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.update(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId), {
+      batch.update(doc(db, coll, safeCaseId, 'items', safeItemId), {
         ...updateData,
         updatedAt: serverTimestamp(),
       });
@@ -4241,13 +4313,14 @@ export async function deleteProjectItem(
 ): Promise<void> {
   requireVerifiedUser();
   const safeCaseId = sanitizeDocId(project.id, 'prj');
+  const coll = getRecordCollection(project);
   const safeItemId = sanitizeDocId(item.id, 'it');
-  const itemPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}/items/${safeItemId}`;
+  const itemPath = `${coll}/${safeCaseId}/items/${safeItemId}`;
 
   await commitBatchWithFallback(
     () => {
       const batch = writeBatch(db);
-      batch.delete(doc(db, LIFECYCLES_COLLECTION, safeCaseId, 'items', safeItemId));
+      batch.delete(doc(db, coll, safeCaseId, 'items', safeItemId));
       return batch;
     },
     [{ type: 'delete', path: itemPath }],
@@ -4260,15 +4333,17 @@ export async function deleteProjectItem(
 export function subscribeProjectItems(
   caseId: string,
   onUpdate: (items: ZenoProjectItem[]) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  isSharedRecord = false
 ): Unsubscribe {
   let disposed = false;
   let activeUnsub: Unsubscribe | null = null;
   let attachedUid = '';
   let fallbackTimer: number | null = null;
   let mutatedHandler: (() => void) | null = null;
+  const coll = getCollectionName(isSharedRecord);
   const safeId = sanitizeDocId(caseId, 'lc');
-  const path = `${LIFECYCLES_COLLECTION}/${safeId}/items`;
+  const path = `${coll}/${safeId}/items`;
 
   const stop = () => {
     if (fallbackTimer !== null) {
@@ -4302,7 +4377,7 @@ export function subscribeProjectItems(
       if (disposed || attachedUid !== user.uid) return;
       try {
         const rows = await runQueryRest({
-          parentPath: `${LIFECYCLES_COLLECTION}/${safeId}`,
+          parentPath: `${coll}/${safeId}`,
           collectionId: 'items',
           limit: 200,
         });
@@ -4329,7 +4404,7 @@ export function subscribeProjectItems(
     }
 
     const q = query(
-      collection(db, LIFECYCLES_COLLECTION, safeId, 'items'),
+      collection(db, coll, safeId, 'items'),
       limit(200)
     );
     activeUnsub = onSnapshot(
@@ -4363,6 +4438,175 @@ export function subscribeProjectItems(
   };
 }
 
+function buildSharedProjectCreatePayload(params: {
+  safeCaseId: string;
+  source: ZenoEmailLifecycle;
+  ownerUid: string;
+  ownerEmail: string;
+  ownerHash: string;
+  ownerName: string;
+  sharedWith: ProjectCollaborator[];
+  sharedWithHashes: string[];
+  historyCount: number;
+}): Record<string, unknown> {
+  const s = params.source;
+  const gmailThreadId = clampText(s.gmailThreadId || `none_${params.safeCaseId}`, 128, `none_${params.safeCaseId}`);
+  const linkedThreadIds = Array.from(
+    new Set(
+      (Array.isArray(s.linkedThreadIds) ? s.linkedThreadIds : [])
+        .map((t) => clampText(String(t || ''), 128))
+        .filter(Boolean)
+    )
+  ).slice(0, 80);
+
+  return {
+    id: params.safeCaseId,
+    gmailThreadId,
+    linkedThreadIds,
+    recordKind: 'project',
+    subject: clampText(s.subject, 240, 'Progetto condiviso'),
+    counterpartyName: clampText(s.counterpartyName, 120),
+    counterpartyEmail: clampText(normalizeEmailKey(s.counterpartyEmail), 254),
+    snippet: clampText(s.snippet, 300),
+    templateId: clampText(s.templateId || 'project', 128, 'project'),
+    templateName: clampText(s.templateName || 'Progetto', 80, 'Progetto'),
+    stageId: sanitizeStageId(s.stageId || (s.isClosed ? 'chiuso' : 'aperto'), s.isClosed ? 1 : 0),
+    stageLabel: clampText(s.stageLabel || (s.isClosed ? 'Chiuso' : 'Aperto'), 40, s.isClosed ? 'Chiuso' : 'Aperto'),
+    stageIndex: Math.min(9, toNonNegInt(s.stageIndex, s.isClosed ? 1 : 0)),
+    stageColor: asColor(s.stageColor, s.isClosed ? 'emerald' : 'blue'),
+    isClosed: Boolean(s.isClosed),
+    outcome: clampText(s.outcome, 60),
+    priority: asPriority(s.priority),
+    projectRef: clampText(s.projectRef, 120),
+    estimatedValue: clampText(s.estimatedValue, 40),
+    driveFileId: clampText(s.driveFileId, 128),
+    driveFileName: clampText(s.driveFileName, 200),
+    driveFileUrl: sanitizeHttpsUrl(s.driveFileUrl),
+    linkedTaskId: clampText(s.linkedTaskId, 128),
+    linkedTaskTitle: clampText(s.linkedTaskTitle, 200),
+    suggestedAction: clampText(s.suggestedAction, 240),
+    notes: clampText(s.notes, 4000),
+    dueAtMs: toNonNegInt(s.dueAtMs, 0),
+    monitorsReply: Boolean(s.monitorsReply),
+    replyStatus: asReplyStatus(s.replyStatus),
+    lastOutboundAtMs: toNonNegInt(s.lastOutboundAtMs, 0),
+    lastInboundAtMs: toNonNegInt(s.lastInboundAtMs, 0),
+    stageEnteredAtMs: toNonNegInt(s.stageEnteredAtMs, Date.now()),
+    historyCount: Math.min(2000, toNonNegInt(params.historyCount, 0)),
+    ownerUid: params.ownerUid,
+    ownerEmail: params.ownerEmail,
+    ownerEmailHash: params.ownerHash,
+    ownerName: params.ownerName,
+    sharedWithHashes: params.sharedWithHashes,
+    sharedWith: params.sharedWith,
+  };
+}
+
+async function copySubcollectionsBetweenCollections(params: {
+  safeCaseId: string;
+  fromCollection: string;
+  toCollection: string;
+  ownerUid: string;
+  copyItems: boolean;
+  copyEvents: boolean;
+}): Promise<void> {
+  const fromPath = `${params.fromCollection}/${params.safeCaseId}`;
+  const toPath = `${params.toCollection}/${params.safeCaseId}`;
+
+  if (params.copyItems) {
+    const srcItems = await runQueryRest({
+      parentPath: fromPath,
+      collectionId: 'items',
+      limit: 200,
+    }).catch(() => []);
+    const existingDest = await listExistingProjectItemIds(params.safeCaseId, params.toCollection);
+    const toCopy = srcItems
+      .filter((r) => !existingDest.ids.has(r.id))
+      .map((r) => {
+        const mapped = mapProjectItemDoc(r.id, r.data);
+        return {
+          id: sanitizeDocId(r.id, 'it'),
+          payload: buildProjectItemPayload({
+            id: sanitizeDocId(r.id, 'it'),
+            caseId: params.safeCaseId,
+            ownerUid: params.ownerUid,
+            kind: mapped.kind,
+            title: mapped.title,
+            subtitle: mapped.subtitle,
+            refId: mapped.refId,
+            secondaryRefId: mapped.secondaryRefId,
+            url: mapped.url,
+            email: mapped.email,
+            status: mapped.status,
+            dateMs: mapped.dateMs,
+            endDateMs: mapped.endDateMs,
+            sizeBytes: mapped.sizeBytes,
+            notes: mapped.notes,
+          }),
+        };
+      });
+    if (toCopy.length > 0) {
+      await commitProjectItemChunks(
+        params.safeCaseId,
+        toCopy,
+        'Copia elementi nel progetto condiviso scaduta.',
+        params.toCollection
+      ).catch(() => {});
+    }
+  }
+
+  if (params.copyEvents) {
+    const srcEvents = await runQueryRest({
+      parentPath: fromPath,
+      collectionId: 'events',
+      limit: 80,
+    }).catch(() => []);
+    for (const r of srcEvents) {
+      const evId = sanitizeDocId(r.id, 'ev');
+      const mapped = mapEventDoc(evId, r.data);
+      const evPath = `${toPath}/events/${evId}`;
+      await commitBatchWithFallback(
+        () => {
+          const batch = writeBatch(db);
+          batch.set(doc(db, params.toCollection, params.safeCaseId, 'events', evId), {
+            id: evId,
+            caseId: params.safeCaseId,
+            ownerUid: params.ownerUid,
+            kind: mapped.kind,
+            title: clampText(mapped.title, 160, 'Aggiornamento'),
+            detail: clampText(mapped.detail, 1000),
+            fromStageLabel: clampText(mapped.fromStageLabel, 40),
+            toStageLabel: clampText(mapped.toStageLabel, 40),
+            createdAt: serverTimestamp(),
+          });
+          return batch;
+        },
+        [
+          {
+            type: 'set',
+            path: evPath,
+            exists: false,
+            data: {
+              id: evId,
+              caseId: params.safeCaseId,
+              ownerUid: params.ownerUid,
+              kind: mapped.kind,
+              title: clampText(mapped.title, 160, 'Aggiornamento'),
+              detail: clampText(mapped.detail, 1000),
+              fromStageLabel: clampText(mapped.fromStageLabel, 40),
+              toStageLabel: clampText(mapped.toStageLabel, 40),
+              createdAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ],
+        evPath,
+        LIFECYCLES_MUTATED_EVENT,
+        'Copia cronologia progetto scaduta.'
+      ).catch(() => {});
+    }
+  }
+}
+
 export async function updateProjectSharing(params: {
   project: ZenoEmailLifecycle;
   teammateEmails: string[];
@@ -4375,20 +4619,22 @@ export async function updateProjectSharing(params: {
   }
 
   const safeCaseId = sanitizeDocId(params.project.id, 'prj');
-  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project);
-  const ownerEmail = normalizeEmailKey(params.project.ownerEmail || actor.email);
+  const sourceColl = getRecordCollection(params.project);
+  const liveParent = await readLiveLifecycleParent(safeCaseId, params.project, sourceColl);
+  const latest = liveParent.mapped || params.project;
+  const ownerEmail = normalizeEmailKey(latest.ownerEmail || actor.email);
   const ownerHash =
-    params.project.ownerEmailHash && /^[a-f0-9]{64}$/.test(params.project.ownerEmailHash)
-      ? params.project.ownerEmailHash
+    latest.ownerEmailHash && /^[a-f0-9]{64}$/.test(latest.ownerEmailHash)
+      ? latest.ownerEmailHash
       : await emailToPresenceId(ownerEmail);
   const ownerName = clampText(
-    params.ownerDisplayName || params.project.ownerName || auth.currentUser?.displayName || ownerEmail,
+    params.ownerDisplayName || latest.ownerName || auth.currentUser?.displayName || ownerEmail,
     120,
     ownerEmail
   );
 
   const nameLookup = new Map<string, string>();
-  for (const prev of params.project.sharedWith || []) {
+  for (const prev of latest.sharedWith || []) {
     if (prev.email && prev.displayName) {
       nameLookup.set(normalizeEmailKey(prev.email), prev.displayName);
     }
@@ -4408,8 +4654,8 @@ export async function updateProjectSharing(params: {
     )
   ).slice(0, 24);
 
-  let sharedWith: ProjectCollaborator[] = [];
-  let sharedWithHashes: string[] = [];
+  const eventId = makeEventId('sh');
+  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
 
   if (uniqueEmails.length > 0) {
     const ownerRecord: ProjectCollaborator = {
@@ -4424,49 +4670,298 @@ export async function updateProjectSharing(params: {
         return { emailHash: hash, email: em.slice(0, 254), displayName };
       })
     );
-    sharedWith = [ownerRecord, ...teammateRecords].slice(0, 25);
-    sharedWithHashes = Array.from(new Set(sharedWith.map((p) => p.emailHash))).slice(0, 25);
+    const sharedWith = [ownerRecord, ...teammateRecords].slice(0, 25);
+    const sharedWithHashes = Array.from(new Set(sharedWith.map((p) => p.emailHash))).slice(0, 25);
+    const eventTitle = clampText(
+      `Progetto condiviso con ${uniqueEmails.length} ${uniqueEmails.length === 1 ? 'collega' : 'colleghi'}`,
+      160
+    );
+    const eventDetail = clampText(
+      sharedWith
+        .slice(1)
+        .map((p) => p.displayName || p.email)
+        .join(', '),
+      1000
+    );
+
+    const sharedDocPath = `${SHARED_PROJECTS_COLLECTION}/${safeCaseId}`;
+    const existingShared = await getDocumentRest(sharedDocPath, 4000).catch(() => null);
+
+    if (!existingShared) {
+      const payload = buildSharedProjectCreatePayload({
+        safeCaseId,
+        source: latest,
+        ownerUid: actor.uid,
+        ownerEmail,
+        ownerHash,
+        ownerName,
+        sharedWith,
+        sharedWithHashes,
+        historyCount: nextHistoryCount,
+      });
+
+      await commitBatchWithFallback(
+        () => {
+          const batch = writeBatch(db);
+          batch.set(doc(db, SHARED_PROJECTS_COLLECTION, safeCaseId), {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return batch;
+        },
+        [
+          {
+            type: 'set',
+            path: sharedDocPath,
+            exists: false,
+            data: {
+              ...payload,
+              createdAt: REST_SERVER_TIMESTAMP,
+              updatedAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ],
+        sharedDocPath,
+        LIFECYCLES_MUTATED_EVENT,
+        'Creazione progetto condiviso scaduta: riprova.'
+      );
+
+      await copySubcollectionsBetweenCollections({
+        safeCaseId,
+        fromCollection: LIFECYCLES_COLLECTION,
+        toCollection: SHARED_PROJECTS_COLLECTION,
+        ownerUid: actor.uid,
+        copyItems: !latest.isClosed,
+        copyEvents: true,
+      });
+
+      const evPath = `${sharedDocPath}/events/${eventId}`;
+      await commitBatchWithFallback(
+        () => {
+          const batch = writeBatch(db);
+          batch.set(doc(db, SHARED_PROJECTS_COLLECTION, safeCaseId, 'events', eventId), {
+            id: eventId,
+            caseId: safeCaseId,
+            ownerUid: actor.uid,
+            kind: 'note',
+            title: eventTitle,
+            detail: eventDetail,
+            fromStageLabel: '',
+            toStageLabel: clampText(liveParent.stageLabel || latest.stageLabel || 'Aperto', 40),
+            createdAt: serverTimestamp(),
+          });
+          return batch;
+        },
+        [
+          {
+            type: 'set',
+            path: evPath,
+            exists: false,
+            data: {
+              id: eventId,
+              caseId: safeCaseId,
+              ownerUid: actor.uid,
+              kind: 'note',
+              title: eventTitle,
+              detail: eventDetail,
+              fromStageLabel: '',
+              toStageLabel: clampText(liveParent.stageLabel || latest.stageLabel || 'Aperto', 40),
+              createdAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ],
+        evPath,
+        LIFECYCLES_MUTATED_EVENT,
+        'Salvataggio evento condivisione scaduto.'
+      ).catch(() => {});
+    } else {
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: SHARED_PROJECTS_COLLECTION,
+        updateFields: {
+          ownerName,
+          sharedWithHashes,
+          sharedWith,
+          historyCount: nextHistoryCount,
+        },
+        events: [
+          {
+            id: eventId,
+            data: {
+              id: eventId,
+              caseId: safeCaseId,
+              ownerUid: actor.uid,
+              kind: 'note',
+              title: eventTitle,
+              detail: eventDetail,
+              fromStageLabel: '',
+              toStageLabel: clampText(liveParent.stageLabel || latest.stageLabel || 'Aperto', 40),
+            },
+          },
+        ],
+        timeoutMessage: 'Aggiornamento condivisione progetto scaduto: riprova.',
+      });
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(LIFECYCLES_MUTATED_EVENT));
+    }
+    return { sharedWith, sharedWithHashes };
   }
 
-  const eventId = makeEventId('sh');
-  const nextHistoryCount = nextLifecycleHistoryCount(liveParent.historyCount);
-  const eventTitle =
-    uniqueEmails.length > 0
-      ? `Progetto condiviso con ${uniqueEmails.length} ${uniqueEmails.length === 1 ? 'collega' : 'colleghi'}`
-      : 'Condivisione progetto rimossa (ora privato)';
-  const eventDetail =
-    uniqueEmails.length > 0
-      ? sharedWith
-          .slice(1)
-          .map((p) => p.displayName || p.email)
-          .join(', ')
-      : '';
+  // Unshare: sync latest state back into owner's private zeno_lifecycles doc (respecting original rule groups & historyCount delta cap), then remove shared doc.
+  const privateDocPath = `${LIFECYCLES_COLLECTION}/${safeCaseId}`;
+  const privateSnap = await getDocumentRest(privateDocPath, 4000).catch(() => null);
 
-  await commitParentUpdateThenEvents({
-    safeCaseId,
-    updateFields: {
-      ownerName,
-      sharedWithHashes,
-      sharedWith,
-      historyCount: nextHistoryCount,
-    },
-    events: [
-      {
-        id: eventId,
-        data: {
-          id: eventId,
-          caseId: safeCaseId,
-          ownerUid: actor.uid,
-          kind: 'note',
-          title: clampText(eventTitle, 160),
-          detail: clampText(eventDetail, 1000),
-          fromStageLabel: '',
-          toStageLabel: clampText(liveParent.stageLabel || params.project.stageLabel || 'Aperto', 40),
+  if (privateSnap) {
+    const privateMapped = mapLifecycleDoc(safeCaseId, privateSnap.data, false);
+    let currentHc = toNonNegInt(privateMapped.historyCount, 0);
+    const bumpHc = () => {
+      currentHc = Math.min(2000, currentHc + 1);
+      return currentHc;
+    };
+
+    // 1. If currently closed on private doc and reopened on shared doc, reopen first
+    if (privateMapped.isClosed && !latest.isClosed) {
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: LIFECYCLES_COLLECTION,
+        updateFields: {
+          stageId: 'aperto',
+          stageLabel: 'Aperto',
+          stageIndex: 0,
+          stageColor: 'blue',
+          isClosed: false,
+          outcome: '',
+          monitorsReply: false,
+          replyStatus: 'none',
+          stageEnteredAtMs: toNonNegInt(latest.stageEnteredAtMs, Date.now()),
+          dueAtMs: toNonNegInt(latest.dueAtMs, 0),
+          historyCount: bumpHc(),
         },
-      },
-    ],
-    timeoutMessage: 'Aggiornamento condivisione progetto scaduto: riprova.',
-  });
+        timeoutMessage: 'Riapertura copia privata scaduta.',
+      }).catch(() => {});
+    }
 
-  return { sharedWith, sharedWithHashes };
+    // 2. Sync operational details while open (separate rule group)
+    if (!latest.isClosed) {
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: LIFECYCLES_COLLECTION,
+        updateFields: {
+          subject: clampText(latest.subject, 240, 'Progetto'),
+          counterpartyName: clampText(latest.counterpartyName, 120),
+          counterpartyEmail: clampText(normalizeEmailKey(latest.counterpartyEmail), 254),
+          snippet: clampText(latest.snippet, 300),
+          priority: asPriority(latest.priority),
+          projectRef: clampText(latest.projectRef, 120),
+          estimatedValue: clampText(latest.estimatedValue, 40),
+          suggestedAction: clampText(latest.suggestedAction, 240),
+          notes: clampText(latest.notes, 4000),
+          dueAtMs: toNonNegInt(latest.dueAtMs, 0),
+          monitorsReply: Boolean(latest.monitorsReply),
+          replyStatus: asReplyStatus(latest.replyStatus),
+          historyCount: bumpHc(),
+        },
+        events: [
+          {
+            id: eventId,
+            data: {
+              id: eventId,
+              caseId: safeCaseId,
+              ownerUid: actor.uid,
+              kind: 'note',
+              title: 'Condivisione progetto rimossa (ora privato)',
+              detail: '',
+              fromStageLabel: '',
+              toStageLabel: clampText(latest.stageLabel || 'Aperto', 40),
+            },
+          },
+        ],
+        timeoutMessage: 'Ripristino dettagli progetto privato scaduto.',
+      });
+
+      // 3. Sync linkedThreadIds (separate rule group)
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: LIFECYCLES_COLLECTION,
+        updateFields: {
+          linkedThreadIds: Array.isArray(latest.linkedThreadIds) ? latest.linkedThreadIds.slice(0, 80) : [],
+          historyCount: bumpHc(),
+        },
+        timeoutMessage: 'Ripristino conversazioni progetto privato scaduto.',
+      }).catch(() => {});
+
+      // 4. Sync Task & Drive refs (separate rule group)
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: LIFECYCLES_COLLECTION,
+        updateFields: {
+          linkedTaskId: clampText(latest.linkedTaskId, 128),
+          linkedTaskTitle: clampText(latest.linkedTaskTitle, 200),
+          driveFileId: clampText(latest.driveFileId, 128),
+          driveFileName: clampText(latest.driveFileName, 200),
+          driveFileUrl: sanitizeHttpsUrl(latest.driveFileUrl),
+          historyCount: bumpHc(),
+        },
+        timeoutMessage: 'Ripristino file/attività progetto privato scaduto.',
+      }).catch(() => {});
+
+      // 5. Copy any new items back into owner's private copy
+      await copySubcollectionsBetweenCollections({
+        safeCaseId,
+        fromCollection: SHARED_PROJECTS_COLLECTION,
+        toCollection: LIFECYCLES_COLLECTION,
+        ownerUid: actor.uid,
+        copyItems: true,
+        copyEvents: false,
+      });
+    } else if (!privateMapped.isClosed && latest.isClosed) {
+      // Close private copy to match shared project
+      await commitParentUpdateThenEvents({
+        safeCaseId,
+        collectionName: LIFECYCLES_COLLECTION,
+        updateFields: {
+          stageId: 'chiuso',
+          stageLabel: 'Chiuso',
+          stageIndex: 1,
+          stageColor: 'emerald',
+          isClosed: true,
+          outcome: clampText(latest.outcome || 'Completato', 60),
+          monitorsReply: false,
+          replyStatus: 'none',
+          stageEnteredAtMs: toNonNegInt(latest.stageEnteredAtMs, Date.now()),
+          historyCount: bumpHc(),
+        },
+        events: [
+          {
+            id: eventId,
+            data: {
+              id: eventId,
+              caseId: safeCaseId,
+              ownerUid: actor.uid,
+              kind: 'note',
+              title: 'Condivisione progetto rimossa (ora privato)',
+              detail: '',
+              fromStageLabel: '',
+              toStageLabel: 'Chiuso',
+            },
+          },
+        ],
+        timeoutMessage: 'Chiusura copia privata scaduta.',
+      }).catch(() => {});
+    }
+  }
+
+  await deleteCollectionDocWithSubcollections(
+    SHARED_PROJECTS_COLLECTION,
+    safeCaseId,
+    'Rimozione condivisione progetto scaduta: riprova.'
+  ).catch(() => {});
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(LIFECYCLES_MUTATED_EVENT));
+  }
+  return { sharedWith: [], sharedWithHashes: [] };
 }

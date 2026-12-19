@@ -1200,32 +1200,9 @@ service cloud.firestore {
           'ownerEmailHash',
           'recordKind',
           'linkedThreadIds',
-          'ownerName',
-          'sharedWithHashes',
-          'sharedWith',
           'createdAt',
           'updatedAt'
         ])
-        && (!('ownerName' in data) || (
-          data.ownerName is string
-          && data.ownerName.size() <= 120
-        ))
-        && (!('sharedWithHashes' in data) || (
-          data.sharedWithHashes is list
-          && data.sharedWithHashes.size() <= 25
-          && (
-            data.sharedWithHashes.size() == 0
-            || isValidSha256(data.sharedWithHashes[0])
-          )
-        ))
-        && (!('sharedWith' in data) || (
-          data.sharedWith is list
-          && data.sharedWith.size() <= 25
-          && (
-            data.sharedWith.size() == 0
-            || isValidThreadParticipantItem(data.sharedWith[0])
-          )
-        ))
         && (!('recordKind' in data) || (
           data.recordKind is string
           && data.recordKind in ['lifecycle', 'project']
@@ -1313,10 +1290,13 @@ service cloud.firestore {
         && data.ownerUid is string
         && data.ownerUid.size() >= 1
         && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
         && data.ownerEmail is string
         && data.ownerEmail.size() >= 3
         && data.ownerEmail.size() <= 254
+        && data.ownerEmail.lower() == currentUserEmailLower()
         && isValidSha256(data.ownerEmailHash)
+        && data.ownerEmailHash == currentUserEmailHash()
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1457,24 +1437,8 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isLifecycleCollaborator(data) {
-      return ('sharedWithHashes' in data)
-        && data.sharedWithHashes is list
-        && currentUserEmailHash() in data.sharedWithHashes;
-    }
-
-    function canAccessLifecycleData(data) {
-      return data.ownerUid == request.auth.uid
-        || isLifecycleCollaborator(data);
-    }
-
     function isOpenLifecycleDocOwner(parentDoc) {
       return parentDoc.data.ownerUid == request.auth.uid
-        && parentDoc.data.isClosed == false;
-    }
-
-    function isOpenLifecycleDocMember(parentDoc) {
-      return canAccessLifecycleData(parentDoc.data)
         && parentDoc.data.isClosed == false;
     }
 
@@ -1528,19 +1492,16 @@ service cloud.firestore {
         && isValidDocId(caseId)
         && (
           resource == null
-          || canAccessLifecycleData(existing())
+          || existing().ownerUid == request.auth.uid
         );
 
       allow list: if isVerifiedUser()
-        && canAccessLifecycleData(existing());
+        && existing().ownerUid == request.auth.uid;
 
       allow create: if isVerifiedUser()
         && isValidDocId(caseId)
         && isValidEmailLifecycle(incoming())
         && incoming().id == caseId
-        && incoming().ownerUid == request.auth.uid
-        && incoming().ownerEmail.lower() == currentUserEmailLower()
-        && incoming().ownerEmailHash == currentUserEmailHash()
         && incoming().historyCount <= 2
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -1548,6 +1509,7 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidDocId(caseId)
         && isValidEmailLifecycle(incoming())
+        && existing().ownerUid == request.auth.uid
         && incoming().id == existing().id
         && incoming().gmailThreadId == existing().gmailThreadId
         && incoming().ownerUid == existing().ownerUid
@@ -1559,201 +1521,137 @@ service cloud.firestore {
         && incoming().historyCount >= existing().historyCount
         && incoming().historyCount <= existing().historyCount + 5
         && (
-          // Tier 1: Owner actions (all lifecycle/project transitions + sharing control)
+          // Action: Move open lifecycle between stages or switch workflow template
           (
-            existing().ownerUid == request.auth.uid
-            && (
-              // Action: Share or update collaborators on a project
-              (
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'sharedWithHashes',
-                  'sharedWith',
-                  'ownerName',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Move open lifecycle between stages or switch workflow template
-              (
-                existing().isClosed == false
-                && incoming().isClosed == false
-                && incoming().outcome == ''
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'templateId',
-                  'templateName',
-                  'stageId',
-                  'stageLabel',
-                  'stageIndex',
-                  'stageColor',
-                  'monitorsReply',
-                  'replyStatus',
-                  'dueAtMs',
-                  'stageEnteredAtMs',
-                  'lastOutboundAtMs',
-                  'lastInboundAtMs',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle/project
-              (
-                existing().isClosed == false
-                && incoming().isClosed == false
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'subject',
-                  'counterpartyName',
-                  'counterpartyEmail',
-                  'snippet',
-                  'priority',
-                  'projectRef',
-                  'estimatedValue',
-                  'suggestedAction',
-                  'notes',
-                  'dueAtMs',
-                  'monitorsReply',
-                  'replyStatus',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Link or unlink Gmail threads on an open project or lifecycle
-              (
-                existing().isClosed == false
-                && incoming().isClosed == false
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'linkedThreadIds',
-                  'snippet',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Link or clear Google Task or Google Drive document reference on open lifecycle
-              (
-                existing().isClosed == false
-                && incoming().isClosed == false
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'linkedTaskId',
-                  'linkedTaskTitle',
-                  'driveFileId',
-                  'driveFileName',
-                  'driveFileUrl',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Record outbound email reply or inbound Gmail monitoring sync on open lifecycle
-              (
-                existing().isClosed == false
-                && incoming().isClosed == false
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'stageId',
-                  'stageLabel',
-                  'stageIndex',
-                  'stageColor',
-                  'monitorsReply',
-                  'replyStatus',
-                  'lastOutboundAtMs',
-                  'lastInboundAtMs',
-                  'stageEnteredAtMs',
-                  'dueAtMs',
-                  'snippet',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Conclude lifecycle into a terminal stage with an outcome
-              (
-                existing().isClosed == false
-                && incoming().isClosed == true
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'stageId',
-                  'stageLabel',
-                  'stageIndex',
-                  'stageColor',
-                  'isClosed',
-                  'outcome',
-                  'monitorsReply',
-                  'replyStatus',
-                  'stageEnteredAtMs',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-              ||
-              // Action: Explicitly reopen a concluded lifecycle
-              (
-                existing().isClosed == true
-                && incoming().isClosed == false
-                && incoming().outcome == ''
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'stageId',
-                  'stageLabel',
-                  'stageIndex',
-                  'stageColor',
-                  'isClosed',
-                  'outcome',
-                  'monitorsReply',
-                  'replyStatus',
-                  'stageEnteredAtMs',
-                  'dueAtMs',
-                  'historyCount',
-                  'updatedAt'
-                ])
-              )
-            )
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'templateId',
+              'templateName',
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'dueAtMs',
+              'stageEnteredAtMs',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
           )
           ||
-          // Tier 2: Invited collaborator actions on an open shared project
+          // Action: Update operational details, reference code, value, deadline, or notes on open lifecycle/project
           (
-            isLifecycleCollaborator(existing())
-            && existing().isClosed == false
+            existing().isClosed == false
             && incoming().isClosed == false
-            && (
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'subject',
-                'counterpartyName',
-                'counterpartyEmail',
-                'snippet',
-                'priority',
-                'projectRef',
-                'estimatedValue',
-                'suggestedAction',
-                'notes',
-                'dueAtMs',
-                'monitorsReply',
-                'replyStatus',
-                'historyCount',
-                'updatedAt'
-              ])
-              ||
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'linkedThreadIds',
-                'snippet',
-                'historyCount',
-                'updatedAt'
-              ])
-              ||
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'linkedTaskId',
-                'linkedTaskTitle',
-                'driveFileId',
-                'driveFileName',
-                'driveFileUrl',
-                'historyCount',
-                'updatedAt'
-              ])
-              ||
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'historyCount',
-                'updatedAt'
-              ])
-            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or unlink Gmail threads on an open project or lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedThreadIds',
+              'snippet',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Link or clear Google Task or Google Drive document reference on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Record outbound email reply or inbound Gmail monitoring sync on open lifecycle
+          (
+            existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'monitorsReply',
+              'replyStatus',
+              'lastOutboundAtMs',
+              'lastInboundAtMs',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'snippet',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Conclude lifecycle into a terminal stage with an outcome
+          (
+            existing().isClosed == false
+            && incoming().isClosed == true
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Explicitly reopen a concluded lifecycle
+          (
+            existing().isClosed == true
+            && incoming().isClosed == false
+            && incoming().outcome == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'monitorsReply',
+              'replyStatus',
+              'stageEnteredAtMs',
+              'dueAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
           )
         );
 
@@ -1765,11 +1663,11 @@ service cloud.firestore {
         allow get: if isVerifiedUser()
           && isValidDocId(caseId)
           && isValidDocId(eventId)
-          && canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data);
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
         allow list: if isVerifiedUser()
           && isValidDocId(caseId)
-          && canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data);
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
         allow create: if isVerifiedUser()
           && isValidDocId(caseId)
@@ -1781,7 +1679,7 @@ service cloud.firestore {
           && (
             (
               exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data)
+              && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
             )
             || (
               !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
@@ -1795,24 +1693,18 @@ service cloud.firestore {
         allow delete: if isVerifiedUser()
           && isValidDocId(caseId)
           && isValidDocId(eventId)
-          && (
-            get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-            || (
-              canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data)
-              && existing().ownerUid == request.auth.uid
-            )
-          );
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
 
       match /items/{itemId} {
         allow get: if isVerifiedUser()
           && isValidDocId(caseId)
           && isValidDocId(itemId)
-          && canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data);
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
         allow list: if isVerifiedUser()
           && isValidDocId(caseId)
-          && canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data);
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
 
         allow create: if isVerifiedUser()
           && isValidDocId(caseId)
@@ -1825,7 +1717,7 @@ service cloud.firestore {
           && (
             (
               exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
-              && isOpenLifecycleDocMember(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+              && isOpenLifecycleDocOwner(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
             )
             || (
               !exists(/databases/$(database)/documents/zeno_lifecycles/$(caseId))
@@ -1838,7 +1730,8 @@ service cloud.firestore {
           && isValidDocId(caseId)
           && isValidDocId(itemId)
           && isValidProjectItem(incoming())
-          && isOpenLifecycleDocMember(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)))
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.isClosed == false
           && incoming().id == existing().id
           && incoming().caseId == existing().caseId
           && incoming().ownerUid == existing().ownerUid
@@ -1863,13 +1756,7 @@ service cloud.firestore {
         allow delete: if isVerifiedUser()
           && isValidDocId(caseId)
           && isValidDocId(itemId)
-          && (
-            get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid
-            || (
-              canAccessLifecycleData(get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data)
-              && existing().ownerUid == request.auth.uid
-            )
-          );
+          && get(/databases/$(database)/documents/zeno_lifecycles/$(caseId)).data.ownerUid == request.auth.uid;
       }
     }
 
@@ -2792,6 +2679,346 @@ service cloud.firestore {
           existing().ownerUid == request.auth.uid
           || existing().ownerEmailHash == currentUserEmailHash()
         );
+    }
+
+    // =========================================================
+    // SHARED PROJECTS (isolated from private zeno_lifecycles)
+    // =========================================================
+
+    function isValidSharedProject(data) {
+      return data.keys().hasAll([
+          'id',
+          'gmailThreadId',
+          'linkedThreadIds',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'recordKind',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'sharedWith',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'gmailThreadId',
+          'linkedThreadIds',
+          'subject',
+          'counterpartyName',
+          'counterpartyEmail',
+          'snippet',
+          'templateId',
+          'templateName',
+          'stageId',
+          'stageLabel',
+          'stageIndex',
+          'stageColor',
+          'isClosed',
+          'outcome',
+          'priority',
+          'projectRef',
+          'estimatedValue',
+          'driveFileId',
+          'driveFileName',
+          'driveFileUrl',
+          'linkedTaskId',
+          'linkedTaskTitle',
+          'suggestedAction',
+          'notes',
+          'dueAtMs',
+          'monitorsReply',
+          'replyStatus',
+          'lastOutboundAtMs',
+          'lastInboundAtMs',
+          'stageEnteredAtMs',
+          'historyCount',
+          'recordKind',
+          'ownerUid',
+          'ownerEmail',
+          'ownerEmailHash',
+          'ownerName',
+          'sharedWithHashes',
+          'sharedWith',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.recordKind == 'project'
+        && data.gmailThreadId is string && data.gmailThreadId.size() >= 1 && data.gmailThreadId.size() <= 128
+        && data.linkedThreadIds is list && data.linkedThreadIds.size() <= 80
+        && (data.linkedThreadIds.size() == 0 || (data.linkedThreadIds[0] is string && data.linkedThreadIds[0].size() <= 128))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && data.counterpartyName is string && data.counterpartyName.size() <= 120
+        && data.counterpartyEmail is string && data.counterpartyEmail.size() <= 254
+        && data.snippet is string && data.snippet.size() <= 300
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 128
+        && data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 80
+        && isValidLifecycleStageId(data.stageId)
+        && data.stageLabel is string && data.stageLabel.size() >= 1 && data.stageLabel.size() <= 40
+        && data.stageIndex is int && data.stageIndex >= 0 && data.stageIndex <= 9
+        && isValidLifecycleColor(data.stageColor)
+        && data.isClosed is bool
+        && data.outcome is string && data.outcome.size() <= 60
+        && data.priority is string && data.priority in ['bassa', 'normale', 'alta', 'urgente']
+        && data.projectRef is string && data.projectRef.size() <= 120
+        && data.estimatedValue is string && data.estimatedValue.size() <= 40
+        && data.driveFileId is string && data.driveFileId.size() <= 128
+        && data.driveFileName is string && data.driveFileName.size() <= 200
+        && data.driveFileUrl is string && data.driveFileUrl.size() <= 512
+        && data.linkedTaskId is string && data.linkedTaskId.size() <= 128
+        && data.linkedTaskTitle is string && data.linkedTaskTitle.size() <= 200
+        && data.suggestedAction is string && data.suggestedAction.size() <= 240
+        && data.notes is string && data.notes.size() <= 4000
+        && data.dueAtMs is int && data.dueAtMs >= 0
+        && data.monitorsReply is bool
+        && data.replyStatus is string && data.replyStatus in ['none', 'waiting', 'replied', 'overdue']
+        && data.lastOutboundAtMs is int && data.lastOutboundAtMs >= 0
+        && data.lastInboundAtMs is int && data.lastInboundAtMs >= 0
+        && data.stageEnteredAtMs is int && data.stageEnteredAtMs >= 0
+        && data.historyCount is int && data.historyCount >= 0 && data.historyCount <= 2000
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && isValidSha256(data.ownerEmailHash)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+        && data.sharedWithHashes is list && data.sharedWithHashes.size() >= 1 && data.sharedWithHashes.size() <= 25
+        && isValidSha256(data.sharedWithHashes[0])
+        && data.sharedWith is list && data.sharedWith.size() >= 1 && data.sharedWith.size() <= 25
+        && isValidThreadParticipantItem(data.sharedWith[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canAccessSharedProjectData(data) {
+      return data.ownerUid == request.auth.uid
+        || currentUserEmailHash() in data.sharedWithHashes;
+    }
+
+    match /zeno_shared_projects/{projectId} {
+      allow get: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && (
+          resource == null
+          || canAccessSharedProjectData(existing())
+        );
+
+      allow list: if isVerifiedUser()
+        && canAccessSharedProjectData(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && isValidSharedProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail.lower() == currentUserEmailLower()
+        && incoming().ownerEmailHash == currentUserEmailHash()
+        && incoming().ownerEmailHash in incoming().sharedWithHashes
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && isValidSharedProject(incoming())
+        && incoming().id == existing().id
+        && incoming().gmailThreadId == existing().gmailThreadId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().ownerEmailHash == existing().ownerEmailHash
+        && incoming().recordKind == existing().recordKind
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().ownerEmailHash in incoming().sharedWithHashes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'sharedWithHashes',
+              'sharedWith',
+              'ownerName',
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'linkedThreadIds',
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'stageId',
+              'stageLabel',
+              'stageIndex',
+              'stageColor',
+              'isClosed',
+              'outcome',
+              'stageEnteredAtMs',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            currentUserEmailHash() in existing().sharedWithHashes
+            && existing().isClosed == false
+            && incoming().isClosed == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'counterpartyName',
+              'counterpartyEmail',
+              'snippet',
+              'priority',
+              'projectRef',
+              'estimatedValue',
+              'suggestedAction',
+              'notes',
+              'dueAtMs',
+              'monitorsReply',
+              'replyStatus',
+              'linkedThreadIds',
+              'linkedTaskId',
+              'linkedTaskTitle',
+              'driveFileId',
+              'driveFileName',
+              'driveFileUrl',
+              'historyCount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidDocId(projectId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /events/{eventId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && isValidLifecycleEvent(incoming())
+          && incoming().id == eventId
+          && incoming().caseId == projectId
+          && incoming().createdAt == request.time
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(eventId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.ownerUid == request.auth.uid
+            || (
+              canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+              && existing().ownerUid == request.auth.uid
+            )
+          );
+      }
+
+      match /items/{itemId} {
+        allow get: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow list: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data);
+
+        allow create: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && incoming().id == itemId
+          && incoming().caseId == projectId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+          && get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.isClosed == false;
+
+        allow update: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && isValidProjectItem(incoming())
+          && canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+          && get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.isClosed == false
+          && incoming().id == existing().id
+          && incoming().caseId == existing().caseId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().kind == existing().kind
+          && incoming().refId == existing().refId
+          && incoming().secondaryRefId == existing().secondaryRefId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'subtitle',
+            'url',
+            'email',
+            'status',
+            'dateMs',
+            'endDateMs',
+            'sizeBytes',
+            'notes',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidDocId(projectId)
+          && isValidDocId(itemId)
+          && (
+            get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data.ownerUid == request.auth.uid
+            || (
+              canAccessSharedProjectData(get(/databases/$(database)/documents/zeno_shared_projects/$(projectId)).data)
+              && existing().ownerUid == request.auth.uid
+            )
+          );
+      }
     }
   }
 }
