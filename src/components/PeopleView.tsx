@@ -11,6 +11,8 @@ import {
   FileText,
   FolderKanban,
   Info,
+  Loader2,
+  Maximize2,
   MessageSquare,
   Paperclip,
   Presentation,
@@ -51,8 +53,16 @@ export interface PeopleReplyRequest {
   message: ParsedMessage;
   threadId: string;
   bodyText: string;
+  ccOverride?: string;
+  bccOverride?: string;
   useCollabDraft: boolean;
   existingCollabDraft?: ZenoCollabDraft | null;
+}
+
+export interface PeopleInlineSendResult {
+  ok: boolean;
+  threadId?: string;
+  error?: string;
 }
 
 export interface PeopleViewProps {
@@ -65,6 +75,7 @@ export interface PeopleViewProps {
   followUps: FollowUpItem[];
   collabDrafts: ZenoCollabDraft[];
   presenceByEmail?: Record<string, ZenoPresenceStatus>;
+  onSendInlineReply?: (req: PeopleReplyRequest) => Promise<PeopleInlineSendResult>;
   onComposeReply: (req: PeopleReplyRequest) => void;
   onOpenCollabDraft?: (draft: ZenoCollabDraft) => void;
   onOpenLifecycleCase?: (caseId: string) => void;
@@ -114,6 +125,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   followUps,
   collabDrafts,
   presenceByEmail,
+  onSendInlineReply,
   onComposeReply,
   onOpenCollabDraft,
   onOpenLifecycleCase,
@@ -128,11 +140,26 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({});
   const [replyMode, setReplyMode] = useState<'reply' | 'replyAll'>('reply');
   const [composerText, setComposerText] = useState('');
+  const [showInlineCcFields, setShowInlineCcFields] = useState(false);
+  const [inlineCc, setInlineCc] = useState('');
+  const [inlineBcc, setInlineBcc] = useState('');
+  const [sendingInline, setSendingInline] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
   const [collabToggleOn, setCollabToggleOn] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(!isMobile);
   const [mobilePane, setMobilePane] = useState<'list' | 'timeline' | 'context'>('list');
+  const [groupTransitionNotice, setGroupTransitionNotice] = useState<{
+    threadId: string;
+    targetGroupKey: string;
+    displayName: string;
+    addedEmails: string[];
+  } | null>(null);
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevThreadKindRef = useRef<
+    Map<string, { kind: 'person' | 'group'; groupKey: string; displayName: string }>
+  >(new Map());
 
   // Pure in-memory grouping over the already loaded threads array (zero network/Firestore calls)
   const allGroups = useMemo(
@@ -180,6 +207,10 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   // Reset transient composer state when switching active conversation
   useEffect(() => {
     setComposerText('');
+    setInlineCc('');
+    setInlineBcc('');
+    setShowInlineCcFields(false);
+    setInlineError(null);
     setCollabToggleOn(false);
     // Default to replyAll only if latest message in a group has multiple recipients
     if (selectedGroup && selectedGroup.kind === 'group') {
@@ -190,6 +221,45 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       setReplyMode('reply');
     }
   }, [selectedGroupKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Detect live transition when a 1-to-1 thread moves from Persone to Gruppi (e.g. CC added)
+  useEffect(() => {
+    const prevMap = prevThreadKindRef.current;
+    const nextMap = new Map<
+      string,
+      { kind: 'person' | 'group'; groupKey: string; displayName: string }
+    >();
+    let detected: {
+      threadId: string;
+      targetGroupKey: string;
+      displayName: string;
+      addedEmails: string[];
+    } | null = null;
+
+    for (const g of allGroups) {
+      for (const tid of g.threadIds) {
+        const prev = prevMap.get(tid);
+        if (prev && prev.kind === 'person' && g.kind === 'group') {
+          detected = {
+            threadId: tid,
+            targetGroupKey: g.groupKey,
+            displayName: g.displayName,
+            addedEmails: g.addedParticipantEmails,
+          };
+        }
+        nextMap.set(tid, {
+          kind: g.kind,
+          groupKey: g.groupKey,
+          displayName: g.displayName,
+        });
+      }
+    }
+
+    prevThreadKindRef.current = nextMap;
+    if (detected) {
+      setGroupTransitionNotice(detected);
+    }
+  }, [allGroups]);
 
   // Scroll smoothly to bottom of timeline when conversation changes
   useEffect(() => {
@@ -234,6 +304,62 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
         selectedGroup?.kind === 'group')
   );
 
+  // Derived inline reply recipient preview (display only; actual RFC headers computed in MailView)
+  const inlineRecipientPreview = useMemo(() => {
+    if (!activeReplyTargetMsg) return { to: '', defaultCc: '' };
+    const selfNorm = (userEmail || '').trim().toLowerCase();
+    const isSelfFrom =
+      Boolean(selfNorm) && activeReplyTargetMsg.senderEmail.trim().toLowerCase() === selfNorm;
+    const rawTo = isSelfFrom
+      ? activeReplyTargetMsg.toList[0] || activeReplyTargetMsg.senderEmail
+      : activeReplyTargetMsg.senderEmail;
+    const to = (rawTo.match(/<([^>]+)>/)?.[1] || rawTo).trim();
+    const ccSet = new Set<string>();
+    if (replyMode === 'replyAll') {
+      for (const entry of [...activeReplyTargetMsg.toList, ...activeReplyTargetMsg.ccList]) {
+        const em = (entry.match(/<([^>]+)>/)?.[1] || entry).trim().toLowerCase();
+        if (!em || em === selfNorm || em === to.toLowerCase()) continue;
+        ccSet.add(entry.trim());
+      }
+    }
+    return { to, defaultCc: Array.from(ccSet).join(', ') };
+  }, [activeReplyTargetMsg, replyMode, userEmail]);
+
+  const promotedInSelectedPerson = useMemo(() => {
+    if (!selectedGroup || selectedGroup.kind !== 'person') return null;
+    return (
+      allGroups.find(
+        (g) =>
+          g.kind === 'group' &&
+          g.promotedFromPersonToGroup &&
+          g.initialCounterpartyEmail === selectedGroup.primaryEmail
+      ) || null
+    );
+  }, [allGroups, selectedGroup]);
+
+  const activeTransitionBanner = useMemo(() => {
+    if (filterTab !== 'people') return null;
+    if (groupTransitionNotice) return groupTransitionNotice;
+    if (promotedInSelectedPerson) {
+      return {
+        threadId: promotedInSelectedPerson.threadIds[0] || '',
+        targetGroupKey: promotedInSelectedPerson.groupKey,
+        displayName: promotedInSelectedPerson.displayName,
+        addedEmails: promotedInSelectedPerson.addedParticipantEmails,
+      };
+    }
+    return null;
+  }, [filterTab, groupTransitionNotice, promotedInSelectedPerson]);
+
+  const handleJumpToGroup = (targetGroupKey: string) => {
+    setFilterTab('groups');
+    setSelectedGroupKey(targetGroupKey);
+    setGroupTransitionNotice(null);
+    if (isMobile) {
+      setMobilePane('timeline');
+    }
+  };
+
   const toggleExpandMessage = (msgId: string) => {
     setExpandedMsgIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   };
@@ -245,8 +371,56 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     }
   };
 
-  const handleSubmitQuickReply = () => {
+  const handleSwitchInlineReplyMode = (nextMode: 'reply' | 'replyAll') => {
+    setReplyMode(nextMode);
+    setInlineError(null);
+    if (nextMode === 'replyAll' && activeReplyTargetMsg) {
+      const selfNorm = (userEmail || '').trim().toLowerCase();
+      const rawTo =
+        selfNorm && activeReplyTargetMsg.senderEmail.trim().toLowerCase() === selfNorm
+          ? activeReplyTargetMsg.toList[0] || activeReplyTargetMsg.senderEmail
+          : activeReplyTargetMsg.senderEmail;
+      const toNorm = (rawTo.match(/<([^>]+)>/)?.[1] || rawTo).trim().toLowerCase();
+      const defaultCcList = [...activeReplyTargetMsg.toList, ...activeReplyTargetMsg.ccList].filter(
+        (entry) => {
+          const em = (entry.match(/<([^>]+)>/)?.[1] || entry).trim().toLowerCase();
+          return em && em !== selfNorm && em !== toNorm;
+        }
+      );
+      if (defaultCcList.length > 0 && !inlineCc.trim()) {
+        setInlineCc(Array.from(new Set(defaultCcList)).join(', '));
+      }
+    }
+    window.requestAnimationFrame(() => {
+      composerTextareaRef.current?.focus();
+    });
+  };
+
+  const handleOpenFullEditor = () => {
     if (!activeReplyTargetMsg) return;
+    if (collabToggleOn && existingCollabDraft && onOpenCollabDraft) {
+      onOpenCollabDraft(existingCollabDraft);
+      return;
+    }
+    onComposeReply({
+      mode: replyMode,
+      message: activeReplyTargetMsg.message,
+      threadId: activeReplyTargetMsg.threadId,
+      bodyText: composerText.trim(),
+      ccOverride: showInlineCcFields ? inlineCc.trim() : undefined,
+      bccOverride: showInlineCcFields ? inlineBcc.trim() : undefined,
+      useCollabDraft: collabToggleOn,
+      existingCollabDraft,
+    });
+    setComposerText('');
+    setInlineCc('');
+    setInlineBcc('');
+    setShowInlineCcFields(false);
+    setInlineError(null);
+  };
+
+  const handleSubmitQuickReply = async () => {
+    if (!activeReplyTargetMsg || sendingInline) return;
 
     // [E] Existing collaborative draft match opens directly without altering schema
     if (collabToggleOn && existingCollabDraft && onOpenCollabDraft) {
@@ -254,15 +428,47 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       return;
     }
 
-    onComposeReply({
-      mode: replyMode,
-      message: activeReplyTargetMsg.message,
-      threadId: activeReplyTargetMsg.threadId,
-      bodyText: composerText.trim(),
-      useCollabDraft: collabToggleOn,
-      existingCollabDraft,
-    });
-    setComposerText('');
+    const bodyText = composerText.trim();
+    if (!onSendInlineReply) {
+      handleOpenFullEditor();
+      return;
+    }
+
+    if (!bodyText) {
+      setInlineError('Scrivi un messaggio prima di inviare.');
+      composerTextareaRef.current?.focus();
+      return;
+    }
+
+    setInlineError(null);
+    setSendingInline(true);
+    try {
+      const effectiveCc = showInlineCcFields
+        ? inlineCc.trim()
+        : replyMode === 'replyAll'
+          ? inlineRecipientPreview.defaultCc
+          : '';
+      const result = await onSendInlineReply({
+        mode: replyMode,
+        message: activeReplyTargetMsg.message,
+        threadId: activeReplyTargetMsg.threadId,
+        bodyText,
+        ccOverride: effectiveCc,
+        bccOverride: showInlineCcFields ? inlineBcc.trim() : undefined,
+        useCollabDraft: collabToggleOn,
+        existingCollabDraft,
+      });
+      if (result.ok) {
+        setComposerText('');
+        setInlineCc('');
+        setInlineBcc('');
+        setShowInlineCcFields(false);
+      } else if (result.error) {
+        setInlineError(result.error);
+      }
+    } finally {
+      setSendingInline(false);
+    }
   };
 
   const showListCol = !isMobile || mobilePane === 'list';
@@ -421,6 +627,39 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             </div>
           </div>
 
+          {/* Discreet banner when a 1-to-1 conversation moved to Gruppi due to added A/CC recipients */}
+          {activeTransitionBanner && (
+            <div className="flex shrink-0 items-start justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/35 dark:text-amber-200">
+              <div className="min-w-0">
+                <p className="font-semibold leading-snug">
+                  Ora include destinatari in CC: spostata in Gruppi
+                </p>
+                {activeTransitionBanner.displayName && (
+                  <p className="truncate text-[10px] text-amber-800/80 dark:text-amber-300/80">
+                    {activeTransitionBanner.displayName}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleJumpToGroup(activeTransitionBanner.targetGroupKey)}
+                  className="mt-1 inline-flex items-center gap-1 whitespace-nowrap font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                >
+                  <span>Vai a Gruppi</span>
+                </button>
+              </div>
+              {groupTransitionNotice && (
+                <button
+                  type="button"
+                  onClick={() => setGroupTransitionNotice(null)}
+                  className="shrink-0 rounded p-0.5 text-amber-700/70 hover:bg-amber-100 hover:text-amber-900 dark:text-amber-300/70 dark:hover:bg-amber-900/40"
+                  aria-label="Chiudi avviso"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="zeno-scroll min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800/70">
             {visibleGroups.length === 0 ? (
               <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
@@ -523,6 +762,13 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                         )}
                       </div>
 
+                      {group.promotedFromPersonToGroup && (
+                        <p className="mt-1 truncate text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                          Da 1-a-1 · +{group.groupTransitionCount}{' '}
+                          {group.groupTransitionCount === 1 ? 'in CC' : 'partecipanti'}
+                        </p>
+                      )}
+
                       {lc && (
                         <p className="mt-1 flex items-center gap-1.5 truncate text-[10px] text-slate-500 dark:text-slate-400">
                           <span
@@ -617,6 +863,14 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                           <span className="mx-1.5">·</span>
                           <span className="font-mono tabular-nums">
                             {selectedGroup.threadIds.length} thread
+                          </span>
+                        </>
+                      )}
+                      {selectedGroup.promotedFromPersonToGroup && (
+                        <>
+                          <span className="mx-1.5">·</span>
+                          <span className="font-medium text-amber-700 dark:text-amber-400">
+                            ex 1-a-1 (+{selectedGroup.groupTransitionCount} CC)
                           </span>
                         </>
                       )}
@@ -868,56 +1122,137 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                 </div>
               </div>
 
-              {/* [D] & [E] Quick Composer bound to selected threadId */}
+              {/* [D] & [E] 100% Inline Composer bound to selected threadId */}
               <footer className="shrink-0 border-t border-slate-200 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900">
                 <div className="mx-auto max-w-3xl space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {/* Explicit Rispondi / Rispondi a tutti switch */}
-                    <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+                    {/* Explicit Rispondi / Rispondi a tutti switch (stays 100% inline) */}
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchInlineReplyMode('reply')}
+                          className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
+                            replyMode === 'reply'
+                              ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                          }`}
+                        >
+                          <Reply className="h-3 w-3" />
+                          <span>Rispondi</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchInlineReplyMode('replyAll')}
+                          disabled={!canReplyAll && selectedGroup.kind === 'person'}
+                          className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-45 ${
+                            replyMode === 'replyAll'
+                              ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                          }`}
+                        >
+                          <ReplyAll className="h-3 w-3" />
+                          <span>Rispondi a tutti</span>
+                        </button>
+                      </div>
+
                       <button
                         type="button"
-                        onClick={() => setReplyMode('reply')}
-                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
-                          replyMode === 'reply'
-                            ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        onClick={() => {
+                          setShowInlineCcFields((prev) => {
+                            const next = !prev;
+                            if (next && !inlineCc.trim() && replyMode === 'replyAll') {
+                              setInlineCc(inlineRecipientPreview.defaultCc);
+                            }
+                            return next;
+                          });
+                        }}
+                        className={`whitespace-nowrap rounded px-1.5 py-1 text-[10px] font-semibold transition-colors ${
+                          showInlineCcFields
+                            ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800'
                         }`}
                       >
-                        <Reply className="h-3 w-3" />
-                        <span>Rispondi</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setReplyMode('replyAll')}
-                        disabled={!canReplyAll && selectedGroup.kind === 'person'}
-                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-45 ${
-                          replyMode === 'replyAll'
-                            ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
-                        }`}
-                      >
-                        <ReplyAll className="h-3 w-3" />
-                        <span>Rispondi a tutti</span>
+                        CC / CCN
                       </button>
                     </div>
 
-                    {/* [E] Collaborative draft toggle linked to existing collabDrafts/Compose flow */}
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={collabToggleOn}
-                        onChange={(e) => setCollabToggleOn(e.target.checked)}
-                        className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
-                      />
-                      <Users className="h-3.5 w-3.5 text-orange-500" />
-                      <span>Bozza collaborativa</span>
-                      {existingCollabDraft && (
-                        <span className="font-mono text-[10px] text-orange-600 tabular-nums dark:text-orange-400">
-                          · {existingCollabDraft.collaborators.length + 1} col.
-                        </span>
-                      )}
-                    </label>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {/* [E] Collaborative draft toggle linked to existing collabDrafts/Compose flow */}
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={collabToggleOn}
+                          onChange={(e) => setCollabToggleOn(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                        />
+                        <Users className="h-3.5 w-3.5 text-orange-500" />
+                        <span>Bozza collaborativa</span>
+                        {existingCollabDraft && (
+                          <span className="font-mono text-[10px] text-orange-600 tabular-nums dark:text-orange-400">
+                            · {existingCollabDraft.collaborators.length + 1} col.
+                          </span>
+                        )}
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={handleOpenFullEditor}
+                        disabled={!activeReplyTargetMsg || sendingInline}
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-600 transition-colors hover:border-[#0F6CBD]/40 hover:text-[#0F6CBD] disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-[#479EF5]"
+                        title="Apri l'editor completo di composizione email"
+                      >
+                        <Maximize2 className="h-3 w-3" />
+                        <span>Editor completo</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Inline recipient summary + optional editable CC/CCN */}
+                  {inlineRecipientPreview.to && (
+                    <div className="space-y-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                      <p className="truncate">
+                        <span className="font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                          A:
+                        </span>{' '}
+                        <span className="text-slate-700 dark:text-slate-200">
+                          {inlineRecipientPreview.to}
+                        </span>
+                        {!showInlineCcFields &&
+                          replyMode === 'replyAll' &&
+                          inlineRecipientPreview.defaultCc && (
+                            <>
+                              <span className="mx-1.5">·</span>
+                              <span className="font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                                CC:
+                              </span>{' '}
+                              <span className="text-slate-600 dark:text-slate-300">
+                                {inlineRecipientPreview.defaultCc}
+                              </span>
+                            </>
+                          )}
+                      </p>
+
+                      {showInlineCcFields && (
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={inlineCc}
+                            onChange={(e) => setInlineCc(e.target.value)}
+                            placeholder="CC (email separate da virgola)"
+                            className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <input
+                            type="text"
+                            value={inlineBcc}
+                            onChange={(e) => setInlineBcc(e.target.value)}
+                            placeholder="CCN (opzionale, separate da virgola)"
+                            className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {collabToggleOn && existingCollabDraft && (
                     <div className="flex items-center justify-between gap-2 rounded-lg bg-orange-50 px-2.5 py-1.5 text-[11px] text-orange-800 dark:bg-orange-950/40 dark:text-orange-300">
@@ -936,38 +1271,57 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     </div>
                   )}
 
+                  {inlineError && (
+                    <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                      {inlineError}
+                    </p>
+                  )}
+
                   <div className="flex items-end gap-2">
                     <textarea
+                      ref={composerTextareaRef}
                       rows={2}
                       value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
+                      disabled={sendingInline}
+                      onChange={(e) => {
+                        setComposerText(e.target.value);
+                        if (inlineError) setInlineError(null);
+                      }}
                       onKeyDown={(e) => {
                         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                           e.preventDefault();
-                          handleSubmitQuickReply();
+                          void handleSubmitQuickReply();
                         }
                       }}
                       placeholder={
                         replyMode === 'replyAll'
-                          ? 'Scrivi una risposta a tutti (si apre nel composer sul thread selezionato)…'
-                          : 'Scrivi una risposta rapida (si apre nel composer sul thread selezionato)…'
+                          ? 'Scrivi una risposta a tutti inline (Ctrl/Cmd+Invio per inviare)…'
+                          : 'Scrivi una risposta inline (Ctrl/Cmd+Invio per inviare)…'
                       }
-                      className="min-h-[44px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-[#479EF5]"
+                      className="min-h-[44px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-[#479EF5]"
                     />
                     <button
                       type="button"
-                      onClick={handleSubmitQuickReply}
-                      disabled={!activeReplyTargetMsg}
+                      onClick={() => void handleSubmitQuickReply()}
+                      disabled={!activeReplyTargetMsg || sendingInline}
                       className="inline-flex h-[44px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#0D5CA3] disabled:opacity-50 dark:bg-[#479EF5] dark:text-slate-950 dark:hover:bg-[#6CB2F7]"
                       title={
                         collabToggleOn && existingCollabDraft
                           ? 'Apri la bozza collaborativa esistente'
-                          : 'Apri il composer di invio sul thread selezionato (Ctrl/Cmd+Invio)'
+                          : 'Invia subito inline nel thread selezionato (Ctrl/Cmd+Invio)'
                       }
                     >
-                      <Send className="h-3.5 w-3.5" />
+                      {sendingInline ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
                       <span>
-                        {collabToggleOn && existingCollabDraft ? 'Apri bozza' : 'Rispondi'}
+                        {collabToggleOn && existingCollabDraft
+                          ? 'Apri bozza'
+                          : sendingInline
+                            ? 'Invio…'
+                            : 'Invia'}
                       </span>
                     </button>
                   </div>

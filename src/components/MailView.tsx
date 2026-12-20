@@ -280,7 +280,11 @@ import {
 } from '../lib/pstTransfer';
 import { PstTransferModal } from './PstTransferModal';
 import { PstConsultationPane } from './PstConsultationPane';
-import { PeopleView, type PeopleReplyRequest } from './PeopleView';
+import {
+  PeopleView,
+  type PeopleInlineSendResult,
+  type PeopleReplyRequest,
+} from './PeopleView';
 
 interface MailViewProps {
   isActive?: boolean;
@@ -4962,6 +4966,127 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  // Dedicated inline send callback for People View reusing existing sendEmail + RFC alignment + thread cache refresh
+  const handleSendPeopleInlineReply = async (
+    req: PeopleReplyRequest
+  ): Promise<PeopleInlineSendResult> => {
+    const rawThreadId = (req.threadId || req.message.threadId || '').trim();
+    const resolvedThreadId = rawThreadId.startsWith('thread:')
+      ? rawThreadId.slice('thread:'.length).trim()
+      : rawThreadId;
+
+    let alignedMessage = req.message;
+    if (
+      resolvedThreadId &&
+      req.message.threadId &&
+      req.message.threadId !== resolvedThreadId
+    ) {
+      const matchedThread =
+        threadCacheRef.current.get(itemCacheKey(resolvedThreadId)) ||
+        threads.find((t) => t.id === resolvedThreadId);
+      if (matchedThread) {
+        const threadMsgs = matchedThread.messages?.length
+          ? matchedThread.messages
+          : matchedThread.lastMessage
+            ? [matchedThread.lastMessage]
+            : [];
+        const selfNorm = (userEmail || '').trim().toLowerCase();
+        const latestIncomingInThread = [...threadMsgs]
+          .reverse()
+          .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
+        alignedMessage = latestIncomingInThread || matchedThread.lastMessage || req.message;
+      }
+    }
+
+    const isSelfFrom =
+      userEmail &&
+      alignedMessage.fromEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
+    const fallbackTo = isSelfFrom
+      ? (alignedMessage.to || '').split(',')[0]?.trim() || alignedMessage.fromEmail
+      : alignedMessage.fromEmail;
+    const toClean = (fallbackTo.match(/<([^>]+)>/)?.[1] || fallbackTo).trim();
+    if (!toClean) {
+      const msg = 'Nessun destinatario valido per questa risposta.';
+      onNotify(msg, 'error');
+      return { ok: false, error: msg };
+    }
+
+    const text = req.bodyText.trim();
+    if (!text) {
+      return { ok: false, error: 'Scrivi un messaggio prima di inviare.' };
+    }
+
+    const ccValue =
+      req.ccOverride !== undefined
+        ? req.ccOverride.trim()
+        : req.mode === 'replyAll'
+          ? buildReplyAllCcList(alignedMessage)
+          : '';
+    const bccValue = req.bccOverride?.trim() || undefined;
+
+    try {
+      const bodyParagraphs = text
+        .split(/\n{2,}/)
+        .map((p) => `<p>${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
+        .join('');
+      const sigHtml =
+        signature && signature.trim()
+          ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
+              /<[a-z][\s\S]*>/i.test(signature)
+                ? signature
+                : escapeHtmlText(signature).replace(/\n/g, '<br>')
+            }</div>`
+          : '';
+      let cidMap = cidMapsByMsgId[alignedMessage.id] || {};
+      if (
+        alignedMessage.htmlBody &&
+        /\bcid:/i.test(alignedMessage.htmlBody) &&
+        Object.keys(cidMap).length === 0
+      ) {
+        cidMap = await resolveMissingCidImages(token, alignedMessage).catch(() => ({}));
+      }
+      const quoteBlock = `<br><br>${buildQuotedBlockHtml(alignedMessage, cidMap, false)}`;
+
+      await sendEmail(token, {
+        to: toClean,
+        cc: ccValue || undefined,
+        bcc: bccValue,
+        subject: buildReplySubjectText(alignedMessage.subject || '(Nessun oggetto)'),
+        htmlBody: `${bodyParagraphs}${sigHtml}${quoteBlock}`,
+        threadId: resolvedThreadId || undefined,
+        inReplyTo: alignedMessage.messageIdHeader,
+        references: [alignedMessage.referencesHeader, alignedMessage.messageIdHeader]
+          .filter(Boolean)
+          .join(' '),
+      });
+
+      onNotify('Risposta inviata tramite Google Workspace.', 'success');
+      onWorkspaceMutated?.();
+
+      if (resolvedThreadId) {
+        const updated = await getThread(token, resolvedThreadId).catch(() => null);
+        if (updated) {
+          threadCacheRef.current.set(itemCacheKey(updated.id), updated);
+          if (mailConversationView) {
+            void setCachedThread(userEmail || 'default', updated);
+          }
+          upsertThreadSummaryInList(updated);
+          if (selectedThreadIdRef.current === updated.id) applyLoadedThread(updated);
+        }
+      }
+
+      return { ok: true, threadId: resolvedThreadId || undefined };
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+        return { ok: false, error: 'Sessione scaduta.' };
+      }
+      const errorMsg = err instanceof Error ? err.message : 'Invio email non riuscito.';
+      onNotify(errorMsg, 'error');
+      return { ok: false, error: errorMsg };
+    }
+  };
+
   const renderInlineReplyComposer = (ownerKey: string) => {
     if (!quickReplyTarget || quickReplyTarget.ownerKey !== ownerKey) return null;
     const isForwardMode = quickReplyTarget.mode === 'forward';
@@ -8515,6 +8640,7 @@ export const MailView: React.FC<MailViewProps> = ({
           followUps={followUpItems}
           collabDrafts={collabDrafts}
           presenceByEmail={presenceByEmail}
+          onSendInlineReply={handleSendPeopleInlineReply}
           onComposeReply={(req: PeopleReplyRequest) => {
             if (req.useCollabDraft && req.existingCollabDraft && onOpenCollabDraft) {
               onOpenCollabDraft(req.existingCollabDraft);

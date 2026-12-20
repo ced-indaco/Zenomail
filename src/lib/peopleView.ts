@@ -75,6 +75,14 @@ export interface PeopleConversationGroup {
   primaryLifecycle: ZenoEmailLifecycle | null;
   /** Matching collaborative drafts already present in memory. */
   matchingCollabDrafts: ZenoCollabDraft[];
+  /** True when a thread started as 1-to-1 and later added extra To/CC participants (promoted to group). */
+  promotedFromPersonToGroup: boolean;
+  /** Original 1-to-1 counterparty email before additional participants were added. */
+  initialCounterpartyEmail: string;
+  /** Distinct external emails added in A/CC after the first message. */
+  addedParticipantEmails: string[];
+  /** Number of extra participants added relative to the first message. */
+  groupTransitionCount: number;
   /** Search index string (lowercased). */
   searchText: string;
 }
@@ -516,6 +524,39 @@ export function buildPeopleConversationGroups(params: {
       lastMessage.previewText,
     ];
 
+    // Detect 1-to-1 conversations that later added extra To/CC recipients (promoted to group)
+    const firstMsgExt = new Set<string>();
+    const laterAddedExt = new Set<string>();
+    const collectMsgExt = (msg: ParsedMessage): string[] => {
+      const found: string[] = [];
+      const fromE = normalizePeopleEmail(msg.fromEmail || msg.from);
+      if (fromE && fromE !== selfEmail && fromE.includes('@')) found.push(fromE);
+      for (const p of extractParticipantsFromHeader(msg.to)) {
+        if (p.email !== selfEmail) found.push(p.email);
+      }
+      for (const p of extractParticipantsFromHeader(msg.cc)) {
+        if (p.email !== selfEmail) found.push(p.email);
+      }
+      return found;
+    };
+    sortedRaw.forEach(({ msg }, idx) => {
+      for (const em of collectMsgExt(msg)) {
+        if (idx === 0) {
+          firstMsgExt.add(em);
+        } else if (!firstMsgExt.has(em)) {
+          laterAddedExt.add(em);
+        }
+      }
+    });
+    const promotedFromPersonToGroup =
+      bucket.kind === 'group' && firstMsgExt.size === 1 && laterAddedExt.size > 0;
+    const initialCounterpartyEmail = promotedFromPersonToGroup
+      ? Array.from(firstMsgExt)[0] || ''
+      : '';
+    const addedParticipantEmails = promotedFromPersonToGroup
+      ? Array.from(laterAddedExt)
+      : [];
+
     groups.push({
       groupKey: bucket.groupKey,
       kind: bucket.kind,
@@ -532,6 +573,10 @@ export function buildPeopleConversationGroups(params: {
       linkedLifecycles,
       primaryLifecycle,
       matchingCollabDrafts,
+      promotedFromPersonToGroup,
+      initialCounterpartyEmail,
+      addedParticipantEmails,
+      groupTransitionCount: addedParticipantEmails.length,
       searchText: searchParts.join(' ').toLowerCase(),
     });
   }
