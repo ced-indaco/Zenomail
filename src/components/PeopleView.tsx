@@ -12,6 +12,8 @@ import {
   FolderKanban,
   Info,
   Loader2,
+  Mail,
+  MailOpen,
   Maximize2,
   MessageSquare,
   Paperclip,
@@ -81,6 +83,10 @@ export interface PeopleViewProps {
   onOpenLifecycleCase?: (caseId: string) => void;
   onStartChat?: (email: string, name?: string) => void;
   onDownloadAttachment?: (messageId: string, att: EmailAttachment) => void;
+  onSetThreadsReadState?: (
+    threadIds: string[],
+    markAsRead: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
   onClosePeopleView?: () => void;
   /** Optional read-only thread opener when the user wants full HTML view in Classic/Gmail. */
   onOpenThreadInStandardView?: (threadId: string) => void;
@@ -131,6 +137,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   onOpenLifecycleCase,
   onStartChat,
   onDownloadAttachment,
+  onSetThreadsReadState,
   onOpenThreadInStandardView,
 }) => {
   const [filterTab, setFilterTab] = useState<PeopleFilterTab>('people');
@@ -145,6 +152,9 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [inlineBcc, setInlineBcc] = useState('');
   const [sendingInline, setSendingInline] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [readBusyGroupKey, setReadBusyGroupKey] = useState<string | null>(null);
+  const [readActionError, setReadActionError] = useState<string | null>(null);
+  const [optimisticReadOverrides, setOptimisticReadOverrides] = useState<Record<string, boolean>>({});
   const [collabToggleOn, setCollabToggleOn] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(!isMobile);
   const [mobilePane, setMobilePane] = useState<'list' | 'timeline' | 'context'>('list');
@@ -211,6 +221,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     setInlineBcc('');
     setShowInlineCcFields(false);
     setInlineError(null);
+    setReadActionError(null);
     setCollabToggleOn(false);
     // Default to replyAll only if latest message in a group has multiple recipients
     if (selectedGroup && selectedGroup.kind === 'group') {
@@ -357,6 +368,79 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     setGroupTransitionNotice(null);
     if (isMobile) {
       setMobilePane('timeline');
+    }
+  };
+
+  const getEffectiveUnreadCount = (group: PeopleConversationGroup): number => {
+    const hasOverride = group.sourceThreads.some(
+      (t) => optimisticReadOverrides[t.id] !== undefined
+    );
+    if (!hasOverride) return group.unreadCount;
+    return group.sourceThreads.filter((t) => {
+      const ov = optimisticReadOverrides[t.id];
+      return ov !== undefined ? ov : t.isUnread;
+    }).length;
+  };
+
+  const handleToggleGroupReadState = async (
+    group: PeopleConversationGroup,
+    markAsRead: boolean
+  ) => {
+    if (!onSetThreadsReadState || readBusyGroupKey) return;
+    const targetThreadIds = markAsRead
+      ? group.sourceThreads
+          .filter((t) => {
+            const ov = optimisticReadOverrides[t.id];
+            return ov !== undefined ? ov : t.isUnread;
+          })
+          .map((t) => t.id)
+      : [group.lastMessage.threadId];
+
+    const uniqueIds = Array.from(new Set(targetThreadIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+
+    const prevSnapshot: Record<string, boolean> = {};
+    for (const tid of uniqueIds) {
+      const src = group.sourceThreads.find((t) => t.id === tid);
+      const ov = optimisticReadOverrides[tid];
+      prevSnapshot[tid] = ov !== undefined ? ov : Boolean(src?.isUnread);
+    }
+
+    setReadActionError(null);
+    setReadBusyGroupKey(group.groupKey);
+    // Immediate optimistic badge update in PeopleView memory
+    setOptimisticReadOverrides((prev) => {
+      const next = { ...prev };
+      for (const tid of uniqueIds) next[tid] = !markAsRead;
+      return next;
+    });
+
+    try {
+      const res = await onSetThreadsReadState(uniqueIds, markAsRead);
+      if (!res.ok) {
+        // Rollback PeopleView optimistic override
+        setOptimisticReadOverrides((prev) => {
+          const next = { ...prev };
+          for (const tid of uniqueIds) next[tid] = prevSnapshot[tid];
+          return next;
+        });
+        setReadActionError(res.error || 'Impossibile aggiornare lo stato di lettura.');
+      } else {
+        setOptimisticReadOverrides((prev) => {
+          const next = { ...prev };
+          for (const tid of uniqueIds) delete next[tid];
+          return next;
+        });
+      }
+    } catch {
+      setOptimisticReadOverrides((prev) => {
+        const next = { ...prev };
+        for (const tid of uniqueIds) next[tid] = prevSnapshot[tid];
+        return next;
+      });
+      setReadActionError('Impossibile aggiornare lo stato di lettura.');
+    } finally {
+      setReadBusyGroupKey(null);
     }
   };
 
@@ -686,6 +770,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             ) : (
               visibleGroups.map((group) => {
                 const selected = group.groupKey === selectedGroup?.groupKey;
+                const effectiveUnread = getEffectiveUnreadCount(group);
                 const presence =
                   group.kind === 'person' && group.primaryEmail && presenceByEmail
                     ? presenceByEmail[group.primaryEmail]
@@ -724,7 +809,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <span
                           className={`truncate text-xs ${
-                            group.unreadCount > 0
+                            effectiveUnread > 0
                               ? 'font-bold text-slate-900 dark:text-white'
                               : 'font-semibold text-slate-800 dark:text-slate-100'
                           }`}
@@ -733,7 +818,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                         </span>
                         <span
                           className={`shrink-0 font-mono text-[10px] tabular-nums ${
-                            group.unreadCount > 0
+                            effectiveUnread > 0
                               ? 'font-semibold text-[#0F6CBD] dark:text-[#479EF5]'
                               : 'text-slate-400 dark:text-slate-500'
                           }`}
@@ -745,7 +830,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                       <div className="mt-0.5 flex items-center justify-between gap-2">
                         <p
                           className={`truncate text-[11px] ${
-                            group.unreadCount > 0
+                            effectiveUnread > 0
                               ? 'font-medium text-slate-700 dark:text-slate-200'
                               : 'text-slate-500 dark:text-slate-400'
                           }`}
@@ -755,9 +840,9 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                           )}
                           {group.lastMessage.previewText}
                         </p>
-                        {group.unreadCount > 0 && (
+                        {effectiveUnread > 0 && (
                           <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD] px-1 font-mono text-[10px] font-bold text-white tabular-nums dark:bg-[#479EF5] dark:text-slate-950">
-                            {group.unreadCount}
+                            {effectiveUnread}
                           </span>
                         )}
                       </div>
@@ -879,6 +964,44 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {onSetThreadsReadState && (() => {
+                    const selectedUnread = getEffectiveUnreadCount(selectedGroup);
+                    const isBusy = readBusyGroupKey === selectedGroup.groupKey;
+                    const markAsRead = selectedUnread > 0;
+                    return (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggleGroupReadState(selectedGroup, markAsRead)}
+                        className={`inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border px-2 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                          markAsRead
+                            ? 'border-[#0F6CBD]/35 bg-sky-50/90 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5]/40 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                        }`}
+                        title={
+                          markAsRead
+                            ? 'Segna come letti i messaggi non letti di questa conversazione'
+                            : 'Segna conversazione come da leggere'
+                        }
+                      >
+                        {isBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : markAsRead ? (
+                          <MailOpen className="h-3.5 w-3.5" />
+                        ) : (
+                          <Mail className="h-3.5 w-3.5" />
+                        )}
+                        <span className="hidden sm:inline">
+                          {markAsRead
+                            ? selectedUnread > 1
+                              ? `Segna come letti (${selectedUnread})`
+                              : 'Segna come letto'
+                            : 'Da leggere'}
+                        </span>
+                      </button>
+                    );
+                  })()}
+
                   {selectedGroup.primaryLifecycle && onOpenLifecycleCase && (
                     <button
                       type="button"
@@ -930,6 +1053,20 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                   </button>
                 </div>
               </header>
+
+              {readActionError && (
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-rose-200/80 bg-rose-50 px-3 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/35 dark:text-rose-300">
+                  <span className="truncate">{readActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setReadActionError(null)}
+                    className="shrink-0 rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/40"
+                    aria-label="Chiudi avviso"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
 
               {/* Message Timeline */}
               <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5">

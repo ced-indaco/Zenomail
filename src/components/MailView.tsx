@@ -1465,6 +1465,9 @@ export const MailView: React.FC<MailViewProps> = ({
           : t;
 
       setThreads((prev) => prev.map(apply));
+      if (lastLoadedInboxThreadsRef.current.length > 0) {
+        lastLoadedInboxThreadsRef.current = lastLoadedInboxThreadsRef.current.map(apply);
+      }
       setActiveThread((prev) => (prev ? apply(prev) : prev));
       setReaderModalThread((prev) => {
         const next = prev ? apply(prev) : prev;
@@ -5196,6 +5199,106 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
+  // Dedicated read/unread toggle callback for People View reusing existing label & cache helpers
+  const handleSetPeopleThreadsReadState = useCallback(
+    async (
+      threadIds: string[],
+      markAsRead: boolean
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const uniqueIds = Array.from(
+        new Set(threadIds.map((id) => (id || '').trim()).filter(Boolean))
+      );
+      if (uniqueIds.length === 0) return { ok: true };
+
+      const lookupThread = (id: string): ThreadSummary | undefined =>
+        threads.find((t) => t.id === id) ||
+        lastLoadedInboxThreadsRef.current.find((t) => t.id === id) ||
+        threadCacheRef.current.get(itemCacheKey(id));
+
+      const targetIds = uniqueIds.filter((id) => {
+        const th = lookupThread(id);
+        return th ? th.isUnread === markAsRead : true;
+      });
+      if (targetIds.length === 0) return { ok: true };
+
+      // Optimistic local & counter update
+      patchThreadFlagsLocally(
+        targetIds,
+        markAsRead
+          ? { isUnread: false, removeLabelIds: ['UNREAD'] }
+          : { isUnread: true, addLabelIds: ['UNREAD'] }
+      );
+      onOptimisticUnreadDelta?.(markAsRead ? -targetIds.length : targetIds.length);
+
+      const results = await Promise.allSettled(
+        targetIds.map((id) =>
+          mutateItemLabels(
+            id,
+            markAsRead ? [] : ['UNREAD'],
+            markAsRead ? ['UNREAD'] : []
+          )
+        )
+      );
+
+      const failedIds: string[] = [];
+      let authExpired = false;
+      let firstError: string | undefined;
+
+      results.forEach((res, idx) => {
+        if (res.status === 'rejected') {
+          failedIds.push(targetIds[idx]);
+          if (res.reason instanceof WorkspaceAuthError) {
+            authExpired = true;
+          } else if (!firstError) {
+            firstError =
+              res.reason instanceof Error
+                ? res.reason.message
+                : 'Aggiornamento stato lettura non riuscito.';
+          }
+        }
+      });
+
+      if (failedIds.length > 0) {
+        // Rollback only failed items
+        patchThreadFlagsLocally(
+          failedIds,
+          markAsRead
+            ? { isUnread: true, addLabelIds: ['UNREAD'] }
+            : { isUnread: false, removeLabelIds: ['UNREAD'] }
+        );
+        onOptimisticUnreadDelta?.(markAsRead ? failedIds.length : -failedIds.length);
+      }
+
+      if (failedIds.length < targetIds.length) {
+        onThreadMarkedRead?.();
+      }
+
+      if (authExpired) {
+        onAuthExpired();
+        return { ok: false, error: 'Sessione scaduta.' };
+      }
+
+      if (failedIds.length > 0) {
+        const msg =
+          firstError || 'Impossibile aggiornare lo stato di lettura di alcuni messaggi.';
+        onNotify(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      return { ok: true };
+    },
+    [
+      threads,
+      itemCacheKey,
+      patchThreadFlagsLocally,
+      mutateItemLabels,
+      onOptimisticUnreadDelta,
+      onThreadMarkedRead,
+      onAuthExpired,
+      onNotify,
+    ]
+  );
+
   const renderInlineReplyComposer = (ownerKey: string) => {
     if (!quickReplyTarget || quickReplyTarget.ownerKey !== ownerKey) return null;
     const isForwardMode = quickReplyTarget.mode === 'forward';
@@ -8818,6 +8921,7 @@ export const MailView: React.FC<MailViewProps> = ({
           onDownloadAttachment={(messageId, att) => {
             void handleDownloadAttachment(messageId, att);
           }}
+          onSetThreadsReadState={handleSetPeopleThreadsReadState}
           onClosePeopleView={() => setPeopleViewOpen(false)}
           onOpenThreadInStandardView={(threadId) => {
             const cleanThreadId = (threadId || '').trim();
