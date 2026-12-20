@@ -605,6 +605,10 @@ export const MailView: React.FC<MailViewProps> = ({
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments' | 'sole_to_me'>('all');
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [peopleViewOpen, setPeopleViewOpen] = useState(false);
+  const [gmailPrimaryFallbackActive, setGmailPrimaryFallbackActive] = useState(false);
+  const gmailPrimaryFallbackActiveRef = useRef(false);
+  gmailPrimaryFallbackActiveRef.current = gmailPrimaryFallbackActive;
+  const lastLoadedInboxThreadsRef = useRef<ThreadSummary[]>([]);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -1626,9 +1630,22 @@ export const MailView: React.FC<MailViewProps> = ({
           }
         }
 
-        if (cachedEntry) {
+        const isGmailPrimaryInbox =
+          mailViewMode === 'gmail' &&
+          activeFolder === 'INBOX' &&
+          activeGmailCategory === 'primary' &&
+          !searchQuery.trim();
+
+        if (!isGmailPrimaryInbox) {
+          setGmailPrimaryFallbackActive(false);
+        }
+
+        if (cachedEntry && !(isGmailPrimaryInbox && cachedEntry.threads.length === 0)) {
           const sortedCached = sortThreadsNewestFirst(cachedEntry.threads);
           setThreads(sortedCached);
+          if (activeFolder === 'INBOX' && !searchQuery.trim() && sortedCached.length > 0) {
+            lastLoadedInboxThreadsRef.current = sortedCached;
+          }
           setNextPageToken(cachedEntry.nextPageToken);
           setLoadingList(false);
           // Skip network only briefly (4s) unless forced
@@ -1641,12 +1658,19 @@ export const MailView: React.FC<MailViewProps> = ({
       }
 
       try {
+        const isGmailPrimaryInbox =
+          mailViewMode === 'gmail' &&
+          activeFolder === 'INBOX' &&
+          activeGmailCategory === 'primary' &&
+          !searchQuery.trim();
+
         // Incremental history check for cached folders (stale-while-revalidate)
         if (
           !pageToken &&
           !forceNetwork &&
           cachedEntry?.historyId &&
-          !searchQuery.trim()
+          !searchQuery.trim() &&
+          !(isGmailPrimaryInbox && cachedEntry.threads.length === 0)
         ) {
           const delta = await hasHistoryUpdatesSince(
             token,
@@ -1743,7 +1767,41 @@ export const MailView: React.FC<MailViewProps> = ({
           if (controller.signal.aborted) return;
         }
 
-        const loadedThreads = sortThreadsNewestFirst(accumulatedThreads);
+        let loadedThreads = sortThreadsNewestFirst(accumulatedThreads);
+        let usedUncategorizedInboxFallback = false;
+
+        // Google Workspace accounts often have INBOX mail without CATEGORY_PERSONAL (category:primary).
+        // When Gmail Principale returns 0 threads, fall back cleanly to the uncategorized INBOX query
+        // instead of hiding new emails silently (and avoid poisoning primary cache with empty []).
+        if (
+          !pageToken &&
+          mailViewMode === 'gmail' &&
+          activeFolder === 'INBOX' &&
+          activeGmailCategory === 'primary' &&
+          !searchQuery.trim() &&
+          loadedThreads.length === 0
+        ) {
+          const classicInboxRes = await fetcher(token, {
+            labelIds: ['INBOX'],
+            q: unreadOnly ? 'is:unread' : '',
+            maxResults: pageLimit,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return;
+          if (classicInboxRes.threads.length > 0) {
+            loadedThreads = sortThreadsNewestFirst(
+              applyFolderScopeFilter(classicInboxRes.threads)
+            );
+            finalNextPageToken = classicInboxRes.nextPageToken;
+            usedUncategorizedInboxFallback = true;
+            if (
+              classicInboxRes.latestHistoryId &&
+              (!maxBatchHid || Number(classicInboxRes.latestHistoryId) > Number(maxBatchHid))
+            ) {
+              maxBatchHid = classicInboxRes.latestHistoryId;
+            }
+          }
+        }
 
         const mailboxHid =
           profileHid && maxBatchHid
@@ -1760,6 +1818,9 @@ export const MailView: React.FC<MailViewProps> = ({
         if (pageToken) {
           setThreads((prev) => {
             const combined = sortThreadsNewestFirst([...prev, ...loadedThreads]);
+            if (activeFolder === 'INBOX' && !searchQuery.trim() && combined.length > 0) {
+              lastLoadedInboxThreadsRef.current = combined;
+            }
             const nextEntry = {
               threads: combined,
               nextPageToken: finalNextPageToken,
@@ -1771,15 +1832,27 @@ export const MailView: React.FC<MailViewProps> = ({
             return combined;
           });
         } else {
+          setGmailPrimaryFallbackActive(usedUncategorizedInboxFallback);
           setThreads(loadedThreads);
+          if (activeFolder === 'INBOX' && !searchQuery.trim() && loadedThreads.length > 0) {
+            lastLoadedInboxThreadsRef.current = loadedThreads;
+          }
           const nextEntry = {
             threads: loadedThreads,
             nextPageToken: finalNextPageToken,
             historyId: mailboxHid,
             ts: Date.now(),
           };
-          folderCacheRef.current.set(folderCacheKey, nextEntry);
-          void setCachedFolder(userEmail || 'default', folderCacheKey, nextEntry);
+          if (usedUncategorizedInboxFallback) {
+            const classicKey = `INBOX|classic|${mailConversationView ? 'conv' : 'flat'}|primary|${
+              unreadOnly ? '|unread' : ''
+            }`;
+            folderCacheRef.current.set(classicKey, nextEntry);
+            void setCachedFolder(userEmail || 'default', classicKey, nextEntry);
+          } else {
+            folderCacheRef.current.set(folderCacheKey, nextEntry);
+            void setCachedFolder(userEmail || 'default', folderCacheKey, nextEntry);
+          }
 
           const openId = selectedThreadIdRef.current;
           if (openId) {
@@ -1959,32 +2032,68 @@ export const MailView: React.FC<MailViewProps> = ({
 
         // Only mutate visible state if user is still on the exact same folder/filter key
         if (targetCacheKey === folderCacheKey) {
-          const freshIds = new Set(freshThreads.map((t) => t.id));
-          const oldestFreshTs =
-            freshThreads.length > 0
-              ? Math.min(...freshThreads.map((t) => t.lastMessage?.internalDate || 0))
-              : res.threads.length === 0
-              ? 0
-              : Infinity;
+          const isEmptyPrimaryWithFallback =
+            targetFolder === 'INBOX' &&
+            mailViewMode === 'gmail' &&
+            activeGmailCategory === 'primary' &&
+            !searchQuery.trim() &&
+            freshThreads.length === 0 &&
+            gmailPrimaryFallbackActiveRef.current;
 
-          setThreads((prev) => {
-            const olderTail = prev.filter(
-              (t) => !freshIds.has(t.id) && (t.lastMessage?.internalDate || 0) < oldestFreshTs
-            );
-            const merged = sortThreadsNewestFirst([...freshThreads, ...olderTail]);
-            const entry = {
-              threads: merged,
-              nextPageToken: res.nextPageToken,
-              historyId: finalHid,
-              ts: Date.now(),
-            };
-            folderCacheRef.current.set(targetCacheKey, entry);
-            void setCachedFolder(userEmail || 'default', targetCacheKey, entry);
-            return merged;
-          });
+          if (isEmptyPrimaryWithFallback) {
+            // Re-run INBOX fallback refresh instead of wiping visible uncategorized emails to []
+            const classicRes = await (mailConversationView ? listThreads : listMessages)(token, {
+              labelIds: ['INBOX'],
+              q: unreadOnly ? 'is:unread' : '',
+              maxResults: unreadOnly ? 50 : 20,
+            });
+            const classicFresh = sortThreadsNewestFirst(classicRes.threads);
+            if (classicFresh.length > 0 && targetCacheKey === folderCacheKey) {
+              setThreads(classicFresh);
+              lastLoadedInboxThreadsRef.current = classicFresh;
+              const classicKey = `INBOX|classic|${mailConversationView ? 'conv' : 'flat'}|primary|${
+                unreadOnly ? '|unread' : ''
+              }`;
+              const classicEntry = {
+                threads: classicFresh,
+                nextPageToken: classicRes.nextPageToken,
+                historyId: finalHid,
+                ts: Date.now(),
+              };
+              folderCacheRef.current.set(classicKey, classicEntry);
+              void setCachedFolder(userEmail || 'default', classicKey, classicEntry);
+            }
+          } else {
+            const freshIds = new Set(freshThreads.map((t) => t.id));
+            const oldestFreshTs =
+              freshThreads.length > 0
+                ? Math.min(...freshThreads.map((t) => t.lastMessage?.internalDate || 0))
+                : res.threads.length === 0
+                ? 0
+                : Infinity;
 
-          if (!nextPageToken && res.nextPageToken) {
-            setNextPageToken(res.nextPageToken);
+            setThreads((prev) => {
+              const olderTail = prev.filter(
+                (t) => !freshIds.has(t.id) && (t.lastMessage?.internalDate || 0) < oldestFreshTs
+              );
+              const merged = sortThreadsNewestFirst([...freshThreads, ...olderTail]);
+              if (targetFolder === 'INBOX' && !searchQuery.trim() && merged.length > 0) {
+                lastLoadedInboxThreadsRef.current = merged;
+              }
+              const entry = {
+                threads: merged,
+                nextPageToken: res.nextPageToken,
+                historyId: finalHid,
+                ts: Date.now(),
+              };
+              folderCacheRef.current.set(targetCacheKey, entry);
+              void setCachedFolder(userEmail || 'default', targetCacheKey, entry);
+              return merged;
+            });
+
+            if (!nextPageToken && res.nextPageToken) {
+              setNextPageToken(res.nextPageToken);
+            }
           }
 
           // Refresh currently open thread / reader modal / detached popup if it received a new message
@@ -8627,12 +8736,21 @@ export const MailView: React.FC<MailViewProps> = ({
       {peopleViewOpen ? (
         <PeopleView
           isMobile={isMobile}
-          threads={threads.map((t) => {
-            const cached = threadCacheRef.current.get(itemCacheKey(t.id));
-            return cached && (cached.messages?.length || 0) >= (t.messages?.length || 0)
-              ? cached
-              : t;
-          })}
+          threads={(() => {
+            const classicInboxKey = `INBOX|classic|${mailConversationView ? 'conv' : 'flat'}|primary|`;
+            const baseThreads =
+              threads.length > 0
+                ? threads
+                : lastLoadedInboxThreadsRef.current.length > 0
+                  ? lastLoadedInboxThreadsRef.current
+                  : folderCacheRef.current.get(classicInboxKey)?.threads || [];
+            return baseThreads.map((t) => {
+              const cached = threadCacheRef.current.get(itemCacheKey(t.id));
+              return cached && (cached.messages?.length || 0) >= (t.messages?.length || 0)
+                ? cached
+                : t;
+            });
+          })()}
           userEmail={userEmail}
           selfPhotoUrl={selfPhotoUrl}
           contacts={contacts}
@@ -9613,25 +9731,51 @@ export const MailView: React.FC<MailViewProps> = ({
 
             {/* Gmail Categories Tabs (shown when MailViewMode === 'gmail' on INBOX) */}
             {mailViewMode === 'gmail' && activeFolder === 'INBOX' && (
-              <div className="zeno-scroll flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950/50">
-                {GMAIL_CATEGORIES.map((cat) => {
-                  const active = activeGmailCategory === cat.id;
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setActiveGmailCategory(cat.id)}
-                      className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                        active
-                          ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-800 dark:text-[#479EF5]'
-                          : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {cat.label}
-                    </button>
-                  );
-                })}
-              </div>
+              <>
+                <div className="zeno-scroll flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950/50">
+                  {GMAIL_CATEGORIES.map((cat) => {
+                    const active = activeGmailCategory === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setActiveGmailCategory(cat.id)}
+                        className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-800 dark:text-[#479EF5]'
+                            : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {gmailPrimaryFallbackActive && activeGmailCategory === 'primary' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-1.5 text-[11px] text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/35 dark:text-amber-200">
+                    <span>
+                      Nessuna email classificata in <strong>Principale</strong>: mostriamo tutta la
+                      Posta in arrivo.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveGmailCategory('updates')}
+                        className="font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                      >
+                        Aggiornamenti
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeMailViewMode('classic')}
+                        className="font-semibold text-amber-900 hover:underline dark:text-amber-200"
+                      >
+                        Vista Classica
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {/* Inbox Tag Filter Bar */}
@@ -10204,8 +10348,31 @@ export const MailView: React.FC<MailViewProps> = ({
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                     {searchQuery
                       ? 'Prova a modificare i criteri di ricerca.'
-                      : 'La cartella è vuota al momento.'}
+                      : mailViewMode === 'gmail' && activeFolder === 'INBOX'
+                        ? 'Nessuna email in questa categoria Gmail al momento.'
+                        : 'La cartella è vuota al momento.'}
                   </p>
+                  {!searchQuery && mailViewMode === 'gmail' && activeFolder === 'INBOX' && (
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => onChangeMailViewMode('classic')}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                      >
+                        Mostra tutta la Posta in arrivo
+                      </button>
+                      {GMAIL_CATEGORIES.filter((c) => c.id !== activeGmailCategory).map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setActiveGmailCategory(c.id)}
+                          className="rounded-lg px-2 py-1 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <>
