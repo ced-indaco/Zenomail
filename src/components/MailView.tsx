@@ -280,6 +280,7 @@ import {
 } from '../lib/pstTransfer';
 import { PstTransferModal } from './PstTransferModal';
 import { PstConsultationPane } from './PstConsultationPane';
+import { PeopleView, type PeopleReplyRequest } from './PeopleView';
 
 interface MailViewProps {
   isActive?: boolean;
@@ -599,6 +600,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments' | 'sole_to_me'>('all');
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [peopleViewOpen, setPeopleViewOpen] = useState(false);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -7580,9 +7582,12 @@ export const MailView: React.FC<MailViewProps> = ({
               <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
                 <button
                   type="button"
-                  onClick={() => onChangeMailViewMode('classic')}
+                  onClick={() => {
+                    setPeopleViewOpen(false);
+                    onChangeMailViewMode('classic');
+                  }}
                   className={`rounded px-2 py-1 text-[11px] font-semibold ${
-                    mailViewMode === 'classic'
+                    !peopleViewOpen && mailViewMode === 'classic'
                       ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
                       : 'text-slate-500 dark:text-slate-300'
                   }`}
@@ -7592,17 +7597,32 @@ export const MailView: React.FC<MailViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setPeopleViewOpen(false);
                     setActivePstConsultation(null);
                     onChangeMailViewMode('gmail');
                     if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
                   }}
                   className={`rounded px-2 py-1 text-[11px] font-semibold ${
-                    mailViewMode === 'gmail'
+                    !peopleViewOpen && mailViewMode === 'gmail'
                       ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
                       : 'text-slate-500 dark:text-slate-300'
                   }`}
                 >
                   Gmail
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePstConsultation(null);
+                    setPeopleViewOpen(true);
+                  }}
+                  className={`whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold ${
+                    peopleViewOpen
+                      ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
+                      : 'text-slate-500 dark:text-slate-300'
+                  }`}
+                >
+                  People
                 </button>
               </div>
 
@@ -8352,13 +8372,16 @@ export const MailView: React.FC<MailViewProps> = ({
         <div className="flex items-center gap-2">
           <div
             className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800"
-            title="Scegli visualizzazione Classica (cartelle) o Gmail (categorie)"
+            title="Scegli visualizzazione Classica (cartelle), Gmail (categorie) o People View (timeline per persona/gruppo/progetto)"
           >
             <button
               type="button"
-              onClick={() => onChangeMailViewMode('classic')}
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                mailViewMode === 'classic'
+              onClick={() => {
+                setPeopleViewOpen(false);
+                onChangeMailViewMode('classic');
+              }}
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                !peopleViewOpen && mailViewMode === 'classic'
                   ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
                   : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
               }`}
@@ -8369,18 +8392,34 @@ export const MailView: React.FC<MailViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                setPeopleViewOpen(false);
                 setActivePstConsultation(null);
                 onChangeMailViewMode('gmail');
                 if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
               }}
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                mailViewMode === 'gmail'
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                !peopleViewOpen && mailViewMode === 'gmail'
                   ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
                   : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
               }`}
             >
               <LayoutGrid className="h-3 w-3" />
               <span>Gmail</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActivePstConsultation(null);
+                setPeopleViewOpen(true);
+              }}
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                peopleViewOpen
+                  ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
+                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
+              }`}
+            >
+              <Users className="h-3 w-3" />
+              <span>People View</span>
             </button>
           </div>
 
@@ -8459,7 +8498,108 @@ export const MailView: React.FC<MailViewProps> = ({
       </div>
       )}
 
-      {/* Main 3-Pane Outlook Workspace */}
+      {/* Main Workspace: Isolated People View OR Existing 3-Pane Outlook Workspace */}
+      {peopleViewOpen ? (
+        <PeopleView
+          isMobile={isMobile}
+          threads={threads.map((t) => {
+            const cached = threadCacheRef.current.get(itemCacheKey(t.id));
+            return cached && (cached.messages?.length || 0) >= (t.messages?.length || 0)
+              ? cached
+              : t;
+          })}
+          userEmail={userEmail}
+          selfPhotoUrl={selfPhotoUrl}
+          contacts={contacts}
+          lifecycles={lifecycles}
+          followUps={followUpItems}
+          collabDrafts={collabDrafts}
+          presenceByEmail={presenceByEmail}
+          onComposeReply={(req: PeopleReplyRequest) => {
+            if (req.useCollabDraft && req.existingCollabDraft && onOpenCollabDraft) {
+              onOpenCollabDraft(req.existingCollabDraft);
+              return;
+            }
+            const rawThreadId = (req.threadId || req.message.threadId || '').trim();
+            const resolvedThreadId = rawThreadId.startsWith('thread:')
+              ? rawThreadId.slice('thread:'.length).trim()
+              : rawThreadId;
+
+            // Keep reply message (In-Reply-To / References) strictly aligned with resolvedThreadId
+            let alignedMessage = req.message;
+            if (
+              resolvedThreadId &&
+              req.message.threadId &&
+              req.message.threadId !== resolvedThreadId
+            ) {
+              const matchedThread =
+                threadCacheRef.current.get(itemCacheKey(resolvedThreadId)) ||
+                threads.find((t) => t.id === resolvedThreadId);
+              if (matchedThread) {
+                const threadMsgs = matchedThread.messages?.length
+                  ? matchedThread.messages
+                  : matchedThread.lastMessage
+                    ? [matchedThread.lastMessage]
+                    : [];
+                const selfNorm = (userEmail || '').trim().toLowerCase();
+                const latestIncomingInThread = [...threadMsgs]
+                  .reverse()
+                  .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
+                alignedMessage = latestIncomingInThread || matchedThread.lastMessage || req.message;
+              }
+            }
+
+            const isSelfFrom =
+              userEmail &&
+              alignedMessage.fromEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
+            const fallbackTo = isSelfFrom
+              ? (alignedMessage.to || '').split(',')[0]?.trim() || alignedMessage.fromEmail
+              : alignedMessage.fromEmail;
+            const extractedTo = fallbackTo.match(/<([^>]+)>/)?.[1] || fallbackTo;
+
+            // Reuse existing compose/send engine passing explicit threadId & aligned RFC headers
+            void buildReplyCompose(
+              req.mode,
+              {
+                ...alignedMessage,
+                fromEmail: extractedTo.trim(),
+                threadId: resolvedThreadId,
+              },
+              req.bodyText || undefined
+            );
+          }}
+          onOpenCollabDraft={onOpenCollabDraft}
+          onOpenLifecycleCase={onOpenLifecycleCase}
+          onStartChat={onStartChat}
+          onDownloadAttachment={(messageId, att) => {
+            void handleDownloadAttachment(messageId, att);
+          }}
+          onClosePeopleView={() => setPeopleViewOpen(false)}
+          onOpenThreadInStandardView={(threadId) => {
+            const cleanThreadId = (threadId || '').trim();
+            setPeopleViewOpen(false);
+            setActivePstConsultation(null);
+            setOpenedMsgEmail(null);
+            setInlinePreviewState(null);
+            setQuickReplyTarget(null);
+            if (!cleanThreadId) return;
+
+            autoReadCancelledRef.current = null;
+            setSelectedThreadId(cleanThreadId);
+            selectedThreadIdRef.current = cleanThreadId;
+            setThreadSummary(null);
+
+            const existing =
+              threads.find((t) => t.id === cleanThreadId) ||
+              threadCacheRef.current.get(itemCacheKey(cleanThreadId));
+            if (existing) {
+              void handleSelectThread(existing);
+              return;
+            }
+            void handleOpenThreadFromRecap(cleanThreadId);
+          }}
+        />
+      ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Pane 1: Folders Tree + Gruppi (Desktop Sidebar OR Mobile Slide-Over Drawer) */}
         {((!isMobile && !isFoldersCollapsed) || (isMobile && mobileFoldersOpen)) && (
@@ -10790,6 +10930,7 @@ export const MailView: React.FC<MailViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
 
       {previewState && (
