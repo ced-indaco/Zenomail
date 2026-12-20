@@ -2,12 +2,16 @@ import { WorkspaceAuthError } from './gmailApi';
 import {
   clampBgBlurPx,
   clampBgOpacityPct,
+  clampBgOverlayPct,
   CustomBackgroundConfig,
   CustomThemeColors,
+  DynamicBgPresetId,
   FontId,
   sanitizeBackgroundImageUrl,
+  sanitizeSolidHexColor,
   ThemeId,
   ZENO_BG_PRESETS,
+  ZENO_DYNAMIC_BG_PRESETS,
   ZENO_FONTS,
   ZENO_THEMES,
 } from './themes';
@@ -111,8 +115,13 @@ export function getDefaultPreferences(): UserPreferences {
     customColors: {},
     customBackground: {
       mode: 'none',
+      fitMode: 'cover',
+      overlayTone: 'none',
+      overlayPct: 0,
+      motionEnabled: true,
+      motionSpeed: 'slow',
       opacityPct: 86,
-      blurPx: 4,
+      blurPx: 0,
     },
     paneWidths: { ...DEFAULT_PANE_WIDTHS },
     readingPaneLayout: legacyPane,
@@ -179,10 +188,24 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
     customBackground: (() => {
       const bgRaw = raw.customBackground;
       const mode: CustomBackgroundConfig['mode'] =
-        bgRaw?.mode === 'preset' || bgRaw?.mode === 'image' ? bgRaw.mode : 'none';
+        bgRaw?.mode === 'solid' ||
+        bgRaw?.mode === 'preset' ||
+        bgRaw?.mode === 'dynamic' ||
+        bgRaw?.mode === 'image'
+          ? bgRaw.mode
+          : 'none';
       const presetId =
         typeof bgRaw?.presetId === 'string' && ZENO_BG_PRESETS.some((p) => p.id === bgRaw.presetId)
           ? bgRaw.presetId
+          : undefined;
+      const dynamicPresetId: DynamicBgPresetId | undefined =
+        typeof bgRaw?.dynamicPresetId === 'string' &&
+        ZENO_DYNAMIC_BG_PRESETS.some((p) => p.id === bgRaw.dynamicPresetId)
+          ? (bgRaw.dynamicPresetId as DynamicBgPresetId)
+          : undefined;
+      const solidColor =
+        typeof bgRaw?.solidColor === 'string'
+          ? sanitizeSolidHexColor(bgRaw.solidColor, '')
           : undefined;
       const safeDataUrl =
         typeof bgRaw?.imageDataUrl === 'string' && bgRaw.imageDataUrl.startsWith('data:image/')
@@ -192,16 +215,45 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
         typeof bgRaw?.imageUrl === 'string' && bgRaw.imageUrl.startsWith('https://')
           ? sanitizeBackgroundImageUrl(bgRaw.imageUrl)
           : '';
+      const fitMode: CustomBackgroundConfig['fitMode'] =
+        bgRaw?.fitMode === 'contain' ||
+        bgRaw?.fitMode === 'center' ||
+        bgRaw?.fitMode === 'repeat'
+          ? bgRaw.fitMode
+          : 'cover';
+      const overlayTone: CustomBackgroundConfig['overlayTone'] =
+        bgRaw?.overlayTone === 'dark' || bgRaw?.overlayTone === 'light'
+          ? bgRaw.overlayTone
+          : 'none';
+      const motionSpeed: CustomBackgroundConfig['motionSpeed'] =
+        bgRaw?.motionSpeed === 'normal' ? 'normal' : 'slow';
       return {
         mode:
           mode === 'preset' && !presetId
             ? 'none'
-            : mode === 'image' && !safeDataUrl && !safeRemoteUrl
-            ? 'none'
-            : mode,
+            : mode === 'dynamic' && !dynamicPresetId
+              ? 'none'
+              : mode === 'image' && !safeDataUrl && !safeRemoteUrl
+                ? 'none'
+                : mode,
         presetId,
+        solidColor: solidColor || undefined,
+        dynamicPresetId,
         imageDataUrl: safeDataUrl || undefined,
         imageUrl: safeRemoteUrl || undefined,
+        imageWidth:
+          typeof bgRaw?.imageWidth === 'number' && Number.isFinite(bgRaw.imageWidth)
+            ? Math.round(bgRaw.imageWidth)
+            : undefined,
+        imageHeight:
+          typeof bgRaw?.imageHeight === 'number' && Number.isFinite(bgRaw.imageHeight)
+            ? Math.round(bgRaw.imageHeight)
+            : undefined,
+        fitMode,
+        overlayTone,
+        overlayPct: clampBgOverlayPct(bgRaw?.overlayPct),
+        motionEnabled: bgRaw?.motionEnabled !== false,
+        motionSpeed,
         opacityPct: clampBgOpacityPct(bgRaw?.opacityPct),
         blurPx: clampBgBlurPx(bgRaw?.blurPx),
       };

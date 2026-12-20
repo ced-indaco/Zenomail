@@ -504,14 +504,69 @@ export interface CustomThemeColors {
   accent?: string;
 }
 
+export type BackgroundFitMode = 'cover' | 'contain' | 'center' | 'repeat';
+export type BackgroundOverlayTone = 'none' | 'dark' | 'light';
+export type DynamicBgPresetId = 'day-night' | 'aurora-mesh' | 'minimal-waves';
+export type BackgroundMotionSpeed = 'slow' | 'normal';
+
 export interface CustomBackgroundConfig {
-  mode: 'none' | 'preset' | 'image';
+  mode: 'none' | 'solid' | 'preset' | 'dynamic' | 'image';
   presetId?: string;
+  solidColor?: string;
+  dynamicPresetId?: DynamicBgPresetId;
   imageDataUrl?: string;
   imageUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  fitMode?: BackgroundFitMode;
+  overlayTone?: BackgroundOverlayTone;
+  overlayPct?: number; // 0..70 (default 0)
+  motionEnabled?: boolean; // default true for dynamic
+  motionSpeed?: BackgroundMotionSpeed; // default 'slow'
   opacityPct?: number; // 45..96 (default 86)
-  blurPx?: number; // 0..24 (default 4)
+  blurPx?: number; // 0..24 (default 0)
 }
+
+export interface ZenoDynamicBgPreset {
+  id: DynamicBgPresetId;
+  name: string;
+  description: string;
+  previewCss: string;
+}
+
+export const ZENO_DYNAMIC_BG_PRESETS: ZenoDynamicBgPreset[] = [
+  {
+    id: 'day-night',
+    name: 'Ciclo giorno/notte',
+    description: 'Transizione morbida alba, cielo e sera',
+    previewCss: 'linear-gradient(135deg, #bae6fd 0%, #fde68a 45%, #312e81 100%)',
+  },
+  {
+    id: 'aurora-mesh',
+    name: 'Aurora lenta',
+    description: 'Seta cromatica in lento movimento',
+    previewCss:
+      'radial-gradient(80% 80% at 20% 25%, #38bdf8 0%, transparent 60%), radial-gradient(75% 75% at 80% 75%, #818cf8 0%, transparent 60%), linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+  },
+  {
+    id: 'minimal-waves',
+    name: 'Onde minimali',
+    description: 'Strati leggeri azzurro-ardesia a basso contrasto',
+    previewCss:
+      'repeating-radial-gradient(circle at 50% 120%, rgba(15, 108, 189, 0.16) 0, rgba(15, 108, 189, 0.16) 18px, transparent 18px, transparent 42px), linear-gradient(160deg, #e0f2fe 0%, #f1f5f9 100%)',
+  },
+];
+
+export const ZENO_SOLID_BG_SWATCHES: { name: string; hex: string }[] = [
+  { name: 'Ghiaccio', hex: '#eef2f6' },
+  { name: 'Carta calda', hex: '#f5f0e6' },
+  { name: 'Salvia tenue', hex: '#e7efe9' },
+  { name: 'Avio chiaro', hex: '#e4edf5' },
+  { name: 'Lavanda polverosa', hex: '#eceaf5' },
+  { name: 'Ardesia', hex: '#1e293b' },
+  { name: 'Blu notte', hex: '#0f172a' },
+  { name: 'Abete scuro', hex: '#0d221c' },
+];
 
 export interface ZenoBgPreset {
   id: string;
@@ -599,14 +654,24 @@ export function sanitizeBackgroundImageUrl(raw: string | undefined): string {
   return '';
 }
 
+export function sanitizeSolidHexColor(raw: string | undefined, fallback = '#e4edf5'): string {
+  const val = (raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(val) ? val : fallback;
+}
+
 export function clampBgOpacityPct(val: number | undefined): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return 86;
   return Math.min(96, Math.max(45, Math.round(val)));
 }
 
 export function clampBgBlurPx(val: number | undefined): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return 4;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0;
   return Math.min(24, Math.max(0, Math.round(val)));
+}
+
+export function clampBgOverlayPct(val: number | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0;
+  return Math.min(70, Math.max(0, Math.round(val)));
 }
 
 function darkenHex(hex: string, amount = 0.14): string {
@@ -684,45 +749,121 @@ export function applyThemeToDocument(
     root.style.setProperty('--zeno-display-font', selectedFont.cssFamily);
   }
 
-  let resolvedBg = '';
+  let hasCustomBg = false;
+  let resolvedBgImage = 'none';
+  let resolvedBgColor = 'transparent';
   let resolvedBgSize = 'cover';
+  let resolvedBgPosition = 'center';
   let resolvedBgRepeat = 'no-repeat';
+  let dynamicPresetId: DynamicBgPresetId | '' = '';
 
-  if (customBackground?.mode === 'preset' && customBackground.presetId) {
+  if (customBackground?.mode === 'solid') {
+    resolvedBgColor = sanitizeSolidHexColor(
+      customBackground.solidColor,
+      theme.isDark ? '#0f172a' : '#e4edf5'
+    );
+    hasCustomBg = true;
+  } else if (customBackground?.mode === 'preset' && customBackground.presetId) {
     const preset = ZENO_BG_PRESETS.find((p) => p.id === customBackground.presetId);
     if (preset) {
-      resolvedBg = preset.cssBackground;
+      resolvedBgImage = preset.cssBackground;
       resolvedBgSize = preset.cssSize || 'cover';
       resolvedBgRepeat = preset.cssRepeat || 'no-repeat';
+      hasCustomBg = true;
+    }
+  } else if (customBackground?.mode === 'dynamic' && customBackground.dynamicPresetId) {
+    const exists = ZENO_DYNAMIC_BG_PRESETS.some(
+      (p) => p.id === customBackground.dynamicPresetId
+    );
+    if (exists) {
+      dynamicPresetId = customBackground.dynamicPresetId;
+      hasCustomBg = true;
     }
   } else if (customBackground?.mode === 'image') {
     const safeUrl = sanitizeBackgroundImageUrl(
       customBackground.imageDataUrl || customBackground.imageUrl
     );
     if (safeUrl) {
-      resolvedBg = `url("${safeUrl}")`;
-      resolvedBgSize = 'cover';
-      resolvedBgRepeat = 'no-repeat';
+      const fitMode: BackgroundFitMode = customBackground.fitMode || 'cover';
+      resolvedBgImage = `url("${safeUrl}")`;
+      resolvedBgColor = theme.isDark ? '#0b1120' : '#eef2f6';
+      if (fitMode === 'contain') {
+        resolvedBgSize = 'contain';
+        resolvedBgRepeat = 'no-repeat';
+        resolvedBgPosition = 'center';
+      } else if (fitMode === 'center') {
+        resolvedBgSize = 'auto';
+        resolvedBgRepeat = 'no-repeat';
+        resolvedBgPosition = 'center';
+      } else if (fitMode === 'repeat') {
+        resolvedBgSize = 'auto';
+        resolvedBgRepeat = 'repeat';
+        resolvedBgPosition = 'top left';
+      } else {
+        resolvedBgSize = 'cover';
+        resolvedBgRepeat = 'no-repeat';
+        resolvedBgPosition = 'center';
+      }
+      hasCustomBg = true;
     }
   }
 
-  if (resolvedBg) {
+  if (hasCustomBg) {
     const opacityPct = clampBgOpacityPct(customBackground?.opacityPct);
     const blurPx = clampBgBlurPx(customBackground?.blurPx);
+    const overlayTone: BackgroundOverlayTone = customBackground?.overlayTone || 'none';
+    const overlayPct = clampBgOverlayPct(customBackground?.overlayPct);
+    const overlayAlpha = overlayTone === 'none' || overlayPct <= 0 ? 0 : overlayPct / 100;
+    const overlayColor =
+      overlayAlpha <= 0
+        ? 'transparent'
+        : overlayTone === 'dark'
+          ? `rgba(15, 23, 42, ${overlayAlpha.toFixed(2)})`
+          : `rgba(255, 255, 255, ${overlayAlpha.toFixed(2)})`;
+    // Scale slightly ONLY when blur is actively applied in cover mode so edges don't turn transparent
+    const bgScale =
+      blurPx > 0 && (customBackground?.mode === 'image' ? (customBackground.fitMode || 'cover') === 'cover' : true)
+        ? 1 + Math.min(0.06, blurPx * 0.004)
+        : 1;
+    const motionEnabled = customBackground?.motionEnabled !== false;
+    const motionSpeed: BackgroundMotionSpeed =
+      customBackground?.motionSpeed === 'normal' ? 'normal' : 'slow';
+
     root.setAttribute('data-custom-bg', '1');
-    root.style.setProperty('--zeno-bg-layer', resolvedBg);
+    if (dynamicPresetId) {
+      root.setAttribute('data-bg-dynamic', dynamicPresetId);
+      root.setAttribute('data-bg-motion', motionEnabled ? '1' : '0');
+      root.style.setProperty('--zeno-bg-anim-factor', motionSpeed === 'normal' ? '1' : '1.8');
+    } else {
+      root.removeAttribute('data-bg-dynamic');
+      root.removeAttribute('data-bg-motion');
+      root.style.removeProperty('--zeno-bg-anim-factor');
+    }
+
+    root.style.setProperty('--zeno-bg-image', resolvedBgImage);
+    root.style.setProperty('--zeno-bg-color', resolvedBgColor);
     root.style.setProperty('--zeno-bg-size', resolvedBgSize);
+    root.style.setProperty('--zeno-bg-position', resolvedBgPosition);
     root.style.setProperty('--zeno-bg-repeat', resolvedBgRepeat);
     root.style.setProperty('--zeno-bg-blur', `${blurPx}px`);
+    root.style.setProperty('--zeno-bg-scale', bgScale.toFixed(3));
+    root.style.setProperty('--zeno-bg-overlay-color', overlayColor);
     root.style.setProperty('--zeno-surface-alpha', `${opacityPct}%`);
     root.style.setProperty('--zeno-rail-alpha', `${Math.max(40, opacityPct - 6)}%`);
     root.style.setProperty('--zeno-canvas-alpha', `${Math.max(18, opacityPct - 24)}%`);
   } else {
     root.removeAttribute('data-custom-bg');
-    root.style.removeProperty('--zeno-bg-layer');
+    root.removeAttribute('data-bg-dynamic');
+    root.removeAttribute('data-bg-motion');
+    root.style.removeProperty('--zeno-bg-image');
+    root.style.removeProperty('--zeno-bg-color');
     root.style.removeProperty('--zeno-bg-size');
+    root.style.removeProperty('--zeno-bg-position');
     root.style.removeProperty('--zeno-bg-repeat');
     root.style.removeProperty('--zeno-bg-blur');
+    root.style.removeProperty('--zeno-bg-scale');
+    root.style.removeProperty('--zeno-bg-overlay-color');
+    root.style.removeProperty('--zeno-bg-anim-factor');
     root.style.removeProperty('--zeno-surface-alpha');
     root.style.removeProperty('--zeno-rail-alpha');
     root.style.removeProperty('--zeno-canvas-alpha');

@@ -1635,13 +1635,126 @@ html[data-theme="amber-phosphor"] .zeno-scroll::-webkit-scrollbar-thumb {
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background: var(--zeno-bg-layer, none);
+  overflow: hidden;
+  background-color: var(--zeno-bg-color, transparent);
+}
+
+#zeno-wallpaper-layer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: var(--zeno-bg-image, none);
+  background-color: var(--zeno-bg-color, transparent);
   background-size: var(--zeno-bg-size, cover);
-  background-position: center;
+  background-position: var(--zeno-bg-position, center);
   background-repeat: var(--zeno-bg-repeat, no-repeat);
   filter: blur(var(--zeno-bg-blur, 0px));
-  transform: scale(1.04);
+  transform: scale(var(--zeno-bg-scale, 1));
   transform-origin: center;
+  will-change: auto;
+}
+
+#zeno-wallpaper-layer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-color: var(--zeno-bg-overlay-color, transparent);
+}
+
+/* Lightweight Dynamic CSS Presets (gentle motion, respects prefers-reduced-motion) */
+@keyframes zeno-bg-daynight {
+  0% {
+    background-position: 0% 50%;
+    filter: blur(var(--zeno-bg-blur, 0px)) brightness(1.02) saturate(0.92);
+  }
+  50% {
+    background-position: 100% 50%;
+    filter: blur(var(--zeno-bg-blur, 0px)) brightness(0.9) saturate(1);
+  }
+  100% {
+    background-position: 0% 50%;
+    filter: blur(var(--zeno-bg-blur, 0px)) brightness(1.02) saturate(0.92);
+  }
+}
+
+@keyframes zeno-bg-aurora {
+  0% {
+    background-position: 0% 20%, 100% 80%, 50% 50%;
+  }
+  50% {
+    background-position: 85% 70%, 15% 25%, 50% 50%;
+  }
+  100% {
+    background-position: 0% 20%, 100% 80%, 50% 50%;
+  }
+}
+
+@keyframes zeno-bg-waves {
+  0% {
+    background-position: 50% 108%, 0% 0%;
+  }
+  50% {
+    background-position: 50% 96%, 100% 100%;
+  }
+  100% {
+    background-position: 50% 108%, 0% 0%;
+  }
+}
+
+html[data-bg-dynamic="day-night"] #zeno-wallpaper-layer::before {
+  background-image: linear-gradient(125deg, #dbeafe 0%, #fef3c7 28%, #bfdbfe 56%, #312e81 84%, #1e293b 100%);
+  background-size: 280% 280%;
+  background-repeat: no-repeat;
+  animation: zeno-bg-daynight calc(36s * var(--zeno-bg-anim-factor, 1.8)) ease-in-out infinite;
+}
+
+html[data-bg-dynamic="aurora-mesh"] #zeno-wallpaper-layer::before {
+  background-image:
+    radial-gradient(65% 65% at 25% 30%, rgba(56, 189, 248, 0.55) 0%, transparent 65%),
+    radial-gradient(60% 60% at 75% 70%, rgba(129, 140, 248, 0.48) 0%, transparent 65%),
+    linear-gradient(140deg, #0f172a 0%, #1e293b 52%, #0c1f35 100%);
+  background-size: 170% 170%, 180% 180%, 100% 100%;
+  background-repeat: no-repeat;
+  animation: zeno-bg-aurora calc(28s * var(--zeno-bg-anim-factor, 1.8)) ease-in-out infinite;
+}
+
+html[data-bg-dynamic="minimal-waves"] #zeno-wallpaper-layer::before {
+  background-image:
+    repeating-radial-gradient(
+      circle at 50% 118%,
+      rgba(15, 108, 189, 0.14) 0,
+      rgba(15, 108, 189, 0.14) 24px,
+      transparent 24px,
+      transparent 60px
+    ),
+    linear-gradient(155deg, #e0f2fe 0%, #f1f5f9 55%, #e2e8f0 100%);
+  background-size: 140% 140%, 100% 100%;
+  background-repeat: no-repeat;
+  animation: zeno-bg-waves calc(22s * var(--zeno-bg-anim-factor, 1.8)) ease-in-out infinite;
+}
+
+html.dark[data-bg-dynamic="minimal-waves"] #zeno-wallpaper-layer::before {
+  background-image:
+    repeating-radial-gradient(
+      circle at 50% 118%,
+      rgba(71, 158, 245, 0.16) 0,
+      rgba(71, 158, 245, 0.16) 24px,
+      transparent 24px,
+      transparent 60px
+    ),
+    linear-gradient(155deg, #0b1120 0%, #111c33 55%, #0f172a 100%);
+}
+
+html[data-bg-motion="0"] #zeno-wallpaper-layer::before {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #zeno-wallpaper-layer::before {
+    animation: none !important;
+  }
 }
 
 html[data-custom-bg="1"] .bg-\[\#F5F7FA\],
