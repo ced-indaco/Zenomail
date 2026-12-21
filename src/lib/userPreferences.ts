@@ -81,6 +81,7 @@ export interface UserPreferences {
   readingPaneLayout: ReadingPaneLayout;
   conversationOrder: ConversationOrder;
   mailViewMode: MailViewMode;
+  peopleViewOpen: boolean;
   mailConversationView: boolean;
   mailFoldersCollapsed: boolean;
   autoMarkReadDelaySec: number; // default 5; -1 disables auto mark read
@@ -151,6 +152,7 @@ export function getDefaultPreferences(): UserPreferences {
     readingPaneLayout: legacyPane,
     conversationOrder: legacyOrder,
     mailViewMode: 'classic',
+    peopleViewOpen: false,
     mailConversationView: true,
     mailFoldersCollapsed: false,
     autoMarkReadDelaySec: 5,
@@ -321,6 +323,7 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
         ? raw.conversationOrder
         : base.conversationOrder,
     mailViewMode: raw.mailViewMode === 'gmail' ? 'gmail' : 'classic',
+    peopleViewOpen: raw.peopleViewOpen === true,
     mailConversationView: raw.mailConversationView !== false,
     mailFoldersCollapsed: Boolean(raw.mailFoldersCollapsed),
     autoMarkReadDelaySec:

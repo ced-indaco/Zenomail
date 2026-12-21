@@ -3524,6 +3524,8 @@ export default function App() {
               }
               mailViewMode={preferences.mailViewMode}
               onChangeMailViewMode={(mode) => updatePreferences({ mailViewMode: mode })}
+              peopleViewOpen={preferences.peopleViewOpen}
+              onChangePeopleViewOpen={(open) => updatePreferences({ peopleViewOpen: open })}
               mailConversationView={preferences.mailConversationView}
               onChangeMailConversationView={(grouped) =>
                 updatePreferences({ mailConversationView: grouped })

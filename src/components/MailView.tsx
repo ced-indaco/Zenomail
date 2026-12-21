@@ -305,6 +305,8 @@ interface MailViewProps {
   onChangeConversationOrder: (order: ConversationOrder) => void;
   mailViewMode: MailViewMode;
   onChangeMailViewMode: (mode: MailViewMode) => void;
+  peopleViewOpen?: boolean;
+  onChangePeopleViewOpen?: (open: boolean) => void;
   mailConversationView?: boolean;
   onChangeMailConversationView?: (grouped: boolean) => void;
   foldersCollapsed?: boolean;
@@ -554,6 +556,8 @@ export const MailView: React.FC<MailViewProps> = ({
   onChangeConversationOrder,
   mailViewMode,
   onChangeMailViewMode,
+  peopleViewOpen: peopleViewOpenProp,
+  onChangePeopleViewOpen,
   mailConversationView = true,
   onChangeMailConversationView,
   foldersCollapsed,
@@ -608,7 +612,18 @@ export const MailView: React.FC<MailViewProps> = ({
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments' | 'sole_to_me'>('all');
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [peopleViewOpen, setPeopleViewOpen] = useState(false);
+  const [localPeopleViewOpen, setLocalPeopleViewOpen] = useState(
+    () => peopleViewOpenProp === true
+  );
+  const peopleViewOpen =
+    typeof peopleViewOpenProp === 'boolean' ? peopleViewOpenProp : localPeopleViewOpen;
+  const setPeopleViewOpen = useCallback(
+    (next: boolean) => {
+      setLocalPeopleViewOpen(next);
+      onChangePeopleViewOpen?.(next);
+    },
+    [onChangePeopleViewOpen]
+  );
   const [gmailPrimaryFallbackActive, setGmailPrimaryFallbackActive] = useState(false);
   const gmailPrimaryFallbackActiveRef = useRef(false);
   gmailPrimaryFallbackActiveRef.current = gmailPrimaryFallbackActive;
@@ -4523,20 +4538,166 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   };
 
-  const buildReplyAllCcList = (msg: ParsedMessage): string => {
-    const combined = [msg.to, msg.cc]
-      .filter(Boolean)
-      .join(', ')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(
-        (s) =>
-          s &&
-          !s.toLowerCase().includes(userEmail.toLowerCase()) &&
-          !s.toLowerCase().includes(msg.fromEmail.toLowerCase())
-      );
-    return Array.from(new Set(combined)).join(', ');
+  const getThreadMessagesForReply = (msg: ParsedMessage): ParsedMessage[] => {
+    const tid = (msg.threadId || '').trim();
+    const cached =
+      (activeThread && activeThread.id === tid ? activeThread : undefined) ||
+      (tid ? threadCacheRef.current.get(itemCacheKey(tid)) : undefined) ||
+      (tid ? threads.find((t) => t.id === tid) : undefined) ||
+      (tid ? lastLoadedInboxThreadsRef.current.find((t) => t.id === tid) : undefined);
+    if (cached?.messages && cached.messages.length > 0) return cached.messages;
+    if (cached?.lastMessage) return [cached.lastMessage];
+    return [msg];
   };
+
+  const resolveReplyRecipients = (
+    mode: 'reply' | 'replyAll',
+    msg: ParsedMessage,
+    explicitThreadMsgs?: ParsedMessage[]
+  ): { to: string; cc: string } => {
+    const normSelf = normalizeEmailKey(userEmail);
+    const isSelfSender =
+      (normSelf && normalizeEmailKey(msg.fromEmail) === normSelf) ||
+      (msg.labelIds || []).includes('SENT');
+
+    const extractUnique = (
+      rawValues: (string | undefined)[],
+      excludeKeys: Set<string>
+    ): { list: string[]; keys: Set<string> } => {
+      const list: string[] = [];
+      const keys = new Set<string>();
+      for (const raw of rawValues) {
+        if (!raw) continue;
+        for (const token of splitEmailHeaderList(raw)) {
+          const trimmed = token.trim();
+          if (!trimmed) continue;
+          const parsed = parseEmailAddress(trimmed);
+          const emailKey = normalizeEmailKey(parsed.email || trimmed);
+          if (!emailKey || excludeKeys.has(emailKey) || keys.has(emailKey)) continue;
+          keys.add(emailKey);
+          list.push(trimmed);
+        }
+      }
+      return { list, keys };
+    };
+
+    const selfExclude = new Set<string>();
+    if (normSelf) selfExclude.add(normSelf);
+
+    const threadMsgs =
+      explicitThreadMsgs && explicitThreadMsgs.length > 0
+        ? explicitThreadMsgs
+        : getThreadMessagesForReply(msg);
+
+    if (isSelfSender) {
+      let toResult = extractUnique([msg.to], selfExclude);
+      if (toResult.list.length === 0) {
+        toResult = extractUnique(
+          [
+            ...threadMsgs.map((m) => m.to),
+            ...threadMsgs.map((m) => m.fromEmail),
+            msg.cc,
+          ],
+          selfExclude
+        );
+      }
+
+      if (mode === 'reply') {
+        return {
+          to: toResult.list.join(', ') || msg.fromEmail,
+          cc: '',
+        };
+      }
+
+      const ccExclude = new Set<string>(selfExclude);
+      for (const k of toResult.keys) ccExclude.add(k);
+      const ccResult = extractUnique(
+        [msg.cc, ...threadMsgs.flatMap((m) => [m.fromEmail, m.to, m.cc])],
+        ccExclude
+      );
+      return {
+        to: toResult.list.join(', ') || msg.fromEmail,
+        cc: ccResult.list.join(', '),
+      };
+    }
+
+    const fromRaw = (msg.fromEmail || '').trim();
+    const fromKey = normalizeEmailKey(fromRaw);
+    if (mode === 'reply') {
+      return { to: fromRaw, cc: '' };
+    }
+
+    const ccExclude = new Set<string>(selfExclude);
+    if (fromKey) ccExclude.add(fromKey);
+    const ccResult = extractUnique([msg.to, msg.cc], ccExclude);
+    return {
+      to: fromRaw,
+      cc: ccResult.list.join(', '),
+    };
+  };
+
+  const resolveLocalReplyRecipients = (
+    mode: 'reply' | 'replyAll',
+    localMsg: ParsedMsgEmail
+  ): { to: string; cc: string } => {
+    const normSelf = normalizeEmailKey(userEmail);
+    const isSelfSender = Boolean(
+      normSelf && normalizeEmailKey(localMsg.senderEmail || '') === normSelf
+    );
+    const extractUnique = (
+      rawValues: (string | undefined)[],
+      excludeKeys: Set<string>
+    ): { list: string[]; keys: Set<string> } => {
+      const list: string[] = [];
+      const keys = new Set<string>();
+      for (const raw of rawValues) {
+        if (!raw) continue;
+        for (const token of splitEmailHeaderList(raw)) {
+          const trimmed = token.trim();
+          if (!trimmed) continue;
+          const parsed = parseEmailAddress(trimmed);
+          const emailKey = normalizeEmailKey(parsed.email || trimmed);
+          if (!emailKey || excludeKeys.has(emailKey) || keys.has(emailKey)) continue;
+          keys.add(emailKey);
+          list.push(trimmed);
+        }
+      }
+      return { list, keys };
+    };
+
+    const selfExclude = new Set<string>();
+    if (normSelf) selfExclude.add(normSelf);
+
+    if (isSelfSender) {
+      let toResult = extractUnique([localMsg.displayTo], selfExclude);
+      if (toResult.list.length === 0) {
+        toResult = extractUnique([localMsg.displayCc], selfExclude);
+      }
+      if (mode === 'reply') {
+        return { to: toResult.list.join(', ') || localMsg.senderEmail || '', cc: '' };
+      }
+      const ccExclude = new Set<string>(selfExclude);
+      for (const k of toResult.keys) ccExclude.add(k);
+      const ccResult = extractUnique([localMsg.displayCc], ccExclude);
+      return {
+        to: toResult.list.join(', ') || localMsg.senderEmail || '',
+        cc: ccResult.list.join(', '),
+      };
+    }
+
+    const fromRaw = (localMsg.senderEmail || '').trim();
+    const fromKey = normalizeEmailKey(fromRaw);
+    if (mode === 'reply') {
+      return { to: fromRaw, cc: '' };
+    }
+    const ccExclude = new Set<string>(selfExclude);
+    if (fromKey) ccExclude.add(fromKey);
+    const ccResult = extractUnique([localMsg.displayTo, localMsg.displayCc], ccExclude);
+    return { to: fromRaw, cc: ccResult.list.join(', ') };
+  };
+
+  const buildReplyAllCcList = (msg: ParsedMessage): string =>
+    resolveReplyRecipients('replyAll', msg).cc;
 
   const buildQuotedBlockHtml = (
     msg: ParsedMessage,
@@ -4632,12 +4793,12 @@ export const MailView: React.FC<MailViewProps> = ({
         ? msg.subject
         : `Re: ${msg.subject}`;
 
-    const ccList = mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
+    const resolved = resolveReplyRecipients(mode, msg);
 
     onOpenCompose({
       mode,
-      to: msg.fromEmail,
-      cc: ccList,
+      to: resolved.to,
+      cc: resolved.cc,
       subject: replySubject,
       quotedHtml: quotedHeader,
       threadId: msg.threadId,
@@ -4714,7 +4875,8 @@ export const MailView: React.FC<MailViewProps> = ({
       mode === 'forward'
         ? msg.attachments.filter((att) => !isAttachmentReferencedInline(att, msg.htmlBody))
         : [];
-    const ccValue = mode === 'replyAll' ? buildReplyAllCcList(msg) : '';
+    const resolved =
+      mode === 'forward' ? { to: '', cc: '' } : resolveReplyRecipients(mode, msg);
     const subjectValue =
       mode === 'forward'
         ? buildForwardSubjectText(msg.subject)
@@ -4724,9 +4886,9 @@ export const MailView: React.FC<MailViewProps> = ({
       ownerKey: msg.id,
       gmailMsg: msg,
       mode,
-      to: mode === 'forward' ? '' : msg.fromEmail,
-      cc: ccValue,
-      showCc: mode === 'replyAll' && Boolean(ccValue),
+      to: resolved.to,
+      cc: resolved.cc,
+      showCc: mode === 'replyAll' && Boolean(resolved.cc),
       subject: subjectValue,
       text: '',
       attachments: [],
@@ -4778,7 +4940,8 @@ export const MailView: React.FC<MailViewProps> = ({
     mode: 'reply' | 'replyAll' | 'forward',
     localMsg: ParsedMsgEmail
   ) => {
-    const ccValue = mode === 'replyAll' ? buildLocalReplyAllCcList(localMsg) : '';
+    const resolved =
+      mode === 'forward' ? { to: '', cc: '' } : resolveLocalReplyRecipients(mode, localMsg);
     const subjectValue =
       mode === 'forward'
         ? buildForwardSubjectText(localMsg.subject)
@@ -4788,9 +4951,9 @@ export const MailView: React.FC<MailViewProps> = ({
       ownerKey: 'local-msg',
       localMsg,
       mode,
-      to: mode === 'forward' ? '' : localMsg.senderEmail || '',
-      cc: ccValue,
-      showCc: mode === 'replyAll' && Boolean(ccValue),
+      to: resolved.to,
+      cc: resolved.cc,
+      showCc: mode === 'replyAll' && Boolean(resolved.cc),
       subject: subjectValue,
       text: '',
       attachments: [],
@@ -4833,8 +4996,10 @@ export const MailView: React.FC<MailViewProps> = ({
     if (!quickReplyTarget || quickReplyTarget.mode === nextMode) return;
     if (quickReplyTarget.gmailMsg) {
       const msg = quickReplyTarget.gmailMsg;
-      const nextCc = nextMode === 'replyAll' ? buildReplyAllCcList(msg) : '';
-      const nextTo = nextMode === 'forward' ? '' : msg.fromEmail;
+      const resolved =
+        nextMode === 'forward'
+          ? { to: '', cc: '' }
+          : resolveReplyRecipients(nextMode, msg);
       const nextSubject =
         nextMode === 'forward'
           ? buildForwardSubjectText(msg.subject)
@@ -4844,9 +5009,9 @@ export const MailView: React.FC<MailViewProps> = ({
           ? {
               ...prev,
               mode: nextMode,
-              to: nextTo,
-              cc: nextCc,
-              showCc: nextMode === 'replyAll' && Boolean(nextCc),
+              to: resolved.to,
+              cc: resolved.cc,
+              showCc: nextMode === 'replyAll' && Boolean(resolved.cc),
               subject: nextSubject,
             }
           : null
@@ -4881,8 +5046,10 @@ export const MailView: React.FC<MailViewProps> = ({
 
     if (quickReplyTarget.localMsg) {
       const localMsg = quickReplyTarget.localMsg;
-      const nextCc = nextMode === 'replyAll' ? buildLocalReplyAllCcList(localMsg) : '';
-      const nextTo = nextMode === 'forward' ? '' : localMsg.senderEmail || '';
+      const resolved =
+        nextMode === 'forward'
+          ? { to: '', cc: '' }
+          : resolveLocalReplyRecipients(nextMode, localMsg);
       const nextSubject =
         nextMode === 'forward'
           ? buildForwardSubjectText(localMsg.subject)
@@ -4892,9 +5059,9 @@ export const MailView: React.FC<MailViewProps> = ({
           ? {
               ...prev,
               mode: nextMode,
-              to: nextTo,
-              cc: nextCc,
-              showCc: nextMode === 'replyAll' && Boolean(nextCc),
+              to: resolved.to,
+              cc: resolved.cc,
+              showCc: nextMode === 'replyAll' && Boolean(resolved.cc),
               subject: nextSubject,
             }
           : null
@@ -5094,35 +5261,36 @@ export const MailView: React.FC<MailViewProps> = ({
       : rawThreadId;
 
     let alignedMessage = req.message;
+    const matchedThreadForReply = resolvedThreadId
+      ? threadCacheRef.current.get(itemCacheKey(resolvedThreadId)) ||
+        threads.find((t) => t.id === resolvedThreadId) ||
+        lastLoadedInboxThreadsRef.current.find((t) => t.id === resolvedThreadId)
+      : undefined;
+    const matchedThreadMsgs = matchedThreadForReply?.messages?.length
+      ? matchedThreadForReply.messages
+      : matchedThreadForReply?.lastMessage
+        ? [matchedThreadForReply.lastMessage]
+        : undefined;
     if (
       resolvedThreadId &&
       req.message.threadId &&
-      req.message.threadId !== resolvedThreadId
+      req.message.threadId !== resolvedThreadId &&
+      matchedThreadForReply
     ) {
-      const matchedThread =
-        threadCacheRef.current.get(itemCacheKey(resolvedThreadId)) ||
-        threads.find((t) => t.id === resolvedThreadId);
-      if (matchedThread) {
-        const threadMsgs = matchedThread.messages?.length
-          ? matchedThread.messages
-          : matchedThread.lastMessage
-            ? [matchedThread.lastMessage]
-            : [];
-        const selfNorm = (userEmail || '').trim().toLowerCase();
-        const latestIncomingInThread = [...threadMsgs]
-          .reverse()
-          .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
-        alignedMessage = latestIncomingInThread || matchedThread.lastMessage || req.message;
-      }
+      const threadMsgs = matchedThreadMsgs || [];
+      const selfNorm = (userEmail || '').trim().toLowerCase();
+      const latestIncomingInThread = [...threadMsgs]
+        .reverse()
+        .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
+      alignedMessage = latestIncomingInThread || matchedThreadForReply.lastMessage || req.message;
     }
 
-    const isSelfFrom =
-      userEmail &&
-      alignedMessage.fromEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
-    const fallbackTo = isSelfFrom
-      ? (alignedMessage.to || '').split(',')[0]?.trim() || alignedMessage.fromEmail
-      : alignedMessage.fromEmail;
-    const toClean = (fallbackTo.match(/<([^>]+)>/)?.[1] || fallbackTo).trim();
+    const resolvedRecipients = resolveReplyRecipients(
+      req.mode,
+      alignedMessage,
+      matchedThreadMsgs
+    );
+    const toClean = resolvedRecipients.to.trim();
     if (!toClean) {
       const msg = 'Nessun destinatario valido per questa risposta.';
       onNotify(msg, 'error');
@@ -5135,11 +5303,7 @@ export const MailView: React.FC<MailViewProps> = ({
     }
 
     const ccValue =
-      req.ccOverride !== undefined
-        ? req.ccOverride.trim()
-        : req.mode === 'replyAll'
-          ? buildReplyAllCcList(alignedMessage)
-          : '';
+      req.ccOverride !== undefined ? req.ccOverride.trim() : resolvedRecipients.cc;
     const bccValue = req.bccOverride?.trim() || undefined;
 
     try {
@@ -8904,20 +9068,12 @@ export const MailView: React.FC<MailViewProps> = ({
               }
             }
 
-            const isSelfFrom =
-              userEmail &&
-              alignedMessage.fromEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
-            const fallbackTo = isSelfFrom
-              ? (alignedMessage.to || '').split(',')[0]?.trim() || alignedMessage.fromEmail
-              : alignedMessage.fromEmail;
-            const extractedTo = fallbackTo.match(/<([^>]+)>/)?.[1] || fallbackTo;
-
             // Reuse existing compose/send engine passing explicit threadId & aligned RFC headers
+            // (resolveReplyRecipients inside buildReplyCompose handles SENT/self messages accurately)
             void buildReplyCompose(
               req.mode,
               {
                 ...alignedMessage,
-                fromEmail: extractedTo.trim(),
                 threadId: resolvedThreadId,
               },
               req.bodyText || undefined
