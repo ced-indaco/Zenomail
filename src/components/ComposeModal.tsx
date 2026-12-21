@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  ExternalLink,
   GripHorizontal,
   HardDrive,
   Hourglass,
@@ -168,6 +169,7 @@ export interface ComposeInitialState {
   subject: string;
   quotedHtml?: string;
   initialBodyHtml?: string;
+  preserveBodyHtml?: boolean;
   threadId?: string;
   inReplyTo?: string;
   references?: string;
@@ -188,6 +190,8 @@ interface ComposeModalProps {
   signature: string;
   signaturePlacement?: SignaturePlacement;
   contacts: WorkspaceContact[];
+  inline?: boolean;
+  onPopOut?: (current: ComposeInitialState) => void;
   minimized?: boolean;
   dockIndex?: number;
   openOrderIndex?: number;
@@ -228,6 +232,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   signature,
   signaturePlacement,
   contacts,
+  inline = false,
+  onPopOut,
   minimized,
   dockIndex = 0,
   openOrderIndex = 0,
@@ -848,7 +854,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setGeminiPreview('');
 
     let renderedHtml = '<p><br></p>';
-    if (initial.mode === 'draft' && initial.initialBodyHtml !== undefined) {
+    if (
+      (initial.mode === 'draft' || initial.preserveBodyHtml) &&
+      initial.initialBodyHtml !== undefined
+    ) {
       const sanitizedDraftHtml = initial.initialBodyHtml
         ? sanitizeEmailHtmlWithImages(initial.initialBodyHtml)
         : initial.initialBodyText
@@ -2455,7 +2464,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   // Draggable Header Mouse Handler
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (inExternalWindow || isMobile || isExpanded || isMinimized) return;
+    if (inline || inExternalWindow || isMobile || isExpanded || isMinimized) return;
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
 
@@ -2565,7 +2574,33 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
-  const windowInlineStyle: React.CSSProperties = inExternalWindow
+  const handlePopOutToWindow = () => {
+    if (!onPopOut || !initial) return;
+    closedOrSentRef.current = true;
+    const currentHtml = editorRef.current?.innerHTML ?? '';
+    onPopOut({
+      ...initial,
+      to,
+      cc: cc.trim() || undefined,
+      bcc: bcc.trim() || undefined,
+      subject,
+      initialBodyHtml: currentHtml,
+      preserveBodyHtml: true,
+      initialAttachments: attachments.length > 0 ? [...attachments] : undefined,
+      draftId: activeDraftIdRef.current,
+      initialFollowUpDays: followUpEnabled ? followUpDays : undefined,
+      requestReadReceipt,
+      collabDraftId: collabDraftId || undefined,
+      initialLiveBlockIds: liveBlockIds.length > 0 ? [...liveBlockIds] : undefined,
+    });
+  };
+
+  const effectiveMinimized = inline ? false : isMinimized;
+  const effectiveExpanded = inline ? false : isExpanded;
+
+  const windowInlineStyle: React.CSSProperties | undefined = inline
+    ? undefined
+    : inExternalWindow
     ? {
         width: '100%',
         height: '100%',
@@ -2664,12 +2699,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
-  return (
-    <ExternalMonitorPortal
-      pipWindow={externalPipWindow}
-      title={`${modalTitle}${subject.trim() ? ` · ${subject.trim()}` : ''} — Zeno Mail`}
-      onClosed={() => setExternalPipWindow(null)}
-    >
+  const composerShell = (
       <div
         style={windowInlineStyle}
         onMouseDown={() => onFocus?.()}
@@ -2713,7 +2743,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           dragFilesCounterRef.current = 0;
           const zone = dragHoverZone;
           setDragOverType('none');
-          if (isMinimized) setMinimizedState(false);
+          if (effectiveMinimized) setMinimizedState(false);
           await attachDraggedDriveFile(driveFile, zone === 'secondary');
           return;
         }
@@ -2727,19 +2757,21 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         }
       }}
       className={`${
-        inExternalWindow
+        inline
+          ? 'relative flex min-h-[420px] max-h-[820px] w-full flex-col overflow-hidden rounded-xl border border-[#0F6CBD]/35 bg-white shadow-sm dark:border-[#479EF5]/40 dark:bg-slate-900'
+          : inExternalWindow
           ? 'relative flex h-full w-full flex-col overflow-hidden bg-white dark:bg-slate-900'
           : `fixed flex flex-col overflow-hidden border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900 ${
               isMobile
-                ? isMinimized
+                ? effectiveMinimized
                   ? 'rounded-xl'
                   : 'pt-safe pb-safe rounded-none border-0'
-                : isMinimized
+                : effectiveMinimized
                 ? 'rounded-t-xl border-b-0'
                 : 'rounded-xl'
             }`
-      } ${isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''} ${
-        isMinimized && dragOverType !== 'none'
+      } ${!inline && isDraggingWindow ? 'ring-2 ring-[#0F6CBD]/50 select-none' : ''} ${
+        effectiveMinimized && dragOverType !== 'none'
           ? 'ring-2 ring-[#0F6CBD] dark:ring-[#479EF5]'
           : ''
       }`}
@@ -2811,47 +2843,54 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
       )}
 
-      {/* Draggable Header Bar */}
+      {/* Header Bar (Draggable in pop-up mode, embedded in inline mode) */}
       <div
         onMouseDown={handleHeaderMouseDown}
         onDoubleClick={() => {
-          if (isMinimized) setMinimizedState(false);
+          if (inline) return;
+          if (effectiveMinimized) setMinimizedState(false);
           else setIsExpanded((v) => !v);
         }}
         title={
-          isMinimized
+          inline
+            ? 'Editor completo inline — usa «Apri in pop-up» per spostarlo in una finestra mobile'
+            : effectiveMinimized
             ? 'Clicca per riaprire questa bozza (puoi anche trascinarci file o documenti Drive!)'
             : 'Trascina per spostare liberamente e leggere/cercare le altre email'
         }
         className={`flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-[#0F6CBD] px-3 py-2 text-white dark:border-slate-800 ${
-          !isExpanded && !isMinimized ? 'cursor-move select-none' : 'cursor-pointer select-none'
+          inline
+            ? 'select-none'
+            : !effectiveExpanded && !effectiveMinimized
+            ? 'cursor-move select-none'
+            : 'cursor-pointer select-none'
         }`}
       >
         <div
           onClick={() => {
-            if (isMinimized) {
+            if (!inline && effectiveMinimized) {
               setMinimizedState(false);
               onFocus?.();
             }
           }}
           className="flex min-w-0 flex-1 items-center gap-2"
         >
-          {!isMobile && !isExpanded && !isMinimized && (
+          {!inline && !isMobile && !effectiveExpanded && !effectiveMinimized && (
             <GripHorizontal className="h-4 w-4 shrink-0 text-white/75" />
           )}
           <div className="min-w-0 flex-1">
             <span className="block truncate font-display text-xs font-semibold sm:text-sm">
-              {isMinimized
+              {effectiveMinimized
                 ? subject.trim() || modalTitle
                 : modalTitle}
             </span>
-            {isMinimized && to.trim() && (
+            {effectiveMinimized && to.trim() && (
               <span className="block truncate text-[10px] text-white/80">
                 A: {to.trim()}
               </span>
             )}
           </div>
-          {!isMinimized && (
+          {!effectiveMinimized && (
             <span className="hidden items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white/95 sm:inline-flex">
               {draftStatus === 'saving' ? (
                 <>
@@ -2867,6 +2906,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 'Modifiche in corso...'
               ) : draftStatus === 'error' ? (
                 'Salvataggio bozza in attesa'
+              ) : inline ? (
+                'Editor inline · Salvataggio automatico'
               ) : (
                 'Finestra mobile · Salvataggio automatico'
               )}
@@ -2874,8 +2915,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          {!isMobile && (
+        <div className="flex shrink-0 items-center gap-1">
+          {inline && onPopOut && (
+            <button
+              type="button"
+              onClick={handlePopOutToWindow}
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/30 bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-white/25"
+              title="Sposta testo, destinatari, allegati e bozza corrente nella finestra pop-up"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>Apri in pop-up</span>
+            </button>
+          )}
+          {!inline && !isMobile && (
             <button
               type="button"
               onClick={() => void handleToggleExternalWindow()}
@@ -2893,7 +2945,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <MonitorUp className="h-3.5 w-3.5" />
             </button>
           )}
-          {!inExternalWindow && !isMobile && !isExpanded && !isMinimized && windowPos && (
+          {!inline && !inExternalWindow && !isMobile && !effectiveExpanded && !effectiveMinimized && windowPos && (
             <button
               type="button"
               onClick={resetWindowPosition}
@@ -2903,11 +2955,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           )}
-          {!inExternalWindow && (
+          {!inline && !inExternalWindow && (
             <button
               type="button"
               onClick={() => {
-                if (isMinimized) {
+                if (effectiveMinimized) {
                   setMinimizedState(false);
                   onFocus?.();
                 } else {
@@ -2916,12 +2968,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 }
               }}
               className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
-              title={isMinimized ? 'Ripristina finestra' : 'Riduci al dock in basso'}
+              title={effectiveMinimized ? 'Ripristina finestra' : 'Riduci al dock in basso'}
             >
               <Minus className="h-4 w-4" />
             </button>
           )}
-          {!inExternalWindow && !isMobile && !isMinimized && (
+          {!inline && !inExternalWindow && !isMobile && !effectiveMinimized && (
             <button
               type="button"
               onClick={() => {
@@ -2929,9 +2981,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 setIsExpanded((v) => !v);
               }}
               className="rounded p-1.5 text-white/85 hover:bg-white/15 hover:text-white"
-              title={isExpanded ? 'Torna a finestra mobile' : 'Espandi a schermo intero'}
+              title={effectiveExpanded ? 'Torna a finestra mobile' : 'Espandi a schermo intero'}
             >
-              {isExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              {effectiveExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             </button>
           )}
           <button
@@ -2948,7 +3000,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       {/* Main Content (hidden visually while keeping DOM/editor state intact when minimized!) */}
       <div
         ref={mainContentRef}
-        className={isMinimized ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col overflow-hidden'}
+        className={effectiveMinimized ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col overflow-hidden'}
       >
         {/* Action Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 dark:border-slate-800 dark:bg-slate-950">
@@ -4283,7 +4335,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         </div>
 
         {/* Bottom-right resize handle */}
-        {!inExternalWindow && !isMobile && !isExpanded && (
+        {!inline && !inExternalWindow && !isMobile && !effectiveExpanded && (
           <div
             onMouseDown={handleResizeMouseDown}
             title="Trascina per ridimensionare la finestra"
@@ -4309,6 +4361,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
       />
     </div>
+  );
+
+  if (inline) return composerShell;
+
+  return (
+    <ExternalMonitorPortal
+      pipWindow={externalPipWindow}
+      title={`${modalTitle}${subject.trim() ? ` · ${subject.trim()}` : ''} — Zeno Mail`}
+      onClosed={() => setExternalPipWindow(null)}
+    >
+      {composerShell}
     </ExternalMonitorPortal>
   );
 };
