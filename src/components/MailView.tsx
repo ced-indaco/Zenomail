@@ -5558,6 +5558,17 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const handleEditDraft = async (msg: ParsedMessage) => {
     if (draftActionKey) return;
+    if (
+      inlineComposeTarget?.ownerKey === msg.id &&
+      inlineComposeTarget.initial.mode === 'draft'
+    ) {
+      setExpandedMessages((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
+      scrollInlineComposerIntoView(msg.id);
+      return;
+    }
+
+    setExpandedMessages((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
+    setQuickReplyTarget(null);
     setDraftActionKey(`${msg.id}:edit`);
     try {
       const [draftId, cidMap] = await Promise.all([
@@ -5591,20 +5602,28 @@ export const MailView: React.FC<MailViewProps> = ({
         ? `<p>${escapeHtmlText(msg.textBody).replace(/\n/g, '<br>')}</p>`
         : '<p><br></p>';
 
-      onOpenCompose({
-        mode: 'draft',
-        draftId: draftId || undefined,
-        to: msg.to || '',
-        cc: msg.cc || '',
-        bcc: msg.bcc || '',
-        subject: msg.subject === '(Nessun oggetto)' ? '' : msg.subject,
-        initialBodyHtml: bodyHtml,
-        initialBodyText: msg.textBody || '',
+      const nonce = ++inlineComposeNonceRef.current;
+      setInlineComposeTarget({
+        ownerKey: msg.id,
         threadId: msg.threadId,
-        inReplyTo: msg.messageIdHeader,
-        references: msg.referencesHeader,
-        initialAttachments,
+        nonce,
+        initial: {
+          mode: 'draft',
+          draftId: draftId || undefined,
+          to: msg.to || '',
+          cc: msg.cc || '',
+          bcc: msg.bcc || '',
+          subject: msg.subject === '(Nessun oggetto)' ? '' : msg.subject,
+          initialBodyHtml: bodyHtml,
+          preserveBodyHtml: true,
+          initialBodyText: msg.textBody || '',
+          threadId: msg.threadId,
+          inReplyTo: msg.messageIdHeader,
+          references: msg.referencesHeader,
+          initialAttachments,
+        },
       });
+      scrollInlineComposerIntoView(msg.id);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
       else onNotify('Impossibile aprire la bozza per la modifica.', 'error');
@@ -6467,8 +6486,13 @@ export const MailView: React.FC<MailViewProps> = ({
                     type="button"
                     disabled={draftActionKey !== null}
                     onClick={() => void handleEditDraft(headerDraftMsg)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
-                    title="Modifica questa bozza"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                      inlineComposeTarget?.ownerKey === headerDraftMsg.id &&
+                      inlineComposeTarget.initial.mode === 'draft'
+                        ? 'border-[#0F6CBD] bg-sky-100 text-[#094a84] ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-sky-900/60 dark:text-white'
+                        : 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                    }`}
+                    title="Modifica questa bozza direttamente in questa finestra"
                   >
                     {draftActionKey === `${headerDraftMsg.id}:edit` ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -7403,7 +7427,13 @@ export const MailView: React.FC<MailViewProps> = ({
                               type="button"
                               disabled={draftActionKey !== null}
                               onClick={() => void handleEditDraft(msg)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F6CBD] bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]"
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                inlineComposeTarget?.ownerKey === msg.id &&
+                                inlineComposeTarget.initial.mode === 'draft'
+                                  ? 'border-[#0F6CBD] bg-sky-100 text-[#094a84] ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-sky-900/60 dark:text-white'
+                                  : 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                              }`}
+                              title="Modifica questa bozza direttamente in questa finestra"
                             >
                               {draftActionKey === `${msg.id}:edit` ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

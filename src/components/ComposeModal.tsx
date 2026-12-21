@@ -1021,6 +1021,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setCollabSyncState('saving');
     collabSaveTimerRef.current = window.setTimeout(() => {
       collabSaveTimerRef.current = null;
+      if (closedOrSentRef.current) return;
       const latestHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
       const latestKey = JSON.stringify([to, cc, bcc, subject, latestHtml, liveBlockIds]);
       if (latestKey === collabLastSyncedKeyRef.current) {
@@ -2576,6 +2577,14 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const handlePopOutToWindow = () => {
     if (!onPopOut || !initial) return;
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (collabSaveTimerRef.current) {
+      window.clearTimeout(collabSaveTimerRef.current);
+      collabSaveTimerRef.current = null;
+    }
     closedOrSentRef.current = true;
     const currentHtml = editorRef.current?.innerHTML ?? '';
     onPopOut({
@@ -2587,10 +2596,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       initialBodyHtml: currentHtml,
       preserveBodyHtml: true,
       initialAttachments: attachments.length > 0 ? [...attachments] : undefined,
-      draftId: activeDraftIdRef.current,
+      draftId: activeDraftIdRef.current || initial.draftId,
       initialFollowUpDays: followUpEnabled ? followUpDays : undefined,
       requestReadReceipt,
-      collabDraftId: collabDraftId || undefined,
+      collabDraftId: collabDraftId || initial.collabDraftId || undefined,
       initialLiveBlockIds: liveBlockIds.length > 0 ? [...liveBlockIds] : undefined,
     });
   };
