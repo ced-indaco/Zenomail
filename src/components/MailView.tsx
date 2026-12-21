@@ -79,6 +79,7 @@ import {
   Users,
   Video,
   Workflow,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -708,6 +709,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const inlineComposeTargetRef = useRef<typeof inlineComposeTarget>(null);
   inlineComposeTargetRef.current = inlineComposeTarget;
   const inlineComposeNonceRef = useRef(0);
+  const [readerToolsOpen, setReaderToolsOpen] = useState(false);
   const [isDroppingLocalEmailFile, setIsDroppingLocalEmailFile] = useState(false);
   const localEmailDropCounterRef = useRef(0);
   const lastHandledLocalEmailNonceRef = useRef<number | null>(null);
@@ -2618,6 +2620,9 @@ export const MailView: React.FC<MailViewProps> = ({
     if (inlineComposeTargetRef.current?.threadId !== summary.id) {
       setInlineComposeTarget(null);
     }
+    if (selectedThreadIdRef.current !== summary.id) {
+      setReaderToolsOpen(false);
+    }
     setSelectedThreadId(summary.id);
     selectedThreadIdRef.current = summary.id;
     setThreadSummary(null);
@@ -2683,6 +2688,7 @@ export const MailView: React.FC<MailViewProps> = ({
     setInlinePreviewState(null);
     setQuickReplyTarget(null);
     setInlineComposeTarget(null);
+    setReaderToolsOpen(false);
   }, []);
 
   const closeDetachedPopup = useCallback(() => {
@@ -2703,6 +2709,7 @@ export const MailView: React.FC<MailViewProps> = ({
     setInlinePreviewState(null);
     setQuickReplyTarget(null);
     setInlineComposeTarget(null);
+    setReaderToolsOpen(false);
     window.requestAnimationFrame(() => resetHorizontalScrollLeak());
   }, [resetHorizontalScrollLeak]);
 
@@ -6474,51 +6481,74 @@ export const MailView: React.FC<MailViewProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {mode === 'pane' && (
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {headerDraftMsg && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={draftActionKey !== null}
+                      onClick={() => handleSendDraftNow(headerDraftMsg)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
+                      title="Invia questa bozza ora"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Invia
+                    </button>
+                    <button
+                      type="button"
+                      disabled={draftActionKey !== null}
+                      onClick={() => void handleEditDraft(headerDraftMsg)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                        inlineComposeTarget?.ownerKey === headerDraftMsg.id &&
+                        inlineComposeTarget.initial.mode === 'draft'
+                          ? 'border-[#0F6CBD] bg-sky-100 text-[#094a84] ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-sky-900/60 dark:text-white'
+                          : 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      }`}
+                      title="Modifica questa bozza direttamente in questa finestra"
+                    >
+                      {draftActionKey === `${headerDraftMsg.id}:edit` ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <PenSquare className="h-3.5 w-3.5" />
+                      )}
+                      Modifica
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
-                  onClick={() => void handleOpenThreadInPopup(thread)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  title="Apri questa email in un popup separato e spostabile"
+                  onClick={() => setReaderToolsOpen((open) => !open)}
+                  aria-expanded={readerToolsOpen}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    readerToolsOpen
+                      ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  }`}
+                  title={readerToolsOpen ? 'Nascondi gli strumenti' : 'Mostra gli strumenti'}
                 >
-                  <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                  Popup
-                </button>
-              )}
-              {headerDraftMsg && (
-                <>
-                  <button
-                    type="button"
-                    disabled={draftActionKey !== null}
-                    onClick={() => handleSendDraftNow(headerDraftMsg)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
-                    title="Invia questa bozza ora"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    Invia
-                  </button>
-                  <button
-                    type="button"
-                    disabled={draftActionKey !== null}
-                    onClick={() => void handleEditDraft(headerDraftMsg)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                      inlineComposeTarget?.ownerKey === headerDraftMsg.id &&
-                      inlineComposeTarget.initial.mode === 'draft'
-                        ? 'border-[#0F6CBD] bg-sky-100 text-[#094a84] ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-sky-900/60 dark:text-white'
-                        : 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  <Wrench className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span>{readerToolsOpen ? 'Nascondi tools' : 'Mostra tools'}</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${
+                      readerToolsOpen ? 'rotate-180' : ''
                     }`}
-                    title="Modifica questa bozza direttamente in questa finestra"
-                  >
-                    {draftActionKey === `${headerDraftMsg.id}:edit` ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <PenSquare className="h-3.5 w-3.5" />
-                    )}
-                    Modifica
-                  </button>
-                </>
-              )}
+                  />
+                </button>
+              </div>
+              {readerToolsOpen && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {mode === 'pane' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenThreadInPopup(thread)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      title="Apri questa email in un popup separato e spostabile"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Popup
+                    </button>
+                  )}
               <button
                 type="button"
                 data-zeno-gemini-btn="1"
@@ -6849,6 +6879,8 @@ export const MailView: React.FC<MailViewProps> = ({
                 <MessageCircle className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                 WhatsApp
               </button>
+                </div>
+              )}
             </div>
           </div>
 
