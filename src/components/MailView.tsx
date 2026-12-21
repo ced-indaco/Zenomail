@@ -171,6 +171,8 @@ import {
   MailViewMode,
   PaneWidths,
   ReadingPaneLayout,
+  shouldIncludeSignature,
+  type SignaturePlacement,
 } from '../lib/userPreferences';
 import {
   createDriveFolder,
@@ -293,6 +295,7 @@ interface MailViewProps {
   userEmail: string;
   userName?: string;
   signature?: string;
+  signaturePlacement?: SignaturePlacement;
   selfPhotoUrl?: string | null;
   contacts: WorkspaceContact[];
   searchQuery: string;
@@ -541,6 +544,7 @@ export const MailView: React.FC<MailViewProps> = ({
   userEmail,
   userName = '',
   signature = '',
+  signaturePlacement,
   selfPhotoUrl,
   contacts,
   searchQuery,
@@ -4987,7 +4991,9 @@ export const MailView: React.FC<MailViewProps> = ({
             .join('')
         : '<p><br></p>';
       const sigHtml =
-        signature && signature.trim()
+        shouldIncludeSignature(signaturePlacement, quickReplyTarget.mode) &&
+        signature &&
+        signature.trim()
           ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
               /<[a-z][\s\S]*>/i.test(signature)
                 ? signature
@@ -5142,7 +5148,9 @@ export const MailView: React.FC<MailViewProps> = ({
         .map((p) => `<p>${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
         .join('');
       const sigHtml =
-        signature && signature.trim()
+        shouldIncludeSignature(signaturePlacement, req.mode) &&
+        signature &&
+        signature.trim()
           ? `<br><div style="color:#475569;font-size:13px;border-top:1px solid #e2e8f0;padding-top:8px;">${
               /<[a-z][\s\S]*>/i.test(signature)
                 ? signature

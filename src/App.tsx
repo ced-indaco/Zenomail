@@ -3510,6 +3510,7 @@ export default function App() {
               userEmail={userEmail}
               userName={userName}
               signature={preferences.signature}
+              signaturePlacement={preferences.signaturePlacement}
               selfPhotoUrl={user?.photoURL || null}
               contacts={contacts}
               searchQuery={searchQuery}
@@ -4043,6 +4044,7 @@ export default function App() {
               userEmail={userEmail}
               userName={userName}
               signature={preferences.signature}
+              signaturePlacement={preferences.signaturePlacement}
               contacts={contacts}
               minimized={session.isMinimized}
               dockIndex={Math.max(0, dockIdx)}

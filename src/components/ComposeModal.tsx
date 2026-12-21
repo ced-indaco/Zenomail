@@ -43,6 +43,7 @@ import {
 } from '../lib/gmailApi';
 import { sanitizeEmailHtmlWithImages } from '../lib/emailImages';
 import { addScheduledSend } from '../lib/scheduledSend';
+import { shouldIncludeSignature, type SignaturePlacement } from '../lib/userPreferences';
 import {
   detectForgottenAttachment,
   getFollowUpPresets,
@@ -185,6 +186,7 @@ interface ComposeModalProps {
   userEmail?: string;
   userName?: string;
   signature: string;
+  signaturePlacement?: SignaturePlacement;
   contacts: WorkspaceContact[];
   minimized?: boolean;
   dockIndex?: number;
@@ -224,6 +226,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   userEmail,
   userName = '',
   signature,
+  signaturePlacement,
   contacts,
   minimized,
   dockIndex = 0,
@@ -858,6 +861,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         : '<p><br></p>';
 
       const sigHtml = (() => {
+        if (!shouldIncludeSignature(signaturePlacement, initial.mode)) return '';
         if (!signature || !signature.trim()) return '';
         const hasHtmlTags = /<[a-z][\s\S]*>/i.test(signature);
         const rawSig = hasHtmlTags
@@ -915,7 +919,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     initialSnapshotRef.current = snap;
     lastSavedSnapshotRef.current = snap;
     setBodyVersion(0);
-  }, [open, initial, signature, clampWindowRect, windowSize.w, windowSize.h]);
+  }, [open, initial, signature, signaturePlacement, clampWindowRect, windowSize.w, windowSize.h]);
 
   // Expire idle remote collaborator cursors periodically while a shared draft is open
   useEffect(() => {

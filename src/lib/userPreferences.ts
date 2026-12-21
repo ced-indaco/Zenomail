@@ -48,6 +48,29 @@ export interface PaneWidths {
   chatSidebarWidthPx: number;
 }
 
+export interface SignaturePlacement {
+  newEmails: boolean;
+  replies: boolean;
+  forwards: boolean;
+}
+
+export const DEFAULT_SIGNATURE_PLACEMENT: SignaturePlacement = {
+  newEmails: true,
+  replies: true,
+  forwards: true,
+};
+
+export function shouldIncludeSignature(
+  placement: SignaturePlacement | undefined,
+  mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft'
+): boolean {
+  const effective = placement ?? DEFAULT_SIGNATURE_PLACEMENT;
+  if (mode === 'new') return effective.newEmails !== false;
+  if (mode === 'reply' || mode === 'replyAll') return effective.replies !== false;
+  if (mode === 'forward') return effective.forwards !== false;
+  return false;
+}
+
 export interface UserPreferences {
   themeId: ThemeId;
   fontId: FontId;
@@ -62,6 +85,7 @@ export interface UserPreferences {
   mailFoldersCollapsed: boolean;
   autoMarkReadDelaySec: number; // default 5; -1 disables auto mark read
   signature: string; // rich HTML or legacy plain text
+  signaturePlacement: SignaturePlacement;
   pinnedGroupEmails: string[];
   portalLinks?: PortalLinkItem[];
   sessionTimeoutMinutes: number; // 30..150 (default 60)
@@ -131,6 +155,7 @@ export function getDefaultPreferences(): UserPreferences {
     mailFoldersCollapsed: false,
     autoMarkReadDelaySec: 5,
     signature: legacySig,
+    signaturePlacement: { ...DEFAULT_SIGNATURE_PLACEMENT },
     pinnedGroupEmails: [],
     sessionTimeoutMinutes: 60,
     oooAbsenceType: 'ferie',
@@ -303,6 +328,11 @@ function normalizePreferences(raw: Partial<UserPreferences> | null | undefined):
         ? raw.autoMarkReadDelaySec
         : 5,
     signature: typeof raw.signature === 'string' ? raw.signature : base.signature,
+    signaturePlacement: {
+      newEmails: raw.signaturePlacement?.newEmails !== false,
+      replies: raw.signaturePlacement?.replies !== false,
+      forwards: raw.signaturePlacement?.forwards !== false,
+    },
     pinnedGroupEmails: Array.isArray(raw.pinnedGroupEmails)
       ? raw.pinnedGroupEmails.filter((e): e is string => typeof e === 'string' && e.includes('@'))
       : [],

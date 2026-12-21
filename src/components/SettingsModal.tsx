@@ -80,6 +80,7 @@ import {
 } from '../lib/themes';
 import {
   DEFAULT_PANE_WIDTHS,
+  DEFAULT_SIGNATURE_PLACEMENT,
   PaneWidths,
   UserPreferences,
 } from '../lib/userPreferences';
@@ -1956,6 +1957,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 data-email-paper="1"
                 className="zeno-scroll min-h-[120px] max-h-[240px] overflow-y-auto bg-white p-3 text-sm text-slate-900 focus:outline-none"
               />
+            </div>
+
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-700 dark:bg-slate-900/60">
+              <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Inserisci automaticamente la firma in:
+              </p>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-5">
+                {(
+                  [
+                    {
+                      key: 'newEmails' as const,
+                      label: 'Email nuove',
+                      hint: 'Composizione di un nuovo messaggio',
+                    },
+                    {
+                      key: 'replies' as const,
+                      label: 'Risposte / Rispondi a tutti',
+                      hint: 'Include risposte inline (MailView e People View)',
+                    },
+                    {
+                      key: 'forwards' as const,
+                      label: 'Email inoltrate',
+                      hint: 'Include inoltri inline e compositore completo',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const placement = preferences.signaturePlacement ?? DEFAULT_SIGNATURE_PLACEMENT;
+                  const checked = placement[item.key] !== false;
+                  return (
+                    <label
+                      key={item.key}
+                      className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-200"
+                      title={item.hint}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          onUpdatePreferences({
+                            signaturePlacement: {
+                              ...DEFAULT_SIGNATURE_PLACEMENT,
+                              ...placement,
+                              [item.key]: e.target.checked,
+                            },
+                          })
+                        }
+                        className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="mt-2 flex justify-end">
