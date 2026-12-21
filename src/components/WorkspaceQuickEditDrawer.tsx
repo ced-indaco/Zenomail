@@ -15,6 +15,7 @@ import {
   buildWorkspaceEmbedUrl,
   buildWorkspaceExternalUrl,
   isMicrosoftEdgeBrowser,
+  shouldAvoidGoogleIframeEmbed,
   WORKSPACE_EMBED_META,
   type WorkspaceDocLink,
   type WorkspaceEmbedKind,
@@ -27,9 +28,14 @@ import {
 
 interface WorkspaceQuickEditDrawerProps {
   token: string;
+  userEmail?: string;
   link: WorkspaceDocLink | null;
   onClose: () => void;
   onAuthExpired?: () => void;
+  onReauthAccount?: (
+    targetEmail?: string,
+    options?: { promptConsent?: boolean }
+  ) => Promise<void> | void;
   onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -43,33 +49,60 @@ function renderKindIcon(kind: WorkspaceEmbedKind, className: string) {
 
 export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> = ({
   token,
+  userEmail = '',
   link,
   onClose,
   onAuthExpired,
+  onReauthAccount,
   onNotify,
 }) => {
   const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
+  const avoidIframeEmbed = useMemo(() => shouldAvoidGoogleIframeEmbed(), []);
   const [embedMode, setEmbedMode] = useState<'native' | 'compact' | 'full'>(() =>
-    isMicrosoftEdgeBrowser() ? 'native' : 'compact'
+    shouldAvoidGoogleIframeEmbed() ? 'native' : 'compact'
   );
   const [expanded, setExpanded] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoading, setIframeLoading] = useState(true);
   const [resolvedTitle, setResolvedTitle] = useState<string>('');
-  const [localBanner, setLocalBanner] = useState<{ msg: string; type: 'success' | 'error' } | null>(
-    null
-  );
+  const [reauthing, setReauthing] = useState(false);
+  const [localBanner, setLocalBanner] = useState<{
+    msg: string;
+    type: 'success' | 'error';
+    showReauth?: boolean;
+  } | null>(null);
+
+  const handleTargetedReauth = useCallback(async () => {
+    if (!onReauthAccount) {
+      onAuthExpired?.();
+      return;
+    }
+    setReauthing(true);
+    try {
+      await onReauthAccount(userEmail || undefined, { promptConsent: true });
+      setLocalBanner(null);
+      setReloadNonce((n) => n + 1);
+    } finally {
+      setReauthing(false);
+    }
+  }, [onReauthAccount, onAuthExpired, userEmail]);
 
   const handleAuthExpired = useCallback(() => {
-    if (onAuthExpired) {
+    if (onReauthAccount) {
+      setLocalBanner({
+        msg: `Sessione scaduta o permessi mancanti per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`,
+        type: 'error',
+        showReauth: true,
+      });
+    } else if (onAuthExpired) {
       onAuthExpired();
     } else {
       setLocalBanner({
-        msg: 'Sessione Google scaduta: esci e riaccedi con Google per continuare.',
+        msg: `Sessione Google scaduta per ${userEmail || 'questo account'}: riautentica l’account per continuare.`,
         type: 'error',
       });
     }
-  }, [onAuthExpired]);
+  }, [onReauthAccount, onAuthExpired, userEmail]);
 
   const handleNotify = useCallback(
     (msg: string, type: 'success' | 'error' = 'success') => {
@@ -123,9 +156,11 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
 
   const meta = WORKSPACE_EMBED_META[link.kind];
   const displayTitle = resolvedTitle || link.label || meta.name;
-  const externalUrl = buildWorkspaceExternalUrl(link);
+  const externalUrl = buildWorkspaceExternalUrl(link, userEmail);
   const iframeSrc =
-    embedMode === 'native' ? 'about:blank' : buildWorkspaceEmbedUrl(link, embedMode);
+    embedMode === 'native'
+      ? 'about:blank'
+      : buildWorkspaceEmbedUrl(link, embedMode, userEmail);
 
   return (
     <div
@@ -260,20 +295,33 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
 
         {localBanner && (
           <div
-            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3.5 py-2 text-xs ${
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-xs ${
               localBanner.type === 'error'
                 ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200'
                 : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200'
             }`}
           >
             <span>{localBanner.msg}</span>
-            <button
-              type="button"
-              onClick={() => setLocalBanner(null)}
-              className="rounded p-0.5 hover:bg-black/5"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              {localBanner.showReauth && onReauthAccount && (
+                <button
+                  type="button"
+                  disabled={reauthing}
+                  onClick={() => void handleTargetedReauth()}
+                  className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${reauthing ? 'animate-spin' : ''}`} />
+                  {reauthing ? 'Riautenticazione…' : `Riautentica ${userEmail || 'account'}`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setLocalBanner(null)}
+                className="rounded p-0.5 hover:bg-black/5"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -342,7 +390,7 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
                 </div>
               )}
               <iframe
-                key={`${link.key}-${embedMode}-${reloadNonce}`}
+                key={`${link.key}-${userEmail}-${embedMode}-${reloadNonce}`}
                 src={iframeSrc}
                 title={displayTitle}
                 onLoad={() => setIframeLoading(false)}
@@ -357,8 +405,10 @@ export const WorkspaceQuickEditDrawer: React.FC<WorkspaceQuickEditDrawerProps> =
         <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3.5 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
           <span className="truncate">
             {embedMode === 'native'
-              ? 'Editor Zeno attivo — se preferisci tutte le funzioni Google usa «Apri in Google».'
-              : 'Se l’iframe Google mostra errore 400 (tipico su Edge), seleziona «Editor Zeno» o «Apri in Google».'}
+              ? avoidIframeEmbed
+                ? `Editor Zeno attivo${userEmail ? ` (${userEmail})` : ''} per evitare blocchi cookie/sessione; usa «Apri in Google» per tutte le funzioni.`
+                : `Editor Zeno attivo${userEmail ? ` (${userEmail})` : ''} — se preferisci tutte le funzioni Google usa «Apri in Google».`
+              : `Account: ${userEmail || 'attivo'} — in caso di blocco cookie/sessione o errore 400 usa «Editor Zeno» o «Apri in Google».`}
           </span>
           <span className="shrink-0 font-mono text-[10px] opacity-75">ESC per chiudere</span>
         </div>

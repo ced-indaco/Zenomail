@@ -104,6 +104,10 @@ interface LifecycleViewProps {
   onGoToMail: () => void;
   onComposeReply: (initial: ComposeInitialState) => void;
   onAuthExpired: () => void;
+  onReauthAccount?: (
+    targetEmail?: string,
+    options?: { promptConsent?: boolean }
+  ) => Promise<void> | void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -195,6 +199,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   onGoToMail,
   onComposeReply,
   onAuthExpired,
+  onReauthAccount,
   onNotify,
 }) => {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('all');
@@ -2915,8 +2920,11 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
       {/* In-Place Workspace Quick Edit Drawer for Project Docs/Sheets/Slides */}
       <WorkspaceQuickEditDrawer
         token={token}
+        userEmail={userEmail}
         link={quickEditDoc}
         onClose={() => setQuickEditDoc(null)}
+        onAuthExpired={onAuthExpired}
+        onReauthAccount={onReauthAccount}
         onNotify={onNotify}
       />
 

@@ -2101,6 +2101,44 @@ export default function App() {
     }
   }, [user?.email, notify]);
 
+  const handleReauthAccount = useCallback(
+    async (targetEmail?: string, options?: { promptConsent?: boolean }) => {
+      const emailHint = (targetEmail || userEmailRef.current || '').trim() || undefined;
+      setRefreshingSession(true);
+      try {
+        const result = await refreshAccessToken(emailHint, {
+          promptConsent: options?.promptConsent ?? true,
+        });
+        if (result) {
+          lastActivityAtRef.current = Date.now();
+          setUser(result.user);
+          setToken(result.accessToken);
+          setSessionRefreshNeeded(false);
+          setSavedAccounts(loadSavedAccounts());
+          setRefreshTrigger((n) => n + 1);
+          notify(
+            `Account ${result.user.email || emailHint || ''} riautenticato senza rimuovere gli altri account salvati.`,
+            'success'
+          );
+        }
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          return;
+        }
+        notify(
+          err instanceof Error
+            ? err.message
+            : 'Impossibile riautenticare questo account. Riprova.',
+          'error'
+        );
+      } finally {
+        setRefreshingSession(false);
+      }
+    },
+    [notify]
+  );
+
   const handleReauthorizeChat = useCallback(async () => {
     try {
       const result = await refreshAccessToken(userEmailRef.current || undefined, {
@@ -3563,6 +3601,7 @@ export default function App() {
               }}
               onActiveThreadContextChange={setActiveMailContext}
               onAuthExpired={handleAuthExpired}
+              onReauthAccount={handleReauthAccount}
               onNotify={notify}
               refreshTrigger={refreshTrigger}
               autoMailSyncTick={autoMailSyncTick}
@@ -3737,6 +3776,7 @@ export default function App() {
               contacts={contacts}
               searchQuery={searchQuery}
               onAuthExpired={handleAuthExpired}
+              onReauthAccount={handleReauthAccount}
               onNotify={notify}
               refreshTrigger={refreshTrigger}
             />
@@ -3746,9 +3786,11 @@ export default function App() {
             <DocsView
               key={userEmail || 'anon'}
               token={token}
+              userEmail={userEmail}
               contacts={contacts}
               searchQuery={searchQuery}
               onAuthExpired={handleAuthExpired}
+              onReauthAccount={handleReauthAccount}
               onNotify={notify}
               refreshTrigger={refreshTrigger}
             />
@@ -3818,6 +3860,7 @@ export default function App() {
               onGoToMail={() => setActiveModule('mail')}
               onComposeReply={(initial) => handleOpenCompose(initial)}
               onAuthExpired={handleAuthExpired}
+              onReauthAccount={handleReauthAccount}
               onNotify={notify}
             />
           )}

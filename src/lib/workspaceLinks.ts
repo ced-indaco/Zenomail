@@ -113,9 +113,39 @@ export function isMicrosoftEdgeBrowser(): boolean {
   return /\bEdg(?:A|iOS)?\//i.test(navigator.userAgent || '');
 }
 
+export function shouldAvoidGoogleIframeEmbed(): boolean {
+  if (isMicrosoftEdgeBrowser()) return true;
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.self !== window.top) return true;
+  } catch {
+    // Cross-origin frame access error indicates we are embedded in an iframe
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isFirefox = /\bFirefox\//i.test(ua);
+  const isSafariOnly =
+    /\bSafari\//i.test(ua) && !/\b(?:Chrome|Chromium|CriOS|Edg|OPR)\//i.test(ua);
+  return isFirefox || isSafariOnly;
+}
+
+export function appendAuthUserParam(rawUrl: string, authUserEmail?: string): string {
+  const cleanEmail = (authUserEmail || '').trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return rawUrl;
+    parsed.searchParams.set('authuser', cleanEmail);
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function buildWorkspaceEmbedUrl(
   link: WorkspaceDocLink,
-  mode: 'compact' | 'full' | 'preview' = 'compact'
+  mode: 'compact' | 'full' | 'preview' = 'compact',
+  authUserEmail?: string
 ): string {
   if (!FILE_ID_RE.test(link.fileId)) return 'about:blank';
   const gidSuffix =
@@ -123,16 +153,25 @@ export function buildWorkspaceEmbedUrl(
       ? `#gid=${encodeURIComponent(link.gid)}`
       : '';
   if (mode === 'preview') {
-    return `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/preview${gidSuffix}`;
+    return appendAuthUserParam(
+      `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/preview${gidSuffix}`,
+      authUserEmail
+    );
   }
   const base = `https://docs.google.com/${link.kind}/d/${encodeURIComponent(link.fileId)}/edit`;
   const query = mode === 'compact' ? '?embedded=true&rm=minimal' : '?embedded=true';
-  return `${base}${query}${gidSuffix}`;
+  return appendAuthUserParam(`${base}${query}${gidSuffix}`, authUserEmail);
 }
 
-export function buildWorkspaceExternalUrl(link: WorkspaceDocLink): string {
-  if (!FILE_ID_RE.test(link.fileId)) return 'https://docs.google.com';
-  return buildWorkspaceExternalUrlParts(link.kind, link.fileId, link.gid);
+export function buildWorkspaceExternalUrl(
+  link: WorkspaceDocLink,
+  authUserEmail?: string
+): string {
+  if (!FILE_ID_RE.test(link.fileId)) return appendAuthUserParam('https://docs.google.com', authUserEmail);
+  return appendAuthUserParam(
+    buildWorkspaceExternalUrlParts(link.kind, link.fileId, link.gid),
+    authUserEmail
+  );
 }
 
 export function extractWorkspaceDocLinksFromMessage(

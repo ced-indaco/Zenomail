@@ -20,7 +20,11 @@ import {
   listGoogleSpreadsheets,
   WorkspaceContact,
 } from '../lib/workspaceApis';
-import { isMicrosoftEdgeBrowser } from '../lib/workspaceLinks';
+import {
+  appendAuthUserParam,
+  isMicrosoftEdgeBrowser,
+  shouldAvoidGoogleIframeEmbed,
+} from '../lib/workspaceLinks';
 import { DriveShareModal } from './DriveShareModal';
 import { MailMergeModal } from './MailMergeModal';
 import { NativeSheetEditor } from './WorkspaceNativeEditors';
@@ -32,6 +36,10 @@ interface SheetsViewProps {
   contacts?: WorkspaceContact[];
   searchQuery: string;
   onAuthExpired: () => void;
+  onReauthAccount?: (
+    targetEmail?: string,
+    options?: { promptConsent?: boolean }
+  ) => Promise<void> | void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
 }
@@ -43,6 +51,7 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
   contacts = [],
   searchQuery,
   onAuthExpired,
+  onReauthAccount,
   onNotify,
   refreshTrigger,
 }) => {
@@ -52,11 +61,12 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
+  const avoidIframeEmbed = useMemo(() => shouldAvoidGoogleIframeEmbed(), []);
   const [localSearch, setLocalSearch] = useState('');
   const [selectedSheet, setSelectedSheet] = useState<GoogleSpreadsheetSummary | null>(null);
   const [sheetTabNames, setSheetTabNames] = useState<string[]>([]);
   const [iframeMode, setIframeMode] = useState<'native' | 'full' | 'compact'>(() =>
-    isMicrosoftEdgeBrowser() ? 'native' : 'full'
+    shouldAvoidGoogleIframeEmbed() ? 'native' : 'full'
   );
   const [iframeTick, setIframeTick] = useState(0);
 
@@ -64,10 +74,44 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
   const [newSheetTitle, setNewSheetTitle] = useState('');
   const [creating, setCreating] = useState(false);
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
+  const [reauthNotice, setReauthNotice] = useState<{
+    message: string;
+    promptConsent: boolean;
+  } | null>(null);
+  const [reauthing, setReauthing] = useState(false);
 
   // Sharing & Mail Merge modal state
   const [shareOpen, setShareOpen] = useState(false);
   const [mailMergeOpen, setMailMergeOpen] = useState(false);
+
+  const handleTargetedReauth = useCallback(
+    async (promptConsent = true) => {
+      if (!onReauthAccount) {
+        onAuthExpired();
+        return;
+      }
+      setReauthing(true);
+      try {
+        await onReauthAccount(userEmail || undefined, { promptConsent });
+        setReauthNotice(null);
+        setScopeNotice(null);
+      } finally {
+        setReauthing(false);
+      }
+    },
+    [onReauthAccount, onAuthExpired, userEmail]
+  );
+
+  const handleSheetsAuthExpired = useCallback(() => {
+    if (onReauthAccount) {
+      setReauthNotice({
+        message: `Sessione scaduta o permessi mancanti per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`,
+        promptConsent: false,
+      });
+      return;
+    }
+    onAuthExpired();
+  }, [onReauthAccount, onAuthExpired, userEmail]);
 
   const combinedQuery = (localSearch || searchQuery).trim();
 
@@ -88,11 +132,18 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
         }
         setNextPageToken(res.nextPageToken);
         setScopeNotice(null);
+        setReauthNotice(null);
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
-          onAuthExpired();
+          handleSheetsAuthExpired();
         } else {
           const msg = err instanceof Error ? err.message : 'Impossibile caricare i fogli Google.';
+          if (msg.toLowerCase().includes('insufficient') || msg.includes('403')) {
+            setReauthNotice({
+              message: `Permessi Google Fogli insufficienti per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`,
+              promptConsent: true,
+            });
+          }
           onNotify(msg, 'error');
         }
       } finally {
@@ -100,7 +151,7 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
         setLoadingMore(false);
       }
     },
-    [token, combinedQuery, onAuthExpired, onNotify, selectedSheet]
+    [token, combinedQuery, handleSheetsAuthExpired, userEmail, onNotify, selectedSheet]
   );
 
   useEffect(() => {
@@ -141,13 +192,17 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
       onNotify(`Foglio "${created.name}" creato su Google Sheets.`, 'success');
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
+        handleSheetsAuthExpired();
       } else {
         const msg = err instanceof Error ? err.message : 'Errore creazione foglio Google.';
         if (msg.toLowerCase().includes('insufficient') || msg.includes('403')) {
           setScopeNotice(
-            'Permesso Google Sheets non ancora concesso: esci e riaccedi con Google per creare e modificare fogli di lavoro.'
+            `Permesso Google Sheets non ancora concesso per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`
           );
+          setReauthNotice({
+            message: `Permesso Google Sheets non ancora concesso per ${userEmail || 'questo account'}.`,
+            promptConsent: true,
+          });
         }
         onNotify(msg, 'error');
       }
@@ -162,12 +217,15 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
       iframeMode === 'compact'
         ? '?embedded=true&rm=minimal'
         : '?embedded=true';
-    return `${base}${params}`;
+    return appendAuthUserParam(`${base}${params}`, userEmail);
   };
 
   const directGoogleUrl = selectedSheet
-    ? `https://docs.google.com/spreadsheets/d/${encodeURIComponent(selectedSheet.id)}/edit`
-    : 'https://sheets.google.com';
+    ? appendAuthUserParam(
+        `https://docs.google.com/spreadsheets/d/${encodeURIComponent(selectedSheet.id)}/edit`,
+        userEmail
+      )
+    : appendAuthUserParam('https://sheets.google.com', userEmail);
 
   const handleOpenShare = () => {
     if (!selectedSheet) return;
@@ -277,9 +335,13 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
               <a
                 href={directGoogleUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                title="Apri lo stesso foglio in una scheda dedicata di Google Sheets"
+                title={
+                  userEmail
+                    ? `Apri in una nuova scheda con l’account ${userEmail}`
+                    : 'Apri lo stesso foglio in una scheda dedicata di Google Sheets'
+                }
               >
                 <ExternalLink className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                 Apri su Google
@@ -289,9 +351,20 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
         </div>
       </div>
 
-      {scopeNotice && (
-        <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
-          {scopeNotice}
+      {(reauthNotice || scopeNotice) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+          <span>{reauthNotice?.message || scopeNotice}</span>
+          <button
+            type="button"
+            disabled={reauthing}
+            onClick={() => void handleTargetedReauth(reauthNotice?.promptConsent ?? true)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3 w-3 ${reauthing ? 'animate-spin' : ''}`} />
+            {reauthing
+              ? 'Riautenticazione…'
+              : `Riautentica ${userEmail || 'account'}`}
+          </button>
         </div>
       )}
 
@@ -466,19 +539,20 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
               refreshNonce={iframeTick}
               isEdgeNotice={isEdge}
               onSwitchToGoogleIframe={() => setIframeMode('full')}
-              onAuthExpired={onAuthExpired}
+              onAuthExpired={handleSheetsAuthExpired}
               onNotify={onNotify}
             />
           ) : (
             <>
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
                 <span>
-                  Editor ufficiale Google Sheets attivo — il salvataggio è automatico su Google Drive.
+                  Editor Google Sheets{userEmail ? ` (${userEmail})` : ''} —{' '}
+                  {avoidIframeEmbed
+                    ? 'embed disattivato di default in questo browser/contesto per blocchi cookie/sessione.'
+                    : 'il salvataggio è automatico su Google Drive.'}
                 </span>
-                <span className="flex items-center gap-2">
-                  <span>
-                    Se l’iframe mostra errore 400 (tipico su Edge), passa a
-                  </span>
+                <span className="flex flex-wrap items-center gap-2">
+                  <span>In caso di blocco cookie/sessione o errore 400:</span>
                   <button
                     type="button"
                     onClick={() => setIframeMode('native')}
@@ -490,16 +564,28 @@ export const SheetsView: React.FC<SheetsViewProps> = ({
                   <a
                     href={directGoogleUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
                   >
                     Apri su Google
                   </a>
-                  .
+                  {onReauthAccount && (
+                    <>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        disabled={reauthing}
+                        onClick={() => void handleTargetedReauth(true)}
+                        className="font-semibold text-emerald-700 hover:underline disabled:opacity-60 dark:text-emerald-400"
+                      >
+                        Riautentica
+                      </button>
+                    </>
+                  )}
                 </span>
               </div>
               <iframe
-                key={`${selectedSheet.id}:${iframeMode}:${iframeTick}`}
+                key={`${selectedSheet.id}:${userEmail}:${iframeMode}:${iframeTick}`}
                 src={buildEditorUrl(selectedSheet)}
                 title={selectedSheet.name}
                 className="h-full w-full flex-1 border-0 bg-white"

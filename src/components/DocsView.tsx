@@ -19,24 +19,35 @@ import {
   listGoogleDocs,
   WorkspaceContact,
 } from '../lib/workspaceApis';
-import { isMicrosoftEdgeBrowser } from '../lib/workspaceLinks';
+import {
+  appendAuthUserParam,
+  isMicrosoftEdgeBrowser,
+  shouldAvoidGoogleIframeEmbed,
+} from '../lib/workspaceLinks';
 import { DriveShareModal } from './DriveShareModal';
 import { NativeDocEditor } from './WorkspaceNativeEditors';
 
 interface DocsViewProps {
   token: string;
+  userEmail?: string;
   contacts?: WorkspaceContact[];
   searchQuery: string;
   onAuthExpired: () => void;
+  onReauthAccount?: (
+    targetEmail?: string,
+    options?: { promptConsent?: boolean }
+  ) => Promise<void> | void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
 }
 
 export const DocsView: React.FC<DocsViewProps> = ({
   token,
+  userEmail = '',
   contacts = [],
   searchQuery,
   onAuthExpired,
+  onReauthAccount,
   onNotify,
   refreshTrigger,
 }) => {
@@ -46,11 +57,12 @@ export const DocsView: React.FC<DocsViewProps> = ({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const isEdge = useMemo(() => isMicrosoftEdgeBrowser(), []);
+  const avoidIframeEmbed = useMemo(() => shouldAvoidGoogleIframeEmbed(), []);
   const [localSearch, setLocalSearch] = useState('');
   const [selectedDoc, setSelectedDoc] = useState<GoogleDocSummary | null>(null);
   const [docMetaTitle, setDocMetaTitle] = useState<string | null>(null);
   const [iframeMode, setIframeMode] = useState<'native' | 'full' | 'compact'>(() =>
-    isMicrosoftEdgeBrowser() ? 'native' : 'full'
+    shouldAvoidGoogleIframeEmbed() ? 'native' : 'full'
   );
   const [iframeTick, setIframeTick] = useState(0);
 
@@ -58,7 +70,41 @@ export const DocsView: React.FC<DocsViewProps> = ({
   const [newDocTitle, setNewDocTitle] = useState('');
   const [creating, setCreating] = useState(false);
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
+  const [reauthNotice, setReauthNotice] = useState<{
+    message: string;
+    promptConsent: boolean;
+  } | null>(null);
+  const [reauthing, setReauthing] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+
+  const handleTargetedReauth = useCallback(
+    async (promptConsent = true) => {
+      if (!onReauthAccount) {
+        onAuthExpired();
+        return;
+      }
+      setReauthing(true);
+      try {
+        await onReauthAccount(userEmail || undefined, { promptConsent });
+        setReauthNotice(null);
+        setScopeNotice(null);
+      } finally {
+        setReauthing(false);
+      }
+    },
+    [onReauthAccount, onAuthExpired, userEmail]
+  );
+
+  const handleDocsAuthExpired = useCallback(() => {
+    if (onReauthAccount) {
+      setReauthNotice({
+        message: `Sessione scaduta o permessi mancanti per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`,
+        promptConsent: false,
+      });
+      return;
+    }
+    onAuthExpired();
+  }, [onReauthAccount, onAuthExpired, userEmail]);
 
   const combinedQuery = (localSearch || searchQuery).trim();
 
@@ -79,12 +125,19 @@ export const DocsView: React.FC<DocsViewProps> = ({
         }
         setNextPageToken(res.nextPageToken);
         setScopeNotice(null);
+        setReauthNotice(null);
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
-          onAuthExpired();
+          handleDocsAuthExpired();
         } else {
           const msg =
             err instanceof Error ? err.message : 'Impossibile caricare i documenti Google.';
+          if (msg.toLowerCase().includes('insufficient') || msg.includes('403')) {
+            setReauthNotice({
+              message: `Permessi Google Docs insufficienti per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`,
+              promptConsent: true,
+            });
+          }
           onNotify(msg, 'error');
         }
       } finally {
@@ -92,7 +145,7 @@ export const DocsView: React.FC<DocsViewProps> = ({
         setLoadingMore(false);
       }
     },
-    [token, combinedQuery, onAuthExpired, onNotify, selectedDoc]
+    [token, combinedQuery, handleDocsAuthExpired, userEmail, onNotify, selectedDoc]
   );
 
   useEffect(() => {
@@ -133,13 +186,17 @@ export const DocsView: React.FC<DocsViewProps> = ({
       onNotify(`Documento "${created.name}" creato su Google Docs.`, 'success');
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
+        handleDocsAuthExpired();
       } else {
         const msg = err instanceof Error ? err.message : 'Errore creazione Google Doc.';
         if (msg.toLowerCase().includes('insufficient') || msg.includes('403')) {
           setScopeNotice(
-            'Permesso Google Docs non ancora concesso: esci e riaccedi con Google per creare e modificare documenti.'
+            `Permesso Google Docs non ancora concesso per ${userEmail || 'questo account'}. Riautentica solo questo account senza rimuovere gli altri account salvati.`
           );
+          setReauthNotice({
+            message: `Permesso Google Docs non ancora concesso per ${userEmail || 'questo account'}.`,
+            promptConsent: true,
+          });
         }
         onNotify(msg, 'error');
       }
@@ -152,12 +209,15 @@ export const DocsView: React.FC<DocsViewProps> = ({
     const base = `https://docs.google.com/document/d/${encodeURIComponent(doc.id)}/edit`;
     const params =
       iframeMode === 'compact' ? '?embedded=true&rm=minimal' : '?embedded=true';
-    return `${base}${params}`;
+    return appendAuthUserParam(`${base}${params}`, userEmail);
   };
 
   const directGoogleUrl = selectedDoc
-    ? `https://docs.google.com/document/d/${encodeURIComponent(selectedDoc.id)}/edit`
-    : 'https://docs.google.com';
+    ? appendAuthUserParam(
+        `https://docs.google.com/document/d/${encodeURIComponent(selectedDoc.id)}/edit`,
+        userEmail
+      )
+    : appendAuthUserParam('https://docs.google.com', userEmail);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
@@ -250,9 +310,13 @@ export const DocsView: React.FC<DocsViewProps> = ({
               <a
                 href={directGoogleUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                title="Apri lo stesso documento in una scheda dedicata di Google Docs"
+                title={
+                  userEmail
+                    ? `Apri in una nuova scheda con l’account ${userEmail}`
+                    : 'Apri lo stesso documento in una scheda dedicata di Google Docs'
+                }
               >
                 <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                 Apri su Google
@@ -262,9 +326,20 @@ export const DocsView: React.FC<DocsViewProps> = ({
         </div>
       </div>
 
-      {scopeNotice && (
-        <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
-          {scopeNotice}
+      {(reauthNotice || scopeNotice) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+          <span>{reauthNotice?.message || scopeNotice}</span>
+          <button
+            type="button"
+            disabled={reauthing}
+            onClick={() => void handleTargetedReauth(reauthNotice?.promptConsent ?? true)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3 w-3 ${reauthing ? 'animate-spin' : ''}`} />
+            {reauthing
+              ? 'Riautenticazione…'
+              : `Riautentica ${userEmail || 'account'}`}
+          </button>
         </div>
       )}
 
@@ -445,19 +520,20 @@ export const DocsView: React.FC<DocsViewProps> = ({
               isEdgeNotice={isEdge}
               onSwitchToGoogleIframe={() => setIframeMode('full')}
               onTitleResolved={(t) => setDocMetaTitle(t)}
-              onAuthExpired={onAuthExpired}
+              onAuthExpired={handleDocsAuthExpired}
               onNotify={onNotify}
             />
           ) : (
             <>
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
                 <span>
-                  Editor ufficiale Google Docs attivo — il salvataggio è automatico su Google Drive.
+                  Editor Google Docs{userEmail ? ` (${userEmail})` : ''} —{' '}
+                  {avoidIframeEmbed
+                    ? 'embed disattivato di default in questo browser/contesto per blocchi cookie/sessione.'
+                    : 'il salvataggio è automatico su Google Drive.'}
                 </span>
-                <span className="flex items-center gap-2">
-                  <span>
-                    Se l’iframe mostra errore 400 (tipico su Edge), passa a
-                  </span>
+                <span className="flex flex-wrap items-center gap-2">
+                  <span>In caso di blocco cookie/sessione o errore 400:</span>
                   <button
                     type="button"
                     onClick={() => setIframeMode('native')}
@@ -469,16 +545,28 @@ export const DocsView: React.FC<DocsViewProps> = ({
                   <a
                     href={directGoogleUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
                   >
                     Apri su Google
                   </a>
-                  .
+                  {onReauthAccount && (
+                    <>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        disabled={reauthing}
+                        onClick={() => void handleTargetedReauth(true)}
+                        className="font-semibold text-[#0F6CBD] hover:underline disabled:opacity-60 dark:text-[#479EF5]"
+                      >
+                        Riautentica
+                      </button>
+                    </>
+                  )}
                 </span>
               </div>
               <iframe
-                key={`${selectedDoc.id}:${iframeMode}:${iframeTick}`}
+                key={`${selectedDoc.id}:${userEmail}:${iframeMode}:${iframeTick}`}
                 src={buildEditorUrl(selectedDoc)}
                 title={selectedDoc.name}
                 className="h-full w-full flex-1 border-0 bg-white"

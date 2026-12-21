@@ -328,6 +328,10 @@ interface MailViewProps {
   onSendToWhatsApp: (text: string) => void;
   onActiveThreadContextChange?: (ctx: { subject: string; summaryText: string } | null) => void;
   onAuthExpired: () => void;
+  onReauthAccount?: (
+    targetEmail?: string,
+    options?: { promptConsent?: boolean }
+  ) => Promise<void> | void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   refreshTrigger: number;
   autoMailSyncTick?: number;
@@ -574,6 +578,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onSendToWhatsApp,
   onActiveThreadContextChange,
   onAuthExpired,
+  onReauthAccount,
   onNotify,
   refreshTrigger,
   autoMailSyncTick = 0,
@@ -13014,9 +13019,11 @@ export const MailView: React.FC<MailViewProps> = ({
       />
       <WorkspaceQuickEditDrawer
         token={token}
+        userEmail={userEmail}
         link={quickEditWorkspaceLink}
         onClose={() => setQuickEditWorkspaceLink(null)}
         onAuthExpired={onAuthExpired}
+        onReauthAccount={onReauthAccount}
         onNotify={onNotify}
       />
 
