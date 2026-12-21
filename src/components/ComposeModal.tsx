@@ -1851,11 +1851,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     if (selectedImageRef.current) {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         clearSelectedImage();
         return;
       }
       if ((e.key === 'Delete' || e.key === 'Backspace') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
+        e.stopPropagation();
         removeSelectedImage();
         return;
       }

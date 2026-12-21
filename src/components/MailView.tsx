@@ -705,6 +705,8 @@ export const MailView: React.FC<MailViewProps> = ({
     nonce: number;
     initial: ComposeInitialState;
   } | null>(null);
+  const inlineComposeTargetRef = useRef<typeof inlineComposeTarget>(null);
+  inlineComposeTargetRef.current = inlineComposeTarget;
   const inlineComposeNonceRef = useRef(0);
   const [isDroppingLocalEmailFile, setIsDroppingLocalEmailFile] = useState(false);
   const localEmailDropCounterRef = useRef(0);
@@ -1892,12 +1894,16 @@ export const MailView: React.FC<MailViewProps> = ({
           if (openId) {
             const updatedSummary = loadedThreads.find((t) => t.id === openId);
             const currentOpen = activeThreadRef.current;
+            const isEditingOpenDraftInline =
+              inlineComposeTargetRef.current?.threadId === openId &&
+              inlineComposeTargetRef.current?.initial.mode === 'draft';
             const needsOpenRefresh =
-              (updatedSummary &&
+              !isEditingOpenDraftInline &&
+              ((updatedSummary &&
                 (!currentOpen ||
                   currentOpen.id !== openId ||
                   !isCachedThreadFresh(currentOpen, updatedSummary))) ||
-              (forceNetwork && currentOpen?.id === openId);
+                (forceNetwork && currentOpen?.id === openId));
             if (needsOpenRefresh) {
               try {
                 const full = mailConversationView
@@ -2147,6 +2153,10 @@ export const MailView: React.FC<MailViewProps> = ({
           }
 
           for (const [openId, currentOpen] of openTargets.entries()) {
+            const isEditingOpenDraftInline =
+              inlineComposeTargetRef.current?.threadId === openId &&
+              inlineComposeTargetRef.current?.initial.mode === 'draft';
+            if (isEditingOpenDraftInline) continue;
             const updatedSummary = freshThreads.find((t) => t.id === openId);
             if (updatedSummary && !isCachedThreadFresh(currentOpen, updatedSummary)) {
               try {
@@ -2605,7 +2615,9 @@ export const MailView: React.FC<MailViewProps> = ({
     setOpenedMsgEmail(null);
     setInlinePreviewState(null);
     setQuickReplyTarget(null);
-    setInlineComposeTarget(null);
+    if (inlineComposeTargetRef.current?.threadId !== summary.id) {
+      setInlineComposeTarget(null);
+    }
     setSelectedThreadId(summary.id);
     selectedThreadIdRef.current = summary.id;
     setThreadSummary(null);
@@ -6124,14 +6136,18 @@ export const MailView: React.FC<MailViewProps> = ({
 
   const shortcutsActionRef = useRef<(e: KeyboardEvent) => void>(() => {});
   shortcutsActionRef.current = (e: KeyboardEvent) => {
-    if (!isActive) return;
+    if (!isActive || e.defaultPrevented) return;
     const target = e.target as HTMLElement | null;
     const tag = target?.tagName || '';
     const isTyping =
       tag === 'INPUT' ||
       tag === 'TEXTAREA' ||
       tag === 'SELECT' ||
-      Boolean(target?.isContentEditable);
+      Boolean(target?.isContentEditable) ||
+      Boolean(target?.closest?.('[contenteditable="true"]'));
+    const isInsideInlineComposeOrDialog =
+      Boolean(inlineComposeTargetRef.current) ||
+      Boolean(target?.closest?.('[data-zeno-inline-compose], [role="dialog"]'));
 
     if (e.key === 'Escape') {
       if (contextMenu) {
@@ -6150,7 +6166,7 @@ export const MailView: React.FC<MailViewProps> = ({
       return;
     }
 
-    if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (isTyping || isInsideInlineComposeOrDialog || e.metaKey || e.ctrlKey || e.altKey) return;
     if (previewState !== null) return;
 
     const key = e.key.toLowerCase();
@@ -7227,6 +7243,10 @@ export const MailView: React.FC<MailViewProps> = ({
               <span>Caricamento contenuto completo del messaggio...</span>
             </div>
           )}
+          {inlineComposeTarget &&
+            inlineComposeTarget.threadId === thread.id &&
+            !msgs.some((m) => m.id === inlineComposeTarget.ownerKey) &&
+            renderInlineReplyComposer(inlineComposeTarget.ownerKey)}
           {msgs.map((msg) => {
             const isExpanded = expandedMessages[msg.id] ?? true;
             const isHighlightedUnread =
