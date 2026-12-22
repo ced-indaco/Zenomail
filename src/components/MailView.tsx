@@ -214,6 +214,18 @@ import {
   sanitizePdfFilename,
 } from '../lib/emailPrint';
 import { normalizeEmailKey, ZenoPresenceStatus } from '../lib/presenceService';
+import {
+  buildCanonicalContactIndex,
+  buildSelfEmailSet,
+  detectContactProposalForParticipant,
+  detectContactProposalsForMessage,
+  fetchSendAsAliasEmails,
+  formatDiffSummary,
+  isSelfEmailAddress,
+  normalizeRawEmail,
+  type DetectedContactProposal,
+} from '../lib/contactDetection';
+import { loadSavedAccounts } from '../lib/workspaceAuth';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
 import { OsmMapModal } from './OsmMapModal';
@@ -658,6 +670,13 @@ export const MailView: React.FC<MailViewProps> = ({
   const [newGroupEmail, setNewGroupEmail] = useState('');
   const [discoveredGroupsMap, setDiscoveredGroupsMap] = useState<Record<string, DiscoveredGroup>>({});
   const [contactEditTarget, setContactEditTarget] = useState<ContactEditTarget | null>(null);
+  const [optimisticContactsByKey, setOptimisticContactsByKey] = useState<
+    Record<string, WorkspaceContact>
+  >({});
+  const [sendAsAliases, setSendAsAliases] = useState<string[]>([]);
+  const [expandedParticipantsByMsgId, setExpandedParticipantsByMsgId] = useState<
+    Record<string, boolean>
+  >({});
   const [dragFormatState, setDragFormatState] = useState<'eml' | 'msg'>('eml');
 
   const [contextMenu, setContextMenu] = useState<{
@@ -3330,27 +3349,82 @@ export const MailView: React.FC<MailViewProps> = ({
     return userFolderLabels.filter((l) => l.name.toLowerCase().includes(q));
   }, [userFolderLabels, folderFilter]);
 
-  const contactByEmail = useMemo(() => {
-    const map = new Map<string, WorkspaceContact>();
-    for (const c of contacts) {
-      const key = (c.email || '').trim().toLowerCase();
-      if (!key) continue;
-      const existing = map.get(key);
-      if (!existing || (existing.source !== 'personal' && c.source === 'personal')) {
-        map.set(key, c);
-      }
+  useEffect(() => {
+    if (!token) {
+      setSendAsAliases([]);
+      return;
     }
-    return map;
+    let cancelled = false;
+    void fetchSendAsAliasEmails(token).then((aliases) => {
+      if (!cancelled) setSendAsAliases(aliases);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  useEffect(() => {
+    setOptimisticContactsByKey((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const k of keys) {
+        const local = next[k];
+        const remote = contacts.find(
+          (c) =>
+            c.source === 'personal' &&
+            (c.resourceName === local.resourceName ||
+              (c.email || '').trim().toLowerCase() === k)
+        );
+        if (
+          remote &&
+          remote.name === local.name &&
+          (remote.givenName || '') === (local.givenName || '') &&
+          (remote.familyName || '') === (local.familyName || '') &&
+          (remote.organization || '') === (local.organization || '')
+        ) {
+          delete next[k];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [contacts]);
 
+  const selfEmailSet = useMemo(() => {
+    const savedEmails = loadSavedAccounts().map((a) => a.email);
+    return buildSelfEmailSet({
+      userEmail,
+      savedAccountEmails: savedEmails,
+      sendAsAliases,
+    });
+  }, [userEmail, sendAsAliases]);
+
+  const mergedContacts = useMemo(() => {
+    const overrides = Object.values(optimisticContactsByKey);
+    if (overrides.length === 0) return contacts;
+    return [...overrides, ...contacts];
+  }, [contacts, optimisticContactsByKey]);
+
+  const contactByEmail = useMemo(() => {
+    return buildCanonicalContactIndex(mergedContacts);
+  }, [mergedContacts]);
+
   const openQuickContactEdit = useCallback(
-    (email: string, name?: string) => {
+    (email: string, name?: string, proposal?: DetectedContactProposal) => {
       const cleanEmail = (email || '').trim().toLowerCase();
-      const match = cleanEmail ? contactByEmail.get(cleanEmail) || null : null;
+      const match =
+        proposal?.matchedContact ?? (cleanEmail ? contactByEmail.get(cleanEmail) || null : null);
       setContactEditTarget({
         contact: match,
         email: (email || '').trim(),
         name: (name || '').trim(),
+        suggestedName: proposal?.suggestedDisplayName,
+        suggestedGivenName: proposal?.suggestedGivenName,
+        suggestedFamilyName: proposal?.suggestedFamilyName,
+        suggestedOrganization: proposal?.suggestedOrganization,
+        diffs: proposal?.diffs,
       });
     },
     [contactByEmail]
@@ -7354,39 +7428,69 @@ export const MailView: React.FC<MailViewProps> = ({
                           )}
                         {msg.fromEmail &&
                           (() => {
-                            const matched = contactByEmail.get(
-                              msg.fromEmail.trim().toLowerCase()
+                            const fromNormalized = normalizeRawEmail(msg.fromEmail);
+                            const isSelfSender = isSelfEmailAddress(
+                              msg.fromEmail,
+                              selfEmailSet
                             );
-                            const isPersonal = matched?.source === 'personal';
-                            const isSelfSender =
-                              Boolean(userEmail) &&
-                              normalizeEmailKey(msg.fromEmail) === normalizeEmailKey(userEmail);
+                            const msgProposals = detectContactProposalsForMessage(
+                              msg,
+                              selfEmailSet,
+                              contactByEmail
+                            );
+                            const senderProposal = fromNormalized
+                              ? msgProposals.find((p) => p.email === fromNormalized)
+                              : undefined;
+                            const showSenderAction =
+                              senderProposal &&
+                              (senderProposal.status === 'new' ||
+                                senderProposal.status === 'update');
+                            const isUpdate = senderProposal?.status === 'update';
+                            const diffSummary =
+                              isUpdate && senderProposal
+                                ? formatDiffSummary(senderProposal.diffs)
+                                : '';
                             const isSenderOnline =
                               !isSelfSender && resolvePresence(msg.fromEmail) === 'online';
                             return (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openQuickContactEdit(msg.fromEmail, msg.fromName);
-                                  }}
-                                  title={
-                                    isPersonal
-                                      ? 'Modifica scheda contatto in 1 click'
-                                      : 'Salva o modifica contatto in Google Contacts'
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700"
-                                >
-                                  {isPersonal ? (
-                                    <Pencil className="h-3 w-3" />
-                                  ) : (
-                                    <UserPlus className="h-3 w-3" />
-                                  )}
-                                  <span>
-                                    {isPersonal ? 'Modifica contatto' : 'Salva contatto'}
-                                  </span>
-                                </button>
+                                {showSenderAction && senderProposal && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openQuickContactEdit(
+                                        senderProposal.email,
+                                        senderProposal.suggestedDisplayName || msg.fromName,
+                                        senderProposal
+                                      );
+                                    }}
+                                    title={
+                                      isUpdate
+                                        ? `Modifica contatto · ${diffSummary}`
+                                        : 'Salva contatto in Google Contacts'
+                                    }
+                                    className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                                      isUpdate
+                                        ? 'border-amber-200 bg-amber-50/90 text-amber-800 hover:border-amber-300 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-900/50'
+                                        : 'border-slate-200 bg-slate-50 text-[#0F6CBD] hover:border-[#0F6CBD]/40 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5] dark:hover:bg-slate-700'
+                                    }`}
+                                  >
+                                    {isUpdate ? (
+                                      <Pencil className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <UserPlus className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span className="shrink-0">
+                                      {isUpdate ? 'Modifica contatto' : 'Salva contatto'}
+                                    </span>
+                                    {isUpdate && diffSummary && (
+                                      <span className="hidden max-w-[220px] truncate font-normal opacity-80 sm:inline">
+                                        · {diffSummary}
+                                      </span>
+                                    )}
+                                  </button>
+                                )}
                                 {isSenderOnline && onStartChat && (
                                   <button
                                     type="button"
@@ -7408,7 +7512,115 @@ export const MailView: React.FC<MailViewProps> = ({
                       <p className="truncate text-xs text-slate-500 dark:text-slate-400">
                         A: {msg.to || 'me'}
                         {msg.cc ? ` · Cc: ${msg.cc}` : ''}
+                        {msg.bcc ? ` · Ccn: ${msg.bcc}` : ''}
                       </p>
+                      {(() => {
+                        const fromNormalized = normalizeRawEmail(msg.fromEmail);
+                        const otherProposals = detectContactProposalsForMessage(
+                          msg,
+                          selfEmailSet,
+                          contactByEmail
+                        ).filter(
+                          (p) =>
+                            p.status !== 'aligned' &&
+                            (p.email !== fromNormalized || !fromNormalized)
+                        );
+                        if (otherProposals.length === 0) return null;
+                        const expandedAll = Boolean(expandedParticipantsByMsgId[msg.id]);
+                        const maxVisible = 3;
+                        const visible = expandedAll
+                          ? otherProposals
+                          : otherProposals.slice(0, maxVisible);
+                        const hiddenCount = otherProposals.length - visible.length;
+                        const formatRole = (roles: DetectedContactProposal['roles']) => {
+                          if (roles.includes('to')) return 'A';
+                          if (roles.includes('cc')) return 'Cc';
+                          if (roles.includes('bcc')) return 'Ccn';
+                          return 'Da';
+                        };
+                        return (
+                          <div
+                            className="mt-1 flex flex-wrap items-center gap-1.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {visible.map((p) => {
+                              const isUpdate = p.status === 'update';
+                              const diffSummary = isUpdate ? formatDiffSummary(p.diffs) : '';
+                              const displayLabel = p.suggestedDisplayName || p.email;
+                              return (
+                                <button
+                                  key={`${msg.id}-cd-${p.email}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openQuickContactEdit(
+                                      p.email,
+                                      p.suggestedDisplayName || p.email,
+                                      p
+                                    );
+                                  }}
+                                  title={
+                                    isUpdate
+                                      ? `${p.email} · Modifica contatto (${diffSummary})`
+                                      : `${p.email} · Salva contatto`
+                                  }
+                                  className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                                    isUpdate
+                                      ? 'border-amber-200/90 bg-amber-50/75 text-amber-800 hover:bg-amber-100 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200 dark:hover:bg-amber-900/45'
+                                      : 'border-slate-200/90 bg-slate-50/90 text-slate-600 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:border-[#479EF5]/40 dark:hover:text-[#479EF5]'
+                                  }`}
+                                >
+                                  {isUpdate ? (
+                                    <Pencil className="h-2.5 w-2.5 shrink-0" />
+                                  ) : (
+                                    <UserPlus className="h-2.5 w-2.5 shrink-0" />
+                                  )}
+                                  <span className="opacity-65">{formatRole(p.roles)}:</span>
+                                  <span className="max-w-[140px] truncate">{displayLabel}</span>
+                                  <span className="shrink-0 font-semibold">
+                                    · {isUpdate ? 'Modifica contatto' : 'Salva contatto'}
+                                  </span>
+                                  {isUpdate && diffSummary && (
+                                    <span className="hidden max-w-[160px] truncate opacity-80 md:inline">
+                                      ({diffSummary})
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                            {hiddenCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedParticipantsByMsgId((prev) => ({
+                                    ...prev,
+                                    [msg.id]: true,
+                                  }));
+                                }}
+                                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 hover:border-slate-300 hover:text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+                              >
+                                +{hiddenCount} altri
+                              </button>
+                            )}
+                            {expandedAll && otherProposals.length > maxVisible && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedParticipantsByMsgId((prev) => ({
+                                    ...prev,
+                                    [msg.id]: false,
+                                  }));
+                                }}
+                                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 hover:border-slate-300 hover:text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+                              >
+                                Mostra meno
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -11110,28 +11322,71 @@ export const MailView: React.FC<MailViewProps> = ({
                                 ? `<${openedMsgEmail.senderEmail}>`
                                 : ''}
                             </span>
-                            {openedMsgEmail.senderEmail && (
+                            {openedMsgEmail.senderEmail && (() => {
+                              const isMsgSelf = isSelfEmailAddress(
+                                openedMsgEmail.senderEmail,
+                                selfEmailSet
+                              );
+                              const msgProposal = !isMsgSelf
+                                ? detectContactProposalForParticipant(
+                                    {
+                                      email: openedMsgEmail.senderEmail,
+                                      displayName: openedMsgEmail.senderName || '',
+                                      roles: ['from'],
+                                    },
+                                    contactByEmail
+                                  )
+                                : null;
+                              const showMsgBtn =
+                                msgProposal &&
+                                (msgProposal.status === 'new' ||
+                                  msgProposal.status === 'update');
+                              const isMsgUpdate = msgProposal?.status === 'update';
+                              const msgDiff =
+                                isMsgUpdate && msgProposal
+                                  ? formatDiffSummary(msgProposal.diffs)
+                                  : '';
+                              return (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openQuickContactEdit(
-                                      openedMsgEmail.senderEmail,
-                                      openedMsgEmail.senderName
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
-                                  title="Modifica o salva questo contatto in Google Contacts"
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                  {contactByEmail.get(openedMsgEmail.senderEmail.toLowerCase())?.source ===
-                                  'personal'
-                                    ? 'Modifica contatto'
-                                    : 'Salva contatto'}
-                                </button>
+                                {showMsgBtn && msgProposal && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openQuickContactEdit(
+                                        msgProposal.email,
+                                        msgProposal.suggestedDisplayName ||
+                                          openedMsgEmail.senderName,
+                                        msgProposal
+                                      )
+                                    }
+                                    className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                      isMsgUpdate
+                                        ? 'border-amber-200 bg-amber-50/90 text-amber-800 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200'
+                                        : 'border-slate-200 bg-slate-50 text-[#0F6CBD] hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]'
+                                    }`}
+                                    title={
+                                      isMsgUpdate
+                                        ? `Modifica contatto · ${msgDiff}`
+                                        : 'Salva questo contatto in Google Contacts'
+                                    }
+                                  >
+                                    {isMsgUpdate ? (
+                                      <Pencil className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <UserPlus className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span className="shrink-0">
+                                      {isMsgUpdate ? 'Modifica contatto' : 'Salva contatto'}
+                                    </span>
+                                    {isMsgUpdate && msgDiff && (
+                                      <span className="hidden max-w-[220px] truncate font-normal opacity-80 sm:inline">
+                                        · {msgDiff}
+                                      </span>
+                                    )}
+                                  </button>
+                                )}
                                 {onStartChat &&
-                                  normalizeEmailKey(openedMsgEmail.senderEmail) !==
-                                    normalizeEmailKey(userEmail) &&
+                                  !isMsgSelf &&
                                   resolvePresence(openedMsgEmail.senderEmail) === 'online' && (
                                     <button
                                       type="button"
@@ -11151,7 +11406,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                     </button>
                                   )}
                               </>
-                            )}
+                              );
+                            })()}
                           </div>
                           <p className="mt-0.5 text-xs text-slate-500">
                             A: {openedMsgEmail.displayTo || '—'} ·{' '}
@@ -12050,7 +12306,14 @@ export const MailView: React.FC<MailViewProps> = ({
         token={token}
         target={contactEditTarget}
         onClose={() => setContactEditTarget(null)}
-        onSaved={async () => {
+        onSaved={async (saved) => {
+          const key = (saved.email || '').trim().toLowerCase();
+          if (key) {
+            setOptimisticContactsByKey((prev) => ({
+              ...prev,
+              [key]: saved,
+            }));
+          }
           await onContactsChanged?.();
         }}
         onAuthExpired={onAuthExpired}

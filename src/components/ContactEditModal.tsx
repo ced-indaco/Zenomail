@@ -2,11 +2,17 @@ import React, { useEffect, useState } from 'react';
 import { Loader2, Save, UserCheck, UserPlus, X } from 'lucide-react';
 import { WorkspaceAuthError } from '../lib/gmailApi';
 import { createContact, updateContact, WorkspaceContact } from '../lib/workspaceApis';
+import type { ContactDiffField } from '../lib/contactDetection';
 
 export interface ContactEditTarget {
   contact?: WorkspaceContact | null;
   name?: string;
   email?: string;
+  suggestedName?: string;
+  suggestedGivenName?: string;
+  suggestedFamilyName?: string;
+  suggestedOrganization?: string;
+  diffs?: ContactDiffField[];
 }
 
 interface ContactEditModalProps {
@@ -62,15 +68,56 @@ export const ContactEditModal: React.FC<ContactEditModalProps> = ({
     const targetEmail = (c?.email || target.email || '').trim();
     const targetName = (c?.name || target.name || '').trim();
     const split = splitNameParts(targetName, targetEmail);
+    const diffs = target.diffs || [];
+    const hasDiff = (field: ContactDiffField['field']) => diffs.some((d) => d.field === field);
 
-    setGivenName(c?.givenName ?? split.givenName);
-    setFamilyName(c?.familyName ?? split.familyName);
+    const baseGiven = c?.givenName ?? split.givenName;
+    const baseFamily = c?.familyName ?? split.familyName;
+    const baseOrg = c?.organization || '';
+
+    if (c) {
+      let nextGiven = baseGiven;
+      let nextFamily = baseFamily;
+      if (hasDiff('name')) {
+        if (target.suggestedGivenName !== undefined) nextGiven = target.suggestedGivenName;
+        if (target.suggestedFamilyName !== undefined) nextFamily = target.suggestedFamilyName;
+      } else {
+        if (hasDiff('givenName') && target.suggestedGivenName !== undefined) {
+          nextGiven = target.suggestedGivenName;
+        }
+        if (hasDiff('familyName') && target.suggestedFamilyName !== undefined) {
+          nextFamily = target.suggestedFamilyName;
+        }
+      }
+      const nextOrg =
+        hasDiff('organization') && target.suggestedOrganization !== undefined
+          ? target.suggestedOrganization
+          : baseOrg;
+      setGivenName(nextGiven);
+      setFamilyName(nextFamily);
+      setOrganization(nextOrg);
+    } else {
+      const sugSplit = splitNameParts(target.suggestedName || targetName, targetEmail);
+      setGivenName(target.suggestedGivenName ?? sugSplit.givenName);
+      setFamilyName(target.suggestedFamilyName ?? sugSplit.familyName);
+      setOrganization(target.suggestedOrganization || '');
+    }
+
     setEmail(targetEmail);
     setPhone(c?.phone || '');
-    setOrganization(c?.organization || '');
     setJobTitle(c?.jobTitle || '');
     setSaving(false);
   }, [open, target]);
+
+  const handleResetToCurrent = () => {
+    if (!target?.contact) return;
+    const c = target.contact;
+    const targetEmail = (c.email || target.email || '').trim();
+    const split = splitNameParts(c.name || '', targetEmail);
+    setGivenName(c.givenName ?? split.givenName);
+    setFamilyName(c.familyName ?? split.familyName);
+    setOrganization(c.organization || '');
+  };
 
   if (!open || !target) return null;
 
@@ -157,6 +204,30 @@ export const ContactEditModal: React.FC<ContactEditModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-3 text-sm">
+          {target.contact && target.diffs && target.diffs.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Differenze rilevate dall'email</span>
+                <button
+                  type="button"
+                  onClick={handleResetToCurrent}
+                  className="shrink-0 font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
+                >
+                  Usa valori attuali
+                </button>
+              </div>
+              <ul className="mt-1 space-y-0.5">
+                {target.diffs.map((d) => (
+                  <li key={`${d.field}-${d.label}`} className="truncate">
+                    <span className="font-medium">{d.label}:</span>{' '}
+                    <span className="line-through opacity-75">{d.currentValue || '—'}</span>{' '}
+                    <span aria-hidden="true">→</span>{' '}
+                    <span className="font-semibold">{d.suggestedValue}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
