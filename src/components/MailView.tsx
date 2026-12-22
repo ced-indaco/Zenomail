@@ -7864,7 +7864,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     {/* White paper container preserves HTML email contrast in both light & dark modes */}
                     <div
                       data-email-paper="1"
-                      className="zeno-scroll min-w-0 max-w-full overflow-x-auto rounded-lg bg-white p-3 text-slate-900"
+                      className="zeno-scroll min-w-0 max-w-full overflow-x-auto rounded-lg bg-white p-3 text-slate-900 [color-scheme:light]"
                     >
                       {sanitizedHtml ? (
                         <div
@@ -10745,11 +10745,11 @@ export const MailView: React.FC<MailViewProps> = ({
                             isSwipingRow
                               ? 'border-l-[#0F6CBD] bg-white dark:border-l-[#479EF5] dark:bg-slate-900'
                               : isSelected
-                              ? 'border-l-[#0F6CBD] bg-sky-100/70 dark:border-l-[#479EF5] dark:bg-sky-950/60'
+                              ? 'border-l-[#0F6CBD] bg-sky-100/90 dark:border-l-[#479EF5] dark:bg-slate-800 dark:ring-1 dark:ring-inset dark:ring-[#479EF5]/40'
                               : isChecked
-                              ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/70 dark:border-l-[#479EF5]/80 dark:bg-sky-950/45 dark:hover:bg-sky-950/60'
+                              ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/80 dark:border-l-[#479EF5]/80 dark:bg-slate-800/80 dark:hover:bg-slate-800'
                               : t.isUnread
-                              ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-sky-950/40'
+                              ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-slate-800/80'
                               : 'border-l-transparent bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
                           }`}
                         >
@@ -10836,6 +10836,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                         className={`truncate text-xs ${
                                           t.isUnread
                                             ? 'font-bold text-slate-950 dark:text-white'
+                                            : isSelected
+                                            ? 'font-semibold text-slate-950 dark:text-white'
                                             : 'font-medium text-slate-700 dark:text-slate-200'
                                         }`}
                                       >
@@ -10866,6 +10868,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                         className={`font-mono text-[11px] tabular-nums ${
                                           t.isUnread
                                             ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
+                                            : isSelected
+                                            ? 'text-slate-600 dark:text-slate-300'
                                             : 'text-slate-400'
                                         }`}
                                       >
@@ -10878,12 +10882,20 @@ export const MailView: React.FC<MailViewProps> = ({
                               className={`mt-0.5 truncate text-xs ${
                                 t.isUnread
                                   ? 'font-bold text-slate-950 dark:text-white'
+                                  : isSelected
+                                  ? 'font-medium text-slate-900 dark:text-slate-100'
                                   : 'font-normal text-slate-700 dark:text-slate-300'
                               }`}
                             >
                               {last.subject}
                             </p>
-                            <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                            <p
+                              className={`mt-0.5 truncate text-[11px] ${
+                                isSelected
+                                  ? 'text-slate-600 dark:text-slate-300'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
                               {t.snippet}
                             </p>
                             {(() => {
@@ -11316,7 +11328,7 @@ export const MailView: React.FC<MailViewProps> = ({
 
                     <div
                       data-email-paper="1"
-                      className="mt-4 rounded-lg bg-white p-3 text-slate-900"
+                      className="mt-4 rounded-lg bg-white p-3 text-slate-900 [color-scheme:light]"
                     >
                       {openedMsgEmail.bodyHtml ? (
                         <div

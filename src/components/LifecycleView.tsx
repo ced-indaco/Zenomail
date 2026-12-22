@@ -20,6 +20,7 @@ import {
   MailCheck,
   MessageSquarePlus,
   Paperclip,
+  Pencil,
   Plus,
   Presentation,
   RefreshCw,
@@ -224,6 +225,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const [transitioningId, setTransitioningId] = useState<string | null>(null);
 
   // Detail drawer editable draft state (explicit save — zero writes per keystroke)
+  const [draftSubject, setDraftSubject] = useState<string>('');
+  const [editingSubject, setEditingSubject] = useState<boolean>(false);
+  const [optimisticSubjects, setOptimisticSubjects] = useState<Record<string, string>>({});
   const [draftPriority, setDraftPriority] = useState<LifecyclePriority>('normale');
   const [draftRef, setDraftRef] = useState<string>('');
   const [draftValue, setDraftValue] = useState<string>('');
@@ -231,6 +235,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   const [draftDueStr, setDraftDueStr] = useState<string>('');
   const [draftNotes, setDraftNotes] = useState<string>('');
   const [savingDetails, setSavingDetails] = useState(false);
+  const prevSelectedCaseIdRef = useRef<string | null>(null);
+  const editingSubjectRef = useRef(false);
+  editingSubjectRef.current = editingSubject;
 
   const [timelineEvents, setTimelineEvents] = useState<ZenoLifecycleEvent[]>([]);
   const [newNoteText, setNewNoteText] = useState('');
@@ -341,6 +348,9 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
   // Sync draft state when opening or refreshing a case
   useEffect(() => {
     if (!selectedCase) {
+      prevSelectedCaseIdRef.current = null;
+      setEditingSubject(false);
+      setDraftSubject('');
       setTimelineEvents([]);
       setCaseItems([]);
       setDrivePickerOpen(false);
@@ -353,6 +363,16 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
       setConfirmDelete(false);
       return;
     }
+    const switchedCase = prevSelectedCaseIdRef.current !== selectedCase.id;
+    prevSelectedCaseIdRef.current = selectedCase.id;
+    if (switchedCase) {
+      setEditingSubject(false);
+      setDraftSubject(selectedCase.subject);
+    } else if (!editingSubjectRef.current) {
+      setDraftSubject((prev) =>
+        prev.trim() === selectedCase.subject.trim() ? prev : selectedCase.subject
+      );
+    }
     setDraftPriority(selectedCase.priority);
     setDraftRef(selectedCase.projectRef);
     setDraftValue(selectedCase.estimatedValue);
@@ -363,6 +383,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     setConfirmDelete(false);
   }, [
     selectedCase?.id,
+    selectedCase?.subject,
     selectedCase?.priority,
     selectedCase?.projectRef,
     selectedCase?.estimatedValue,
@@ -371,6 +392,29 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
     selectedCase?.notes,
     selectedCase?.stageId,
   ]);
+
+  // Drop optimistic title overrides once Firestore snapshot matches
+  useEffect(() => {
+    setOptimisticSubjects((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const id of keys) {
+        const found = items.find((i) => i.id === id);
+        if (!found || found.subject === next[id]) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  const getDisplaySubject = useCallback(
+    (item: ZenoEmailLifecycle) => optimisticSubjects[item.id] ?? item.subject,
+    [optimisticSubjects]
+  );
 
   // Subscribe to timeline events & multi-email / multi-Drive items for open Email Lifecycle drawer
   useEffect(() => {
@@ -506,10 +550,11 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         if (!needsLook) return false;
       }
       if (!q) return true;
-      const hay = `${item.subject} ${item.counterpartyName} ${item.counterpartyEmail} ${item.projectRef} ${item.estimatedValue} ${item.suggestedAction} ${item.stageLabel} ${item.templateName} ${item.notes}`.toLowerCase();
+      const displayTitle = getDisplaySubject(item);
+      const hay = `${displayTitle} ${item.counterpartyName} ${item.counterpartyEmail} ${item.projectRef} ${item.estimatedValue} ${item.suggestedAction} ${item.stageLabel} ${item.templateName} ${item.notes}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [items, selectedTemplateId, statusFilter, searchText]);
+  }, [items, selectedTemplateId, statusFilter, searchText, getDisplaySubject]);
 
   const handleSyncReplies = useCallback(async () => {
     if (syncing || !token) return;
@@ -624,7 +669,11 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
 
   const isDetailsDirty = useMemo(() => {
     if (!selectedCase) return false;
+    const trimmedSubject = draftSubject.trim();
+    const subjectChanged =
+      trimmedSubject.length > 0 && trimmedSubject !== selectedCase.subject.trim();
     return (
+      subjectChanged ||
       draftPriority !== selectedCase.priority ||
       draftRef.trim() !== selectedCase.projectRef ||
       draftValue.trim() !== selectedCase.estimatedValue ||
@@ -632,13 +681,66 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
       fromDateInput(draftDueStr) !== selectedCase.dueAtMs ||
       draftNotes.trim() !== selectedCase.notes
     );
-  }, [selectedCase, draftPriority, draftRef, draftValue, draftAction, draftDueStr, draftNotes]);
+  }, [
+    selectedCase,
+    draftSubject,
+    draftPriority,
+    draftRef,
+    draftValue,
+    draftAction,
+    draftDueStr,
+    draftNotes,
+  ]);
+
+  const handleSaveTitleOnly = async () => {
+    if (!selectedCase || selectedCase.isClosed || savingDetails) return;
+    const trimmed = draftSubject.trim();
+    if (!trimmed) {
+      setDraftSubject(selectedCase.subject);
+      setEditingSubject(false);
+      onNotify('Il titolo non può essere vuoto.', 'error');
+      return;
+    }
+    if (trimmed === selectedCase.subject.trim()) {
+      setDraftSubject(trimmed);
+      setEditingSubject(false);
+      return;
+    }
+    const caseId = selectedCase.id;
+    const prevSubject = selectedCase.subject;
+    setSavingDetails(true);
+    setOptimisticSubjects((prev) => ({ ...prev, [caseId]: trimmed }));
+    try {
+      await updateLifecycleDetails(selectedCase, { subject: trimmed });
+      setDraftSubject(trimmed);
+      setEditingSubject(false);
+      onNotify('Titolo aggiornato.', 'success');
+    } catch (err) {
+      setOptimisticSubjects((prev) => {
+        const next = { ...prev };
+        delete next[caseId];
+        return next;
+      });
+      setDraftSubject(prevSubject);
+      onNotify(err instanceof Error ? err.message : 'Errore salvataggio titolo.', 'error');
+    } finally {
+      setSavingDetails(false);
+    }
+  };
 
   const handleSaveDetails = async () => {
     if (!selectedCase || selectedCase.isClosed || savingDetails || !isDetailsDirty) return;
+    const trimmedSubject = draftSubject.trim();
+    const nextSubject = trimmedSubject || selectedCase.subject;
+    const subjectChanged = nextSubject !== selectedCase.subject;
+    const caseId = selectedCase.id;
     setSavingDetails(true);
+    if (subjectChanged) {
+      setOptimisticSubjects((prev) => ({ ...prev, [caseId]: nextSubject }));
+    }
     try {
       await updateLifecycleDetails(selectedCase, {
+        ...(subjectChanged ? { subject: nextSubject } : {}),
         priority: draftPriority,
         projectRef: draftRef,
         estimatedValue: draftValue,
@@ -646,8 +748,19 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
         dueAtMs: fromDateInput(draftDueStr),
         notes: draftNotes,
       });
+      if (subjectChanged) {
+        setDraftSubject(nextSubject);
+        setEditingSubject(false);
+      }
       onNotify('Dettagli salvati.', 'success');
     } catch (err) {
+      if (subjectChanged) {
+        setOptimisticSubjects((prev) => {
+          const next = { ...prev };
+          delete next[caseId];
+          return next;
+        });
+      }
       onNotify(err instanceof Error ? err.message : 'Errore salvataggio dettagli.', 'error');
     } finally {
       setSavingDetails(false);
@@ -1557,7 +1670,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                               </div>
 
                               <h3 className="mt-1.5 line-clamp-2 text-xs font-semibold leading-snug text-slate-900 dark:text-white">
-                                {item.subject}
+                                {getDisplaySubject(item)}
                               </h3>
                               {item.recordKind === 'project' && (item.sharedWithHashes?.length || 0) > 1 && (
                                 <span
@@ -1715,7 +1828,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                                 </span>
                               )}
                               <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                                {item.subject}
+                                {getDisplaySubject(item)}
                               </p>
                             </div>
                             <p className="mt-0.5 truncate pl-4 text-[11px] text-slate-500 dark:text-slate-400">
@@ -1838,7 +1951,7 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
             {/* Drawer Header */}
             <div className="shrink-0 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                     <LifecycleIcon iconKey={selectedCaseTemplate.iconKey} className="h-3.5 w-3.5" />
                     <span className="truncate">{selectedCaseTemplate.name}</span>
@@ -1847,9 +1960,79 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                       in fase da {formatDaysInStage(selectedCase.stageEnteredAtMs)}
                     </span>
                   </div>
-                  <h2 className="mt-1 text-sm font-bold leading-snug text-slate-900 dark:text-white">
-                    {selectedCase.subject}
-                  </h2>
+                  {editingSubject && !selectedCase.isClosed ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveTitleOnly();
+                      }}
+                      className="mt-1 flex items-center gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={240}
+                        disabled={savingDetails}
+                        value={draftSubject}
+                        onChange={(e) => setDraftSubject(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setDraftSubject(getDisplaySubject(selectedCase));
+                            setEditingSubject(false);
+                          }
+                        }}
+                        aria-label="Titolo pratica"
+                        className="min-w-0 flex-1 rounded-md border border-[#0F6CBD] bg-white px-2 py-1 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-slate-800 dark:text-white"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingDetails || !draftSubject.trim()}
+                        aria-label="Salva titolo"
+                        title="Salva titolo"
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#0F6CBD] text-white hover:bg-[#0c5aa0] disabled:opacity-60"
+                      >
+                        {savingDetails ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingDetails}
+                        onClick={() => {
+                          setDraftSubject(getDisplaySubject(selectedCase));
+                          setEditingSubject(false);
+                        }}
+                        aria-label="Annulla modifica titolo"
+                        title="Annulla"
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="mt-1 flex items-start gap-1.5">
+                      <h2 className="min-w-0 flex-1 break-words text-sm font-bold leading-snug text-slate-900 dark:text-white">
+                        {getDisplaySubject(selectedCase)}
+                      </h2>
+                      {!selectedCase.isClosed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraftSubject(getDisplaySubject(selectedCase));
+                            setEditingSubject(true);
+                          }}
+                          title="Modifica titolo"
+                          aria-label="Modifica titolo"
+                          className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
                     {selectedCase.counterpartyName}
                     {selectedCase.counterpartyEmail && ` <${selectedCase.counterpartyEmail}>`}
@@ -1877,16 +2060,17 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                 {selectedCase.counterpartyEmail && (
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const displaySubject = getDisplaySubject(selectedCase);
                       onComposeReply({
                         mode: 'reply',
                         to: selectedCase.counterpartyEmail,
-                        subject: /^re:/i.test(selectedCase.subject)
-                          ? selectedCase.subject
-                          : `Re: ${selectedCase.subject}`,
+                        subject: /^re:/i.test(displaySubject)
+                          ? displaySubject
+                          : `Re: ${displaySubject}`,
                         threadId: selectedCase.gmailThreadId,
-                      })
-                    }
+                      });
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/50 dark:text-[#479EF5]"
                   >
                     <Reply className="h-3.5 w-3.5" />
@@ -2724,6 +2908,20 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                 <h3 className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                   Dettagli operativi
                 </h3>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">
+                    Titolo pratica / Lifecycle
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    disabled={selectedCase.isClosed}
+                    value={draftSubject}
+                    onChange={(e) => setDraftSubject(e.target.value)}
+                    placeholder="Titolo visualizzato in elenco e scheda"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">
