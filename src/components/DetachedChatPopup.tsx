@@ -578,12 +578,17 @@ export const DetachedChatPopup: React.FC<DetachedChatPopupProps> = ({
           item.mimeType
         );
         uploadedAttachments.push(up);
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
       await sendChatMessage(token, space.name, textToSend, uploadedAttachments);
+      for (const item of toUpload) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
       await loadMessages(true);
     } catch (err) {
       setDraftMsg((curr) => curr || textToSend);
+      if (toUpload.length > 0) {
+        setPendingAttachments((curr) => (curr.length > 0 ? curr : toUpload));
+      }
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else {

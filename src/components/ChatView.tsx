@@ -1534,13 +1534,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
           item.mimeType
         );
         uploadedAttachments.push(up);
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
       await sendChatMessage(token, activeSpace.name, textToSend, uploadedAttachments);
+      for (const item of toUpload) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
       await loadMessages(activeSpace, true);
     } catch (err) {
-      // Restore draft if sending failed
+      // Restore draft and pending attachments if upload/sending failed
       setDraftMsg((curr) => curr || textToSend);
+      if (toUpload.length > 0) {
+        setPendingAttachments((curr) => (curr.length > 0 ? curr : toUpload));
+      }
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else if (err instanceof ChatAppNotConfiguredError) {

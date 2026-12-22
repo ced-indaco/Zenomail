@@ -1769,6 +1769,8 @@ export async function listChatMessages(
   return [];
 }
 
+const MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
 export async function uploadChatAttachment(
   token: string,
   spaceName: string,
@@ -1776,46 +1778,80 @@ export async function uploadChatAttachment(
   filename: string,
   mimeType: string
 ): Promise<UploadedChatAttachment> {
-  const boundary = `zeno_chat_att_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   const safeName = filename || 'allegato.bin';
   const safeMime = mimeType || 'application/octet-stream';
-  const metaPart =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify({ filename: safeName })}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: ${safeMime}\r\n\r\n`;
-  const endPart = `\r\n--${boundary}--`;
+  const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
 
-  const body = new Blob([metaPart, blob, endPart], {
-    type: `multipart/related; boundary=${boundary}`,
+  if (blob.size === 0) {
+    throw new Error(`Il file "${safeName}" è vuoto e non può essere inviato.`);
+  }
+  if (blob.size > MAX_CHAT_ATTACHMENT_BYTES) {
+    throw new Error(
+      `Il file "${safeName}" supera il limite di 25 MB per il caricamento in Google Chat.`
+    );
+  }
+
+  const qs = new URLSearchParams({
+    space: cleanSpaceName,
+    filename: safeName,
+    mimeType: safeMime,
   });
 
-  const cleanSpaceName = spaceName.trim().replace(/^\/+/, '');
-  const res = await fetch(
-    `https://chat.googleapis.com/upload/v1/${cleanSpaceName}/attachments:upload?uploadType=multipart`,
-    {
+  let res: Response;
+  try {
+    res = await fetch(`/api/chat/upload-attachment?${qs.toString()}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
       },
-      body,
-    }
-  );
+      body: blob,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'errore di rete';
+    throw new Error(
+      `Connessione non riuscita durante il caricamento dell’allegato "${safeName}" (${detail}).`
+    );
+  }
+
   if (res.status === 401) throw new WorkspaceAuthError();
   if (!res.ok) {
-    handleChatHttpError(res.status, await res.text());
+    const rawText = await res.text();
+    let serverErrMsg = '';
+    try {
+      const parsed = JSON.parse(rawText) as { error?: string | { message?: string } };
+      if (typeof parsed?.error === 'string') {
+        serverErrMsg = parsed.error;
+      } else if (parsed?.error?.message) {
+        serverErrMsg = parsed.error.message;
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+    if (res.status === 413) {
+      throw new Error(
+        serverErrMsg ||
+          `Il file "${safeName}" supera il limite massimo consentito per Google Chat (25 MB).`
+      );
+    }
+    if (serverErrMsg) {
+      handleChatHttpError(res.status, JSON.stringify({ error: { message: serverErrMsg } }));
+    }
+    handleChatHttpError(res.status, rawText);
   }
+
   const data = (await res.json()) as {
     attachmentDataRef?: { attachmentUploadToken?: string };
+    contentName?: string;
+    contentType?: string;
   };
   const uploadToken = data.attachmentDataRef?.attachmentUploadToken;
   if (!uploadToken) {
     throw new Error('Risposta upload Google Chat priva di token allegato.');
   }
   return {
-    contentName: safeName,
-    contentType: safeMime,
+    contentName: data.contentName || safeName,
+    contentType: data.contentType || safeMime,
     attachmentDataRef: { attachmentUploadToken: uploadToken },
   };
 }

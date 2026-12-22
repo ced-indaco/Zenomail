@@ -21,6 +21,7 @@ import {
   handleOsmGeocodeRequest,
   handleOsmReverseGeocodeRequest,
 } from './lib/osmGeocodeHandler.ts';
+import { handleChatUploadAttachment } from './lib/chatUploadHandler.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +108,43 @@ async function startServer() {
     });
     res.status(result.status).json(result.payload);
   });
+
+  app.post(
+    '/api/chat/upload-attachment',
+    express.raw({ type: () => true, limit: '26mb' }),
+    async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const fileBuffer = Buffer.isBuffer(req.body) ? req.body : null;
+      const result = await handleChatUploadAttachment(
+        req.headers.authorization,
+        {
+          spaceName: typeof req.query.space === 'string' ? req.query.space : undefined,
+          filename: typeof req.query.filename === 'string' ? req.query.filename : undefined,
+          mimeType: typeof req.query.mimeType === 'string' ? req.query.mimeType : undefined,
+        },
+        fileBuffer
+      );
+      res.status(result.status).json(result.payload);
+    }
+  );
+
+  app.use(
+    '/api/chat/upload-attachment',
+    (
+      err: { status?: number; type?: string; message?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+        res.status(413).json({
+          error: 'File troppo grande per l’invio in Google Chat (limite massimo 25 MB).',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
 
   app.post('/api/whatsapp/connect', async (req, res) => {
     const forceNewQr = Boolean((req.body as { forceNewQr?: boolean } | undefined)?.forceNewQr);
