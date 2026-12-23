@@ -46,6 +46,12 @@ import { sanitizeEmailHtmlWithImages } from '../lib/emailImages';
 import { addScheduledSend } from '../lib/scheduledSend';
 import { shouldIncludeSignature, type SignaturePlacement } from '../lib/userPreferences';
 import {
+  findMatchingSenderOption,
+  formatSenderOptionLabel,
+  resolvePrimarySenderOption,
+  type SenderOption,
+} from '../lib/senderOptions';
+import {
   detectForgottenAttachment,
   getFollowUpPresets,
   saveFollowUp,
@@ -163,6 +169,8 @@ function cssColorToHex(raw: string | null | undefined): string {
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
   draftId?: string;
+  fromEmail?: string;
+  fromName?: string;
   to: string;
   cc?: string;
   bcc?: string;
@@ -187,6 +195,7 @@ interface ComposeModalProps {
   token: string;
   userEmail?: string;
   userName?: string;
+  senderOptions?: SenderOption[];
   signature: string;
   signaturePlacement?: SignaturePlacement;
   contacts: WorkspaceContact[];
@@ -229,6 +238,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   token,
   userEmail,
   userName = '',
+  senderOptions,
   signature,
   signaturePlacement,
   contacts,
@@ -250,6 +260,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   onNotify,
   isMobile = false,
 }) => {
+  const [fromEmail, setFromEmail] = useState('');
   const [to, setTo] = useState('');
   const [cc, setCc] = useState('');
   const [bcc, setBcc] = useState('');
@@ -441,7 +452,32 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const externalPipRef = useRef<Window | null>(null);
   externalPipRef.current = externalPipWindow;
 
+  const effectiveSenderOptions = useMemo<SenderOption[]>(() => {
+    if (senderOptions && senderOptions.length > 0) return senderOptions;
+    const primary = (userEmail || '').trim().toLowerCase();
+    if (!primary || !primary.includes('@')) return [];
+    return [
+      {
+        email: primary,
+        displayName: (userName || '').trim(),
+        source: 'primary',
+        isPrimary: true,
+        isVerified: true,
+      },
+    ];
+  }, [senderOptions, userEmail, userName]);
+
+  const selectedSenderOption = useMemo<SenderOption | null>(() => {
+    if (fromEmail) {
+      const matched = findMatchingSenderOption(fromEmail, effectiveSenderOptions);
+      if (matched) return matched;
+    }
+    return resolvePrimarySenderOption(effectiveSenderOptions, userEmail, userName);
+  }, [fromEmail, effectiveSenderOptions, userEmail, userName]);
+
   const latestRef = useRef({
+    fromEmail: '',
+    fromName: '',
     to: '',
     cc: '',
     bcc: '',
@@ -453,6 +489,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     userEmail: '',
   });
   latestRef.current = {
+    fromEmail: selectedSenderOption?.email || fromEmail || userEmail || '',
+    fromName: selectedSenderOption?.displayName || '',
     to,
     cc,
     bcc,
@@ -778,9 +816,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     curBcc: string,
     curSubject: string,
     curHtml: string,
-    curAttachments: OutgoingAttachment[]
+    curAttachments: OutgoingAttachment[],
+    curFromEmail?: string
   ): string => {
     return JSON.stringify({
+      from: (curFromEmail || '').trim().toLowerCase(),
       to: curTo.trim(),
       cc: curCc.trim(),
       bcc: curBcc.trim(),
@@ -800,6 +840,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     setDragOverType('none');
     setActiveDraftId(initial.draftId);
     activeDraftIdRef.current = initial.draftId;
+    setFromEmail((initial.fromEmail || userEmail || '').trim().toLowerCase());
     setTo(initial.to || '');
     setCc(initial.cc || '');
     setBcc(initial.bcc || '');
@@ -923,12 +964,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       initial.bcc || '',
       initial.subject || '',
       editorRef.current?.innerHTML || renderedHtml,
-      initial.initialAttachments || []
+      initial.initialAttachments || [],
+      initial.fromEmail || userEmail || ''
     );
     initialSnapshotRef.current = snap;
     lastSavedSnapshotRef.current = snap;
     setBodyVersion(0);
-  }, [open, initial, signature, signaturePlacement, clampWindowRect, windowSize.w, windowSize.h]);
+  }, [open, initial, signature, signaturePlacement, userEmail, clampWindowRect, windowSize.w, windowSize.h]);
 
   // Expire idle remote collaborator cursors periodically while a shared draft is open
   useEffect(() => {
@@ -1270,7 +1312,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const buildCurrentPayload = useCallback((): ComposePayload => {
     const cur = latestRef.current;
     const rawHtml = (editorRef.current?.innerHTML || '').replace(/\u200B/g, '');
+    const selectedFrom = (cur.fromEmail || '').trim().toLowerCase();
+    const primaryUser = (cur.userEmail || '').trim().toLowerCase();
+    const useExplicitFrom = Boolean(selectedFrom && selectedFrom !== primaryUser);
+    const receiptAddr = (useExplicitFrom ? selectedFrom : primaryUser) || undefined;
     return {
+      ...(useExplicitFrom
+        ? {
+            from: selectedFrom,
+            fromName: cur.fromName || undefined,
+          }
+        : {}),
       to: cur.to.trim().replace(/,\s*$/, ''),
       cc: cur.cc.trim().replace(/,\s*$/, ''),
       bcc: cur.bcc.trim().replace(/,\s*$/, ''),
@@ -1280,8 +1332,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       inReplyTo: cur.initial?.inReplyTo,
       references: cur.initial?.references,
       attachments: cur.attachments,
-      dispositionNotificationTo:
-        cur.requestReadReceipt && cur.userEmail.trim() ? cur.userEmail.trim() : undefined,
+      dispositionNotificationTo: cur.requestReadReceipt ? receiptAddr : undefined,
     };
   }, []);
 
@@ -1307,7 +1358,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           cur.bcc,
           cur.subject,
           htmlBody,
-          cur.attachments
+          cur.attachments,
+          cur.fromEmail
         );
         if (snap === lastSavedSnapshotRef.current) return false;
         if (!activeDraftIdRef.current && !hasMeaningfulUserContent()) return false;
@@ -1356,7 +1408,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   useEffect(() => {
     if (!open || !initial || closedOrSentRef.current) return;
     const htmlBody = editorRef.current?.innerHTML || '';
-    const snap = computeSnapshot(to, cc, bcc, subject, htmlBody, attachments);
+    const effectiveFrom = selectedSenderOption?.email || fromEmail || userEmail || '';
+    const snap = computeSnapshot(to, cc, bcc, subject, htmlBody, attachments, effectiveFrom);
     if (snap === lastSavedSnapshotRef.current) return;
     if (!activeDraftIdRef.current && !hasMeaningfulUserContent()) return;
 
@@ -1377,6 +1430,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   }, [
     open,
     initial,
+    fromEmail,
+    selectedSenderOption?.email,
+    userEmail,
     to,
     cc,
     bcc,
@@ -2198,6 +2254,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           sessionInitial: {
             ...initial,
             mode: 'draft',
+            fromEmail: selectedSenderOption?.email || rawPayload.from || initial.fromEmail,
+            fromName: selectedSenderOption?.displayName || rawPayload.fromName || initial.fromName,
             to: rawPayload.to,
             cc: rawPayload.cc,
             bcc: rawPayload.bcc,
@@ -2289,7 +2347,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     try {
       const payload = buildCurrentPayload();
       const htmlBody = editorRef.current?.innerHTML || '';
-      const snap = computeSnapshot(to, cc, bcc, subject, htmlBody, attachments);
+      const snap = computeSnapshot(
+        to,
+        cc,
+        bcc,
+        subject,
+        htmlBody,
+        attachments,
+        selectedSenderOption?.email || fromEmail || userEmail || ''
+      );
       await draftSaveChainRef.current;
       if (activeDraftIdRef.current) {
         const updated = await updateDraft(token, activeDraftIdRef.current, payload);
@@ -2339,7 +2405,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       autoSaveTimerRef.current = null;
     }
     const htmlBody = editorRef.current?.innerHTML || '';
-    const currentSnap = computeSnapshot(to, cc, bcc, subject, htmlBody, attachments);
+    const currentSnap = computeSnapshot(
+      to,
+      cc,
+      bcc,
+      subject,
+      htmlBody,
+      attachments,
+      selectedSenderOption?.email || fromEmail || userEmail || ''
+    );
     const shouldSave =
       currentSnap !== lastSavedSnapshotRef.current &&
       (Boolean(activeDraftIdRef.current) || hasMeaningfulUserContent());
@@ -2591,6 +2665,8 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     const currentHtml = editorRef.current?.innerHTML ?? '';
     onPopOut({
       ...initial,
+      fromEmail: selectedSenderOption?.email || fromEmail || initial.fromEmail,
+      fromName: selectedSenderOption?.displayName || initial.fromName,
       to,
       cc: cc.trim() || undefined,
       bcc: bcc.trim() || undefined,
@@ -3861,6 +3937,37 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
         {/* Recipient Headers */}
         <div className="divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800">
+          {effectiveSenderOptions.length > 1 && (
+            <div className="flex flex-col gap-1 px-4 py-2">
+              <div className="flex items-center gap-3">
+                <label
+                  htmlFor={`zeno-compose-from-${initial.draftId || initial.threadId || 'new'}`}
+                  className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400"
+                >
+                  Da
+                </label>
+                <select
+                  id={`zeno-compose-from-${initial.draftId || initial.threadId || 'new'}`}
+                  disabled={isCollabReadOnly}
+                  value={selectedSenderOption?.email || ''}
+                  onChange={(e) => setFromEmail(e.target.value)}
+                  aria-label="Seleziona mittente Da"
+                  className="min-w-0 flex-1 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-xs font-medium text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  {effectiveSenderOptions.map((opt) => (
+                    <option key={opt.email} value={opt.email}>
+                      {formatSenderOptionLabel(opt)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {selectedSenderOption && !selectedSenderOption.isVerified && (
+                <p className="pl-[60px] text-[11px] text-amber-700 dark:text-amber-300">
+                  Indirizzo non verificato come alias sendAs su questo account: Gmail potrebbe inviare con il mittente principale.
+                </p>
+              )}
+            </div>
+          )}
           <div className="flex items-center gap-3 px-4 py-2">
             <span className="w-12 shrink-0 text-xs font-semibold text-slate-500 dark:text-slate-400">
               A

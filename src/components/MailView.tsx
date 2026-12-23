@@ -103,12 +103,14 @@ import {
   GmailCategory,
   GmailFilter,
   GmailLabel,
+  GmailSendAsAlias,
   hasHistoryUpdatesSince,
   isMessageRealGroupThread,
   isThreadSoleToMe,
   listGmailFilters,
   listLabels,
   listMessages,
+  listSendAsAliases,
   listThreads,
   modifyMessageLabels,
   modifyThreadLabels,
@@ -225,6 +227,11 @@ import {
   normalizeRawEmail,
   type DetectedContactProposal,
 } from '../lib/contactDetection';
+import {
+  buildSenderOptions,
+  findMatchingSenderOption,
+  resolvePreferredReplySender,
+} from '../lib/senderOptions';
 import { loadSavedAccounts } from '../lib/workspaceAuth';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
@@ -673,6 +680,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const [optimisticContactsByKey, setOptimisticContactsByKey] = useState<
     Record<string, WorkspaceContact>
   >({});
+  const [sendAsAliasRecords, setSendAsAliasRecords] = useState<GmailSendAsAlias[]>([]);
   const [sendAsAliases, setSendAsAliases] = useState<string[]>([]);
   const [expandedParticipantsByMsgId, setExpandedParticipantsByMsgId] = useState<
     Record<string, boolean>
@@ -3351,13 +3359,37 @@ export const MailView: React.FC<MailViewProps> = ({
 
   useEffect(() => {
     if (!token) {
+      setSendAsAliasRecords([]);
       setSendAsAliases([]);
       return;
     }
     let cancelled = false;
-    void fetchSendAsAliasEmails(token).then((aliases) => {
-      if (!cancelled) setSendAsAliases(aliases);
-    });
+    void Promise.all([
+      listSendAsAliases(token).catch(() => [] as GmailSendAsAlias[]),
+      fetchSendAsAliasEmails(token).catch(() => [] as string[]),
+    ])
+      .then(([records, rawEmails]) => {
+        if (cancelled) return;
+        const safeRecords = Array.isArray(records) ? records : [];
+        const safeRawEmails = Array.isArray(rawEmails) ? rawEmails : [];
+        setSendAsAliasRecords(safeRecords);
+        const merged = Array.from(
+          new Set([
+            ...safeRawEmails,
+            ...safeRecords
+              .filter((r) => (r?.verificationStatus || '').toLowerCase() !== 'pending')
+              .map((r) => normalizeRawEmail(r?.sendAsEmail))
+              .filter(Boolean),
+          ])
+        );
+        setSendAsAliases(merged);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSendAsAliasRecords([]);
+          setSendAsAliases([]);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -3393,13 +3425,30 @@ export const MailView: React.FC<MailViewProps> = ({
   }, [contacts]);
 
   const selfEmailSet = useMemo(() => {
-    const savedEmails = loadSavedAccounts().map((a) => a.email);
-    return buildSelfEmailSet({
-      userEmail,
-      savedAccountEmails: savedEmails,
-      sendAsAliases,
-    });
+    try {
+      const savedEmails = loadSavedAccounts().map((a) => a.email);
+      return buildSelfEmailSet({
+        userEmail,
+        savedAccountEmails: savedEmails,
+        sendAsAliases,
+      });
+    } catch {
+      return buildSelfEmailSet({ userEmail });
+    }
   }, [userEmail, sendAsAliases]);
+
+  const senderOptions = useMemo(() => {
+    try {
+      return buildSenderOptions({
+        userEmail,
+        userName,
+        sendAsAliases: sendAsAliasRecords,
+        savedAccounts: loadSavedAccounts(),
+      });
+    } catch {
+      return buildSenderOptions({ userEmail, userName });
+    }
+  }, [userEmail, userName, sendAsAliasRecords]);
 
   const mergedContacts = useMemo(() => {
     const overrides = Object.values(optimisticContactsByKey);
@@ -4664,14 +4713,16 @@ export const MailView: React.FC<MailViewProps> = ({
     msg: ParsedMessage,
     explicitThreadMsgs?: ParsedMessage[]
   ): { to: string; cc: string } => {
-    const normSelf = normalizeEmailKey(userEmail);
+    const isSelfAddress = (raw?: string | null): boolean =>
+      Boolean(raw && raw.trim() && isSelfEmailAddress(raw, selfEmailSet));
     const isSelfSender =
-      (normSelf && normalizeEmailKey(msg.fromEmail) === normSelf) ||
+      isSelfAddress(msg.fromEmail) ||
       (msg.labelIds || []).includes('SENT');
 
     const extractUnique = (
       rawValues: (string | undefined)[],
-      excludeKeys: Set<string>
+      excludeKeys: Set<string>,
+      excludeSelf = true
     ): { list: string[]; keys: Set<string> } => {
       const list: string[] = [];
       const keys = new Set<string>();
@@ -4681,8 +4732,16 @@ export const MailView: React.FC<MailViewProps> = ({
           const trimmed = token.trim();
           if (!trimmed) continue;
           const parsed = parseEmailAddress(trimmed);
-          const emailKey = normalizeEmailKey(parsed.email || trimmed);
-          if (!emailKey || excludeKeys.has(emailKey) || keys.has(emailKey)) continue;
+          const candidateEmail = parsed.email || trimmed;
+          const emailKey = normalizeEmailKey(candidateEmail);
+          if (
+            !emailKey ||
+            (excludeSelf && isSelfAddress(candidateEmail)) ||
+            excludeKeys.has(emailKey) ||
+            keys.has(emailKey)
+          ) {
+            continue;
+          }
           keys.add(emailKey);
           list.push(trimmed);
         }
@@ -4691,6 +4750,7 @@ export const MailView: React.FC<MailViewProps> = ({
     };
 
     const selfExclude = new Set<string>();
+    const normSelf = normalizeEmailKey(userEmail);
     if (normSelf) selfExclude.add(normSelf);
 
     const threadMsgs =
@@ -4749,13 +4809,13 @@ export const MailView: React.FC<MailViewProps> = ({
     mode: 'reply' | 'replyAll',
     localMsg: ParsedMsgEmail
   ): { to: string; cc: string } => {
-    const normSelf = normalizeEmailKey(userEmail);
-    const isSelfSender = Boolean(
-      normSelf && normalizeEmailKey(localMsg.senderEmail || '') === normSelf
-    );
+    const isSelfAddress = (raw?: string | null): boolean =>
+      Boolean(raw && raw.trim() && isSelfEmailAddress(raw, selfEmailSet));
+    const isSelfSender = isSelfAddress(localMsg.senderEmail || '');
     const extractUnique = (
       rawValues: (string | undefined)[],
-      excludeKeys: Set<string>
+      excludeKeys: Set<string>,
+      excludeSelf = true
     ): { list: string[]; keys: Set<string> } => {
       const list: string[] = [];
       const keys = new Set<string>();
@@ -4765,8 +4825,16 @@ export const MailView: React.FC<MailViewProps> = ({
           const trimmed = token.trim();
           if (!trimmed) continue;
           const parsed = parseEmailAddress(trimmed);
-          const emailKey = normalizeEmailKey(parsed.email || trimmed);
-          if (!emailKey || excludeKeys.has(emailKey) || keys.has(emailKey)) continue;
+          const candidateEmail = parsed.email || trimmed;
+          const emailKey = normalizeEmailKey(candidateEmail);
+          if (
+            !emailKey ||
+            (excludeSelf && isSelfAddress(candidateEmail)) ||
+            excludeKeys.has(emailKey) ||
+            keys.has(emailKey)
+          ) {
+            continue;
+          }
           keys.add(emailKey);
           list.push(trimmed);
         }
@@ -4775,6 +4843,7 @@ export const MailView: React.FC<MailViewProps> = ({
     };
 
     const selfExclude = new Set<string>();
+    const normSelf = normalizeEmailKey(userEmail);
     if (normSelf) selfExclude.add(normSelf);
 
     if (isSelfSender) {
@@ -4903,9 +4972,24 @@ export const MailView: React.FC<MailViewProps> = ({
         : `Re: ${msg.subject}`;
 
     const resolved = resolveReplyRecipients(mode, msg);
+    const isSentBySelf =
+      Boolean(msg.fromEmail && isSelfEmailAddress(msg.fromEmail, selfEmailSet)) ||
+      (msg.labelIds || []).includes('SENT');
+    const preferredSender = resolvePreferredReplySender({
+      fromEmail: msg.fromEmail,
+      to: msg.to,
+      cc: msg.cc,
+      bcc: msg.bcc,
+      isSentBySelf,
+      senderOptions,
+      userEmail,
+      userName,
+    });
 
     onOpenCompose({
       mode,
+      fromEmail: preferredSender?.email,
+      fromName: preferredSender?.displayName,
       to: resolved.to,
       cc: resolved.cc,
       subject: replySubject,
@@ -4940,13 +5024,19 @@ export const MailView: React.FC<MailViewProps> = ({
       .join(', ')
       .split(',')
       .map((s) => s.trim())
-      .filter(
-        (s) =>
-          s &&
-          (!userEmail || !s.toLowerCase().includes(userEmail.toLowerCase())) &&
-          (!localMsg.senderEmail ||
-            !s.toLowerCase().includes(localMsg.senderEmail.toLowerCase()))
-      );
+      .filter((s) => {
+        if (!s) return false;
+        const parsed = parseEmailAddress(s);
+        const candidate = parsed.email || s;
+        if (isSelfEmailAddress(candidate, selfEmailSet)) return false;
+        if (
+          localMsg.senderEmail &&
+          normalizeEmailKey(candidate) === normalizeEmailKey(localMsg.senderEmail)
+        ) {
+          return false;
+        }
+        return true;
+      });
     return Array.from(new Set(combined)).join(', ');
   };
 
@@ -5048,6 +5138,19 @@ export const MailView: React.FC<MailViewProps> = ({
     }
 
     const resolved = resolveReplyRecipients(mode, msg);
+    const isSentBySelf =
+      Boolean(msg.fromEmail && isSelfEmailAddress(msg.fromEmail, selfEmailSet)) ||
+      (msg.labelIds || []).includes('SENT');
+    const preferredSender = resolvePreferredReplySender({
+      fromEmail: msg.fromEmail,
+      to: msg.to,
+      cc: msg.cc,
+      bcc: msg.bcc,
+      isSentBySelf,
+      senderOptions,
+      userEmail,
+      userName,
+    });
     const nonce = ++inlineComposeNonceRef.current;
     setInlineComposeTarget({
       ownerKey: msg.id,
@@ -5055,6 +5158,8 @@ export const MailView: React.FC<MailViewProps> = ({
       nonce,
       initial: {
         mode,
+        fromEmail: preferredSender?.email,
+        fromName: preferredSender?.displayName,
         to: resolved.to,
         cc: resolved.cc,
         subject: buildReplySubjectText(msg.subject),
@@ -5103,12 +5208,28 @@ export const MailView: React.FC<MailViewProps> = ({
       }
     }
 
+    const preferredLocalSender =
+      mode === 'forward'
+        ? null
+        : resolvePreferredReplySender({
+            fromEmail: localMsg.senderEmail,
+            to: localMsg.displayTo,
+            cc: localMsg.displayCc,
+            isSentBySelf: Boolean(
+              localMsg.senderEmail && isSelfEmailAddress(localMsg.senderEmail, selfEmailSet)
+            ),
+            senderOptions,
+            userEmail,
+            userName,
+          });
     const nonce = ++inlineComposeNonceRef.current;
     setInlineComposeTarget({
       ownerKey: 'local-msg',
       nonce,
       initial: {
         mode,
+        fromEmail: preferredLocalSender?.email,
+        fromName: preferredLocalSender?.displayName,
         to: resolved.to,
         cc: resolved.cc || undefined,
         subject: subjectValue,
@@ -5318,8 +5439,32 @@ export const MailView: React.FC<MailViewProps> = ({
 
       const gMsg = quickReplyTarget.gmailMsg;
       const isReplyInThread = Boolean(gMsg) && quickReplyTarget.mode !== 'forward';
+      const preferredQuickSender = isReplyInThread && gMsg
+        ? resolvePreferredReplySender({
+            fromEmail: gMsg.fromEmail,
+            to: gMsg.to,
+            cc: gMsg.cc,
+            bcc: gMsg.bcc,
+            isSentBySelf:
+              Boolean(gMsg.fromEmail && isSelfEmailAddress(gMsg.fromEmail, selfEmailSet)) ||
+              (gMsg.labelIds || []).includes('SENT'),
+            senderOptions,
+            userEmail,
+            userName,
+          })
+        : null;
+      const primaryNorm = normalizeRawEmail(userEmail);
+      const useQuickExplicitFrom = Boolean(
+        preferredQuickSender && preferredQuickSender.email !== primaryNorm
+      );
 
       await sendEmail(token, {
+        ...(useQuickExplicitFrom && preferredQuickSender
+          ? {
+              from: preferredQuickSender.email,
+              fromName: preferredQuickSender.displayName || undefined,
+            }
+          : {}),
         to: toClean,
         cc: quickReplyTarget.cc.trim() || undefined,
         subject: quickReplyTarget.subject.trim() || '(Nessun oggetto)',
@@ -5335,7 +5480,9 @@ export const MailView: React.FC<MailViewProps> = ({
           : {}),
         dispositionNotificationTo:
           quickReplyTarget.requestReadReceipt && userEmail.trim()
-            ? userEmail.trim()
+            ? (useQuickExplicitFrom && preferredQuickSender
+                ? preferredQuickSender.email
+                : userEmail.trim())
             : undefined,
       });
 
@@ -5405,10 +5552,9 @@ export const MailView: React.FC<MailViewProps> = ({
       matchedThreadForReply
     ) {
       const threadMsgs = matchedThreadMsgs || [];
-      const selfNorm = (userEmail || '').trim().toLowerCase();
       const latestIncomingInThread = [...threadMsgs]
         .reverse()
-        .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
+        .find((m) => !m.fromEmail || !isSelfEmailAddress(m.fromEmail, selfEmailSet));
       alignedMessage = latestIncomingInThread || matchedThreadForReply.lastMessage || req.message;
     }
 
@@ -5458,7 +5604,31 @@ export const MailView: React.FC<MailViewProps> = ({
       }
       const quoteBlock = `<br><br>${buildQuotedBlockHtml(alignedMessage, cidMap, false)}`;
 
+      const preferredPeopleSender = resolvePreferredReplySender({
+        fromEmail: alignedMessage.fromEmail,
+        to: alignedMessage.to,
+        cc: alignedMessage.cc,
+        bcc: alignedMessage.bcc,
+        isSentBySelf:
+          Boolean(
+            alignedMessage.fromEmail && isSelfEmailAddress(alignedMessage.fromEmail, selfEmailSet)
+          ) || (alignedMessage.labelIds || []).includes('SENT'),
+        senderOptions,
+        userEmail,
+        userName,
+      });
+      const primaryNorm = normalizeRawEmail(userEmail);
+      const usePeopleExplicitFrom = Boolean(
+        preferredPeopleSender && preferredPeopleSender.email !== primaryNorm
+      );
+
       await sendEmail(token, {
+        ...(usePeopleExplicitFrom && preferredPeopleSender
+          ? {
+              from: preferredPeopleSender.email,
+              fromName: preferredPeopleSender.displayName || undefined,
+            }
+          : {}),
         to: toClean,
         cc: ccValue || undefined,
         bcc: bccValue,
@@ -5612,6 +5782,7 @@ export const MailView: React.FC<MailViewProps> = ({
           token={token}
           userEmail={userEmail}
           userName={userName}
+          senderOptions={senderOptions}
           signature={signature}
           signaturePlacement={signaturePlacement}
           contacts={contacts}
@@ -5695,6 +5866,7 @@ export const MailView: React.FC<MailViewProps> = ({
         ? `<p>${escapeHtmlText(msg.textBody).replace(/\n/g, '<br>')}</p>`
         : '<p><br></p>';
 
+      const draftSender = findMatchingSenderOption(msg.fromEmail, senderOptions);
       const nonce = ++inlineComposeNonceRef.current;
       setInlineComposeTarget({
         ownerKey: msg.id,
@@ -5703,6 +5875,8 @@ export const MailView: React.FC<MailViewProps> = ({
         initial: {
           mode: 'draft',
           draftId: draftId || undefined,
+          fromEmail: draftSender?.email,
+          fromName: draftSender?.displayName,
           to: msg.to || '',
           cc: msg.cc || '',
           bcc: msg.bcc || '',
@@ -9163,10 +9337,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   : matchedThread.lastMessage
                     ? [matchedThread.lastMessage]
                     : [];
-                const selfNorm = (userEmail || '').trim().toLowerCase();
                 const latestIncomingInThread = [...threadMsgs]
                   .reverse()
-                  .find((m) => !selfNorm || m.fromEmail.trim().toLowerCase() !== selfNorm);
+                  .find((m) => !m.fromEmail || !isSelfEmailAddress(m.fromEmail, selfEmailSet));
                 alignedMessage = latestIncomingInThread || matchedThread.lastMessage || req.message;
               }
             }

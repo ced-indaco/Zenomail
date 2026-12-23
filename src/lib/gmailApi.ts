@@ -1524,6 +1524,8 @@ export async function downloadAttachmentBytes(
 }
 
 export interface ComposePayload {
+  from?: string;
+  fromName?: string;
   to: string;
   cc?: string;
   bcc?: string;
@@ -1578,8 +1580,11 @@ function buildMimeMessage(payload: ComposePayload): string {
 
   const lines: string[] = [
     `MIME-Version: 1.0`,
-    `To: ${payload.to}`,
   ];
+  if (payload.from && payload.from.trim().includes('@')) {
+    lines.push(`From: ${formatMimeAddress(payload.fromName || '', payload.from)}`);
+  }
+  lines.push(`To: ${payload.to}`);
   if (payload.cc && payload.cc.trim()) lines.push(`Cc: ${payload.cc.trim()}`);
   if (payload.bcc && payload.bcc.trim()) lines.push(`Bcc: ${payload.bcc.trim()}`);
   lines.push(`Subject: ${encodeUtf8Header(payload.subject || '(Nessun oggetto)')}`);
@@ -1990,6 +1995,61 @@ export interface GmailVacationSettings {
   restrictToDomain?: boolean;
   startTime?: string; // epoch milliseconds as string
   endTime?: string; // epoch milliseconds as string
+}
+
+export interface GmailSendAsAlias {
+  sendAsEmail: string;
+  displayName?: string;
+  isPrimary?: boolean;
+  isDefault?: boolean;
+  verificationStatus?: string;
+}
+
+const sendAsAliasesCacheByToken = new Map<string, GmailSendAsAlias[]>();
+const sendAsAliasesInFlightByToken = new Map<string, Promise<GmailSendAsAlias[]>>();
+
+/**
+ * Read-only fetch of Gmail sendAs aliases for the active token.
+ * Fails silently (returns []) on 403/network/parse errors so composing is never blocked.
+ */
+export async function listSendAsAliases(token: string): Promise<GmailSendAsAlias[]> {
+  if (!token) return [];
+  const cached = sendAsAliasesCacheByToken.get(token);
+  if (cached) return cached;
+
+  const inFlight = sendAsAliasesInFlightByToken.get(token);
+  if (inFlight) return inFlight;
+
+  const req = (async () => {
+    try {
+      const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { sendAs?: GmailSendAsAlias[] };
+      const list = Array.isArray(data.sendAs)
+        ? data.sendAs
+            .filter((item) => Boolean(item && typeof item.sendAsEmail === 'string' && item.sendAsEmail.includes('@')))
+            .map((item) => ({
+              sendAsEmail: item.sendAsEmail.trim().toLowerCase(),
+              displayName: typeof item.displayName === 'string' ? item.displayName.trim() : undefined,
+              isPrimary: Boolean(item.isPrimary),
+              isDefault: Boolean(item.isDefault),
+              verificationStatus:
+                typeof item.verificationStatus === 'string' ? item.verificationStatus : undefined,
+            }))
+        : [];
+      sendAsAliasesCacheByToken.set(token, list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      sendAsAliasesInFlightByToken.delete(token);
+    }
+  })();
+
+  sendAsAliasesInFlightByToken.set(token, req);
+  return req;
 }
 
 export async function getVacationSettings(token: string): Promise<GmailVacationSettings> {

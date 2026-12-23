@@ -84,12 +84,15 @@ import {
   getInboxStatus,
   getMailboxHistoryId,
   getVacationSettings,
+  GmailSendAsAlias,
+  listSendAsAliases,
   listThreads,
   modifyThreadLabels,
   sendDraft,
   sendEmail,
   WorkspaceAuthError,
 } from './lib/gmailApi';
+import { buildSenderOptions } from './lib/senderOptions';
 import { getDueScheduledSends, removeScheduledSend } from './lib/scheduledSend';
 import { getDueSnoozedEmails, removeSnoozedEmail } from './lib/snoozeService';
 import { parseDraggedMail, ZENO_MAIL_MIME } from './lib/zenoDragDrop';
@@ -252,6 +255,52 @@ export default function App() {
   const [savedAccounts, setSavedAccounts] = useState<SavedWorkspaceAccount[]>(() =>
     loadSavedAccounts()
   );
+  const [sendAsAliasRecords, setSendAsAliasRecords] = useState<GmailSendAsAlias[]>([]);
+
+  useEffect(() => {
+    if (!token) {
+      setSendAsAliasRecords([]);
+      return;
+    }
+    let cancelled = false;
+    void listSendAsAliases(token)
+      .then((aliases) => {
+        if (!cancelled) setSendAsAliasRecords(Array.isArray(aliases) ? aliases : []);
+      })
+      .catch(() => {
+        if (!cancelled) setSendAsAliasRecords([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  const authUserEmail = user?.email || '';
+  const authUserName = user?.displayName || user?.email || 'Utente Workspace';
+
+  const senderOptions = useMemo(() => {
+    try {
+      return buildSenderOptions({
+        userEmail: authUserEmail,
+        userName: authUserName,
+        sendAsAliases: sendAsAliasRecords,
+        savedAccounts,
+      });
+    } catch {
+      const clean = authUserEmail.trim().toLowerCase();
+      return clean
+        ? [
+            {
+              email: clean,
+              displayName: authUserName.trim(),
+              source: 'primary' as const,
+              isPrimary: true,
+              isVerified: true,
+            },
+          ]
+        : [];
+    }
+  }, [authUserEmail, authUserName, sendAsAliasRecords, savedAccounts]);
 
   const [activeModule, setActiveModule] = useState<ActiveModule>('mail');
   const [searchDraft, setSearchDraft] = useState('');
@@ -2375,8 +2424,8 @@ export default function App() {
     { id: 'whatsapp', label: 'WhatsApp', title: 'WhatsApp' },
   ];
 
-  const userName = user?.displayName || user?.email || 'Utente Workspace';
-  const userEmail = user?.email || '';
+  const userName = authUserName;
+  const userEmail = authUserEmail;
   const ownPresenceMeta = PRESENCE_META[ownPresenceStatus];
 
   const allNavItems = [...primaryNavItems, ...toolNavItems];
@@ -4088,6 +4137,7 @@ export default function App() {
               token={token}
               userEmail={userEmail}
               userName={userName}
+              senderOptions={senderOptions}
               signature={preferences.signature}
               signaturePlacement={preferences.signaturePlacement}
               contacts={contacts}

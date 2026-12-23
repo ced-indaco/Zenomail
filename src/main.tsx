@@ -1,6 +1,7 @@
 import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
+import {AppErrorBoundary} from './components/AppErrorBoundary';
 import './index.css';
 import {initLocalLaunchCapture} from './lib/localLaunchQueue';
 
@@ -21,4 +22,8 @@ if (import.meta.env.PROD) {
     .catch(() => {});
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);
