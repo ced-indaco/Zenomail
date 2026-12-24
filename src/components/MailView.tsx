@@ -910,6 +910,71 @@ export const MailView: React.FC<MailViewProps> = ({
   const viewsMenuRef = useRef<HTMLDivElement>(null);
   const moveMenuRef = useRef<HTMLDivElement>(null);
   const tagMenuRef = useRef<HTMLDivElement>(null);
+  const moreActionsPortalRef = useRef<HTMLDivElement>(null);
+  const viewsPortalRef = useRef<HTMLDivElement>(null);
+  const movePortalRef = useRef<HTMLDivElement>(null);
+  const tagPortalRef = useRef<HTMLDivElement>(null);
+  const archivesPortalRef = useRef<HTMLDivElement>(null);
+  type ToolbarMenuKey = 'more' | 'views' | 'move' | 'tag' | 'archives';
+  type ToolbarMenuPos = {
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  };
+  const [toolbarMenuPos, setToolbarMenuPos] = useState<
+    Partial<Record<ToolbarMenuKey, ToolbarMenuPos>>
+  >({});
+
+  const computeToolbarMenuPos = (
+    anchorEl: HTMLElement | null,
+    preferredWidth: number,
+    alignRight: boolean,
+    preferredMaxHeight = 460
+  ): ToolbarMenuPos | null => {
+    if (!anchorEl || typeof window === 'undefined') return null;
+    const rect = anchorEl.getBoundingClientRect();
+    const margin = 8;
+    const gap = 6;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(preferredWidth, Math.max(180, vw - margin * 2));
+    const rawLeft = alignRight ? rect.right - width : rect.left;
+    const left = Math.min(Math.max(margin, rawLeft), Math.max(margin, vw - width - margin));
+    const spaceBelow = vh - rect.bottom - gap - margin;
+    const spaceAbove = rect.top - gap - margin;
+    if (spaceBelow < 220 && spaceAbove > spaceBelow) {
+      const maxHeight = Math.max(140, Math.min(preferredMaxHeight, spaceAbove));
+      return {
+        bottom: Math.max(margin, vh - rect.top + gap),
+        left,
+        width,
+        maxHeight,
+      };
+    }
+    const maxHeight = Math.max(160, Math.min(preferredMaxHeight, Math.max(spaceBelow, 160)));
+    const top = Math.min(Math.max(margin, rect.bottom + gap), Math.max(margin, vh - 120));
+    return {
+      top,
+      left,
+      width,
+      maxHeight,
+    };
+  };
+
+  const openToolbarMenuPositioned = (
+    key: ToolbarMenuKey,
+    anchorEl: HTMLElement | null,
+    preferredWidth: number,
+    alignRight: boolean,
+    preferredMaxHeight = 460
+  ) => {
+    const pos = computeToolbarMenuPos(anchorEl, preferredWidth, alignRight, preferredMaxHeight);
+    if (pos) {
+      setToolbarMenuPos((prev) => ({ ...prev, [key]: pos }));
+    }
+  };
 
   // [5], [6], [7], [8], [9] Mail insights state (safe localStorage fallback)
   const [insightsPanelsOpen, setInsightsPanelsOpen] = useState<{
@@ -933,18 +998,50 @@ export const MailView: React.FC<MailViewProps> = ({
 
   useEffect(() => {
     if (!showMoreActionsMenu && !showViewsMenu && !showMoveMenu && !showTagMenu) return;
+    const repositionOpenMenus = () => {
+      setToolbarMenuPos((prev) => {
+        const next = { ...prev };
+        if (showMoreActionsMenu) {
+          const p = computeToolbarMenuPos(
+            moreActionsMenuRef.current,
+            isMobile ? 208 : 240,
+            isMobile
+          );
+          if (p) next.more = p;
+        }
+        if (showViewsMenu) {
+          const p = computeToolbarMenuPos(viewsMenuRef.current, 240, true);
+          if (p) next.views = p;
+        }
+        if (showMoveMenu) {
+          const p = computeToolbarMenuPos(moreActionsMenuRef.current, 240, isMobile, 360);
+          if (p) next.move = p;
+        }
+        if (showTagMenu) {
+          const p = computeToolbarMenuPos(moreActionsMenuRef.current, 240, isMobile, 380);
+          if (p) next.tag = p;
+        }
+        return next;
+      });
+    };
+    const isInsideAny = (target: Node, refs: Array<React.RefObject<HTMLDivElement | null>>) =>
+      refs.some((r) => Boolean(r.current && r.current.contains(target)));
+
     const handleMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (showMoreActionsMenu && moreActionsMenuRef.current && !moreActionsMenuRef.current.contains(target)) {
+      if (
+        showMoreActionsMenu &&
+        !isInsideAny(target, [moreActionsMenuRef, moreActionsPortalRef])
+      ) {
         setShowMoreActionsMenu(false);
       }
-      if (showViewsMenu && viewsMenuRef.current && !viewsMenuRef.current.contains(target)) {
+      if (showViewsMenu && !isInsideAny(target, [viewsMenuRef, viewsPortalRef])) {
         setShowViewsMenu(false);
       }
-      if (showMoveMenu && moveMenuRef.current && !moveMenuRef.current.contains(target)) {
+      if (showMoveMenu && !isInsideAny(target, [moveMenuRef, movePortalRef])) {
         setShowMoveMenu(false);
       }
-      if (showTagMenu && tagMenuRef.current && !tagMenuRef.current.contains(target)) {
+      if (showTagMenu && !isInsideAny(target, [tagMenuRef, tagPortalRef])) {
         setShowTagMenu(false);
       }
     };
@@ -956,13 +1053,43 @@ export const MailView: React.FC<MailViewProps> = ({
         setShowTagMenu(false);
       }
     };
+    const handleScroll = (e: Event) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        isInsideAny(target, [moreActionsPortalRef, viewsPortalRef, movePortalRef, tagPortalRef])
+      ) {
+        return;
+      }
+      const affectsAnchor = (anchorEl: HTMLElement | null) =>
+        target === document ||
+        target === window ||
+        (target instanceof Node && Boolean(anchorEl && target.contains(anchorEl)));
+
+      if (showMoreActionsMenu && affectsAnchor(moreActionsMenuRef.current)) {
+        setShowMoreActionsMenu(false);
+      }
+      if (showViewsMenu && affectsAnchor(viewsMenuRef.current)) {
+        setShowViewsMenu(false);
+      }
+      if (showMoveMenu && affectsAnchor(moreActionsMenuRef.current)) {
+        setShowMoveMenu(false);
+      }
+      if (showTagMenu && affectsAnchor(moreActionsMenuRef.current)) {
+        setShowTagMenu(false);
+      }
+    };
     window.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', repositionOpenMenus);
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', repositionOpenMenus);
+      window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [showMoreActionsMenu, showViewsMenu, showMoveMenu, showTagMenu]);
+  }, [showMoreActionsMenu, showViewsMenu, showMoveMenu, showTagMenu, isMobile]);
 
   // Persistent .PST Archives integration
   const [savedPstArchives, setSavedPstArchives] = useState<SavedPstMeta[]>([]);
@@ -983,21 +1110,52 @@ export const MailView: React.FC<MailViewProps> = ({
 
   useEffect(() => {
     if (!showArchivesMenu) return;
+    const repositionArchivesMenu = () => {
+      const p = computeToolbarMenuPos(moreActionsMenuRef.current, 320, isMobile, 460);
+      if (p) setToolbarMenuPos((prev) => ({ ...prev, archives: p }));
+    };
     const handleMouseDown = (e: MouseEvent) => {
-      if (archivesMenuRef.current && !archivesMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const inTrigger = Boolean(archivesMenuRef.current && archivesMenuRef.current.contains(target));
+      const inPortal = Boolean(
+        archivesPortalRef.current && archivesPortalRef.current.contains(target)
+      );
+      if (!inTrigger && !inPortal) {
         setShowArchivesMenu(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setShowArchivesMenu(false);
     };
+    const handleScroll = (e: Event) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        archivesPortalRef.current &&
+        archivesPortalRef.current.contains(target)
+      ) {
+        return;
+      }
+      const affectsAnchor =
+        target === document ||
+        target === window ||
+        (target instanceof Node &&
+          Boolean(moreActionsMenuRef.current && target.contains(moreActionsMenuRef.current)));
+      if (affectsAnchor) {
+        setShowArchivesMenu(false);
+      }
+    };
     window.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', repositionArchivesMenu);
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', repositionArchivesMenu);
+      window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [showArchivesMenu]);
+  }, [showArchivesMenu, isMobile]);
   const [showSidebarNewPst, setShowSidebarNewPst] = useState(false);
   const [sidebarNewPstName, setSidebarNewPstName] = useState('');
   const [activePstConsultation, setActivePstConsultation] = useState<{
@@ -9278,7 +9436,12 @@ export const MailView: React.FC<MailViewProps> = ({
               <div ref={moreActionsMenuRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => setShowMoreActionsMenu((v) => !v)}
+                  onClick={() => {
+                    if (!showMoreActionsMenu) {
+                      openToolbarMenuPositioned('more', moreActionsMenuRef.current, 208, true);
+                    }
+                    setShowMoreActionsMenu((v) => !v);
+                  }}
                   aria-expanded={showMoreActionsMenu}
                   className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                   title="Altre azioni"
@@ -9286,32 +9449,53 @@ export const MailView: React.FC<MailViewProps> = ({
                 >
                   <MoreHorizontal className="h-4 w-4" />
                 </button>
-                {showMoreActionsMenu && (
-                  <div className="absolute right-0 top-11 z-40 w-52 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreActionsMenu(false);
-                        setMailMergeOpen(true);
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-700"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5" />
-                      Mail Merge
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreActionsMenu(false);
-                        msgOpenInputRef.current?.click();
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                      Apri .MSG / .EML
-                    </button>
-                  </div>
-                )}
+                {showMoreActionsMenu &&
+                  typeof document !== 'undefined' &&
+                  (() => {
+                    const pos =
+                      toolbarMenuPos.more ??
+                      computeToolbarMenuPos(moreActionsMenuRef.current, 208, true);
+                    if (!pos) return null;
+                    return createPortal(
+                      <div
+                        ref={moreActionsPortalRef}
+                        style={{
+                          position: 'fixed',
+                          top: pos.top,
+                          bottom: pos.bottom,
+                          left: pos.left,
+                          width: pos.width,
+                          maxHeight: pos.maxHeight,
+                          zIndex: 9999,
+                        }}
+                        className="zeno-scroll overflow-y-auto rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMoreActionsMenu(false);
+                            setMailMergeOpen(true);
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-700"
+                        >
+                          <FileSpreadsheet className="h-3.5 w-3.5" />
+                          Mail Merge
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMoreActionsMenu(false);
+                            msgOpenInputRef.current?.click();
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Apri .MSG / .EML
+                        </button>
+                      </div>,
+                      document.body
+                    );
+                  })()}
               </div>
             </div>
           </div>
@@ -9446,6 +9630,9 @@ export const MailView: React.FC<MailViewProps> = ({
                 setShowMoveMenu(false);
                 setShowTagMenu(false);
                 setShowArchivesMenu(false);
+                if (!showMoreActionsMenu) {
+                  openToolbarMenuPositioned('more', moreActionsMenuRef.current, 240, false);
+                }
                 setShowMoreActionsMenu((v) => !v);
               }}
               aria-expanded={showMoreActionsMenu}
@@ -9461,8 +9648,27 @@ export const MailView: React.FC<MailViewProps> = ({
               <ChevronDown className="h-3 w-3" />
             </button>
 
-            {showMoreActionsMenu && (
-              <div className="absolute left-0 top-9 z-40 w-60 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+            {showMoreActionsMenu &&
+              typeof document !== 'undefined' &&
+              (() => {
+                const pos =
+                  toolbarMenuPos.more ??
+                  computeToolbarMenuPos(moreActionsMenuRef.current, 240, false);
+                if (!pos) return null;
+                return createPortal(
+                  <div
+                    ref={moreActionsPortalRef}
+                    style={{
+                      position: 'fixed',
+                      top: pos.top,
+                      bottom: pos.bottom,
+                      left: pos.left,
+                      width: pos.width,
+                      maxHeight: pos.maxHeight,
+                      zIndex: 9999,
+                    }}
+                    className="zeno-scroll overflow-y-auto rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                  >
                 <button
                   type="button"
                   disabled={!activeMessage}
@@ -9541,6 +9747,13 @@ export const MailView: React.FC<MailViewProps> = ({
                     setShowMoreActionsMenu(false);
                     setShowTagMenu(false);
                     setShowArchivesMenu(false);
+                    openToolbarMenuPositioned(
+                      'move',
+                      moreActionsMenuRef.current,
+                      240,
+                      isMobile,
+                      360
+                    );
                     setShowMoveMenu(true);
                   }}
                   className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -9558,6 +9771,13 @@ export const MailView: React.FC<MailViewProps> = ({
                     setShowMoreActionsMenu(false);
                     setShowMoveMenu(false);
                     setShowArchivesMenu(false);
+                    openToolbarMenuPositioned(
+                      'tag',
+                      moreActionsMenuRef.current,
+                      240,
+                      isMobile,
+                      380
+                    );
                     setShowTagMenu(true);
                   }}
                   className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -9578,6 +9798,13 @@ export const MailView: React.FC<MailViewProps> = ({
                     if (activePstConsultation?.archiveId) {
                       void ensureHydratedPstArchive(activePstConsultation.archiveId);
                     }
+                    openToolbarMenuPositioned(
+                      'archives',
+                      moreActionsMenuRef.current,
+                      320,
+                      isMobile,
+                      460
+                    );
                     setShowArchivesMenu(true);
                   }}
                   className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -9628,14 +9855,35 @@ export const MailView: React.FC<MailViewProps> = ({
                   <Keyboard className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
                   Scorciatoie da tastiera (?)
                 </button>
-              </div>
-            )}
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
 
           {/* Anchor containers for existing Move / Tag / Archives .PST popovers */}
           <div ref={moveMenuRef} className="relative">
-            {showMoveMenu && (
-              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+            {showMoveMenu &&
+              typeof document !== 'undefined' &&
+              (() => {
+                const pos =
+                  toolbarMenuPos.move ??
+                  computeToolbarMenuPos(moreActionsMenuRef.current, 240, isMobile, 360);
+                if (!pos) return null;
+                return createPortal(
+                  <div
+                    ref={movePortalRef}
+                    style={{
+                      position: 'fixed',
+                      top: pos.top,
+                      bottom: pos.bottom,
+                      left: pos.left,
+                      width: pos.width,
+                      maxHeight: pos.maxHeight,
+                      zIndex: 9999,
+                    }}
+                    className="zeno-scroll overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                  >
                 {activeFolder !== 'INBOX' && (
                   <button
                     type="button"
@@ -9700,14 +9948,35 @@ export const MailView: React.FC<MailViewProps> = ({
                   <Archive className="h-3.5 w-3.5" />
                   <span>Sposta in archivio .PST...</span>
                 </button>
-              </div>
-            )}
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
 
           {/* Tag / Category Dropdown Anchor */}
           <div ref={tagMenuRef} className="relative">
-            {showTagMenu && (
-              <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+            {showTagMenu &&
+              typeof document !== 'undefined' &&
+              (() => {
+                const pos =
+                  toolbarMenuPos.tag ??
+                  computeToolbarMenuPos(moreActionsMenuRef.current, 240, isMobile, 380);
+                if (!pos) return null;
+                return createPortal(
+                  <div
+                    ref={tagPortalRef}
+                    style={{
+                      position: 'fixed',
+                      top: pos.top,
+                      bottom: pos.bottom,
+                      left: pos.left,
+                      width: pos.width,
+                      maxHeight: pos.maxHeight,
+                      zIndex: 9999,
+                    }}
+                    className="zeno-scroll overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                  >
                 {userTagLabels.length === 0 ? (
                   <p className="px-3 py-2 text-xs text-slate-500">
                     Nessun tag creato. Creane uno sotto:
@@ -9786,14 +10055,35 @@ export const MailView: React.FC<MailViewProps> = ({
                     ))}
                   </div>
                 </div>
-              </div>
-            )}
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
 
           {/* Archivi (.PST) Quick Consultation & Move Dropdown Anchor */}
           <div ref={archivesMenuRef} className="relative">
-            {showArchivesMenu && (
-              <div className="absolute left-0 top-9 z-30 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-800">
+            {showArchivesMenu &&
+              typeof document !== 'undefined' &&
+              (() => {
+                const pos =
+                  toolbarMenuPos.archives ??
+                  computeToolbarMenuPos(moreActionsMenuRef.current, 320, isMobile, 460);
+                if (!pos) return null;
+                return createPortal(
+                  <div
+                    ref={archivesPortalRef}
+                    style={{
+                      position: 'fixed',
+                      top: pos.top,
+                      bottom: pos.bottom,
+                      left: pos.left,
+                      width: pos.width,
+                      maxHeight: pos.maxHeight,
+                      zIndex: 9999,
+                    }}
+                    className="zeno-scroll overflow-y-auto overflow-x-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                  >
                 {targetThreadIds.length > 0 && !activePstConsultation && (
                   <div className="border-b border-slate-100 bg-sky-50/70 p-2 dark:border-slate-700 dark:bg-sky-950/30">
                     <button
@@ -10076,8 +10366,10 @@ export const MailView: React.FC<MailViewProps> = ({
                     );
                   })()
                 )}
-              </div>
-            )}
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
 
           <input
@@ -10103,6 +10395,9 @@ export const MailView: React.FC<MailViewProps> = ({
                 setShowMoveMenu(false);
                 setShowTagMenu(false);
                 setShowArchivesMenu(false);
+                if (!showViewsMenu) {
+                  openToolbarMenuPositioned('views', viewsMenuRef.current, 240, true);
+                }
                 setShowViewsMenu((v) => !v);
               }}
               aria-expanded={showViewsMenu}
@@ -10130,8 +10425,27 @@ export const MailView: React.FC<MailViewProps> = ({
               <ChevronDown className="h-3 w-3" />
             </button>
 
-            {showViewsMenu && (
-              <div className="absolute right-0 top-9 z-40 w-60 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+            {showViewsMenu &&
+              typeof document !== 'undefined' &&
+              (() => {
+                const pos =
+                  toolbarMenuPos.views ??
+                  computeToolbarMenuPos(viewsMenuRef.current, 240, true);
+                if (!pos) return null;
+                return createPortal(
+                  <div
+                    ref={viewsPortalRef}
+                    style={{
+                      position: 'fixed',
+                      top: pos.top,
+                      bottom: pos.bottom,
+                      left: pos.left,
+                      width: pos.width,
+                      maxHeight: pos.maxHeight,
+                      zIndex: 9999,
+                    }}
+                    className="zeno-scroll overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                  >
                 <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                   Modalità posta
                 </p>
@@ -10248,8 +10562,10 @@ export const MailView: React.FC<MailViewProps> = ({
                     );
                   })}
                 </div>
-              </div>
-            )}
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
 
           <button
