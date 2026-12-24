@@ -46,6 +46,18 @@ export interface ProjectRoutingSuggestion {
   matchedCode?: string;
 }
 
+export interface SuggestProjectOptions {
+  selfEmails?: Iterable<string>;
+  internalDomains?: Iterable<string>;
+}
+
+export interface NewLifecycleSuggestion {
+  recommendedKind: 'project' | 'lifecycle';
+  reason: string;
+  confidence: number;
+  suggestedCode?: string;
+}
+
 export type OperationalEntityKind = 'code' | 'deadline' | 'amount' | 'counterparty';
 
 export interface OperationalEntity {
@@ -92,6 +104,7 @@ const FREE_EMAIL_DOMAINS = new Set([
   'live.it',
   'icloud.com',
   'me.com',
+  'mac.com',
   'libero.it',
   'alice.it',
   'tim.it',
@@ -99,12 +112,62 @@ const FREE_EMAIL_DOMAINS = new Set([
   'tiscali.it',
   'virgilio.it',
   'fastwebnet.it',
+  'inwind.it',
+  'iol.it',
+  'email.it',
+  'gmx.com',
+  'gmx.net',
+  'proton.me',
+  'protonmail.com',
   'pec.it',
   'legalmail.it',
   'arubapec.it',
+  'aruba.it',
   'poste.it',
   'postecert.it',
+  'cert.legalmail.it',
+  'namirial.it',
+  'infocert.it',
+  'register.it',
+  'telecompost.it',
+  'sicurezzapostale.it',
+  'google.com',
+  'microsoft.com',
+  'apple.com',
+  'linkedin.com',
+  'facebookmail.com',
+  'amazon.it',
+  'amazon.com',
+  'paypal.it',
+  'paypal.com',
+  'github.com',
+  'gitlab.com',
+  'slack.com',
+  'zoom.us',
+  'dropbox.com',
+  'trello.com',
+  'notion.so',
+  'salesforce.com',
+  'mailchimp.com',
+  'sendgrid.net',
+  'brevo.com',
+  'hubspot.com',
+  'zendesk.com',
+  'freshdesk.com',
+  'stripe.com',
 ]);
+
+const AUTOMATED_LOCAL_PART_RE =
+  /^(?:no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?|notifications?|notif|alerts?|newsletter|news|marketing|promo|promotions|automated|auto|system|robot|updates?|digest|calendar[-_.]?notification|drive[-_.]?shares|comments[-_.]?noreply|noreply[-_.]?.+)$/i;
+
+const AUTOMATED_BODY_RE =
+  /\b(?:unsubscribe|disiscriviti|cancella\s+(?:la\s+)?iscrizione|annulla\s+iscrizione|gestisci\s+(?:le\s+tue\s+)?preferenze|ricevi\s+questa\s+email\s+perch[eé]|messaggio\s+generato\s+automaticamente|non\s+rispondere\s+a\s+questa\s+email|this\s+is\s+an\s+automated\s+message|please\s+do\s+not\s+reply|view\s+in\s+browser|visualizza\s+nel\s+browser)\b/i;
+
+const TRIVIAL_NOTIFICATION_SUBJECT_RE =
+  /\b(?:codice\s+di\s+verifica|verification\s+code|one[- ]?time\s+password|\botp\b|reimposta\s+password|reset\s+password|accesso\s+rilevato|new\s+sign[- ]?in|permesso\s+[eè]\s+stato\s+approvato|il\s+tuo\s+permesso|conferma\s+iscrizione|benvenuto\s+in|newsletter|webinar|sconto|promozione|aggiornamento\s+(?:privacy|termini)|privacy\s+policy|terms\s+of\s+service|backup\s+completato|riepilogo\s+settimanale|ricevuta\s+di\s+(?:accettazione|avvenuta\s+consegna))\b/i;
+
+const FORMAL_REQUEST_RE =
+  /\b(?:richiesta\s+(?:di\s+)?(?:offerta|preventivo|assistenza|intervento|documentazione|quotazione)|invio\s+(?:offerta|preventivo|ordine|contratto|fattura|documentazione)|conferma\s+(?:d'ordine|ordine)|commessa|contratto|capitolato|bando\s+di\s+gara|gara\s+d'appalto|affidamento|incarico|diffida|contestazione|segnalazione\s+guasto|apertura\s+ticket|sopralluogo|appalto|fornitura)\b/i;
 
 function stripHtmlToPlainText(html: string): string {
   if (!html) return '';
@@ -142,10 +205,106 @@ function extractDomain(email: string): string {
 function isCorporateDomain(domain: string): boolean {
   if (!domain || !domain.includes('.')) return false;
   if (FREE_EMAIL_DOMAINS.has(domain)) return false;
-  if (domain.startsWith('pec.') || domain.includes('.pec.') || domain.startsWith('cert.')) {
+  if (
+    domain.startsWith('pec.') ||
+    domain.includes('.pec.') ||
+    domain.startsWith('cert.') ||
+    domain.includes('.cert.') ||
+    domain.endsWith('.googleusercontent.com') ||
+    domain.endsWith('.amazonses.com') ||
+    domain.endsWith('.mailgun.org')
+  ) {
     return false;
   }
   return true;
+}
+
+function isAutomatedEmail(email: string): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx <= 0) return false;
+  const local = clean.slice(0, atIdx);
+  return AUTOMATED_LOCAL_PART_RE.test(local);
+}
+
+function buildOwnIdentitySets(options?: SuggestProjectOptions): {
+  ownEmails: Set<string>;
+  ownDomains: Set<string>;
+} {
+  const ownEmails = new Set<string>();
+  const ownDomains = new Set<string>();
+  if (options?.selfEmails) {
+    for (const raw of options.selfEmails) {
+      const clean = (raw || '').trim().toLowerCase();
+      if (!clean) continue;
+      ownEmails.add(clean);
+      const dom = extractDomain(clean);
+      if (isCorporateDomain(dom)) {
+        ownDomains.add(dom);
+      }
+    }
+  }
+  if (options?.internalDomains) {
+    for (const rawDom of options.internalDomains) {
+      const dom = (rawDom || '').trim().toLowerCase().replace(/^@+/, '');
+      if (isCorporateDomain(dom)) {
+        ownDomains.add(dom);
+      }
+    }
+  }
+  return { ownEmails, ownDomains };
+}
+
+function isOwnDomain(domain: string, ownDomains: Set<string>): boolean {
+  if (!domain || ownDomains.size === 0) return false;
+  if (ownDomains.has(domain)) return true;
+  for (const own of ownDomains) {
+    if (domain.endsWith(`.${own}`)) return true;
+  }
+  return false;
+}
+
+function isExternalRelevantEmail(
+  email: string,
+  ownEmails: Set<string>,
+  ownDomains: Set<string>
+): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean || !clean.includes('@')) return false;
+  if (ownEmails.has(clean)) return false;
+  if (isAutomatedEmail(clean)) return false;
+  const dom = extractDomain(clean);
+  if (!isCorporateDomain(dom)) return false;
+  if (isOwnDomain(dom, ownDomains)) return false;
+  return true;
+}
+
+function isAutomatedOrNewsletterThread(thread: ThreadSummary): boolean {
+  const last = thread.lastMessage;
+  if (!last) return true;
+  const subject = last.subject || '';
+  if (TRIVIAL_NOTIFICATION_SUBJECT_RE.test(subject)) return true;
+  if (isAutomatedEmail(last.fromEmail || '')) return true;
+  const plainSample = `${last.snippet || ''}\n${getMessagePlainText(last).slice(0, 3500)}`;
+  if (AUTOMATED_BODY_RE.test(plainSample)) return true;
+  return false;
+}
+
+function stripQuotedOrSignatureText(text: string): string {
+  if (!text) return '';
+  const cutMarkers = [
+    /^-{2,}\s*(?:Forwarded message|Messaggio inoltrato|Original Message|Messaggio originale)/im,
+    /^Inizio messaggio inoltrato:/im,
+    /^Il\s+[\s\S]{5,80}\s+ha\s+scritto:/im,
+    /^On\s+[\s\S]{5,80}\s+wrote:/im,
+    /^--\s*$/m,
+  ];
+  let cutIdx = text.length;
+  for (const re of cutMarkers) {
+    const idx = text.search(re);
+    if (idx >= 0 && idx < cutIdx) cutIdx = idx;
+  }
+  return text.slice(0, cutIdx).trim();
 }
 
 function parseRawSenderValue(raw: string): { name: string; email: string } | null {
@@ -375,27 +534,49 @@ function extractCandidateCodes(text: string): string[] {
   const patterns = [
     /\[?\bIDPCD\s*[:=-]\s*([A-Z0-9_./-]{3,32})\]?/gi,
     /\b(\d{2}-\d{3}-\d{2,4})\b/g,
-    /\b(0\d{5}|\d{6})\b/g,
-    /\b(?:commessa|ordine|offerta|pratica|rif\.?)\s*(?:n\.?|nr\.?|#|:)?\s*([A-Z0-9][A-Z0-9_./-]{3,20})/gi,
+    /(?:^|[\s|\[(\-])(0\d{5})(?:$|[\s|\])\-,.:])/g,
+    /\b(?:commessa|ordine|offerta|pratica|preventivo|contratto|ticket|rif\.?\s*progetto)\s*(?:n\.?|nr\.?|#|:)?\s*([A-Z0-9][A-Z0-9_./-]{3,20})/gi,
   ];
   for (const re of patterns) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
       const val = (m[1] || m[0]).trim();
-      if (val.length >= 4) out.add(val.toUpperCase());
+      if (val.length >= 4 && /\d/.test(val)) {
+        out.add(val.toUpperCase());
+      }
     }
   }
   return Array.from(out);
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholeTokenCaseInsensitive(haystackUpper: string, refUpper: string): boolean {
+  if (!refUpper || refUpper.length < 4) return false;
+  const re = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExp(refUpper)}(?:$|[^A-Z0-9])`);
+  return re.test(haystackUpper);
+}
+
 const ITALIAN_STOPWORDS = new Set([
   'della', 'dello', 'degli', 'delle', 'nella', 'nello', 'negli', 'nelle',
   'sulla', 'sullo', 'sugli', 'sulle', 'questo', 'questa', 'questi', 'queste',
-  'ricerca', 'richiesta', 'email', 'risposta', 'inoltro', 'gentile', 'saluti',
-  'buongiorno', 'buonasera', 'grazie', 'allegato', 'allegati', 'documento',
-  'documentazione', 'messaggio', 'posta', 'certificata', 'nuova', 'corso',
-  'aggiornamento', 'conferma', 'invio', 'progetto', 'pratica', 'ciclo',
+  'ricerca', 'richiesta', 'email', 'risposta', 'inoltro', 'inoltrato', 'oggetto',
+  'gentile', 'gentili', 'spett', 'cordiali', 'saluti', 'buongiorno', 'buonasera',
+  'grazie', 'cortese', 'attesa', 'riscontro', 'allegato', 'allegati', 'allegata',
+  'documento', 'documentazione', 'messaggio', 'posta', 'certificata', 'nuova',
+  'nuovo', 'nuovi', 'corso', 'aggiornamento', 'conferma', 'invio', 'inviato',
+  'inviata', 'progetto', 'pratica', 'ciclo', 'italia', 'servizi', 'gruppo',
+  'azienda', 'ufficio', 'amministrazione', 'cliente', 'fornitore', 'comunicazione',
+  'segreteria', 'avviso', 'scadenza', 'preventivo', 'fattura', 'ordine', 'offerta',
+  'contratto', 'riunione', 'appuntamento', 'domani', 'settimana', 'presente',
+  'seguente', 'riferimento', 'verifica', 'richiedere', 'condivisione', 'interno',
+  'esterna', 'commerciale', 'tecnico', 'operativo', 'reparto', 'nostro', 'nostra',
+  'vostro', 'vostra', 'tutti', 'tutte', 'avere', 'essere', 'stato', 'stata',
+  'primo', 'secondo', 'accettazione', 'consegna', 'ricevuta', 'notifica',
+  'info', 'team', 'staff', 're', 'fw', 'fwd', 'rif',
 ]);
 
 function tokenizeKeywords(text: string): Set<string> {
@@ -412,34 +593,58 @@ function tokenizeKeywords(text: string): Set<string> {
   return out;
 }
 
+const MIN_PROJECT_SUGGESTION_SCORE = 55;
+
 export function suggestProjectForThread(
   thread: ThreadSummary,
-  lifecycles: ZenoEmailLifecycle[]
+  lifecycles: ZenoEmailLifecycle[],
+  options?: SuggestProjectOptions
 ): ProjectRoutingSuggestion | null {
   if (!thread || !lifecycles || lifecycles.length === 0) return null;
   const last = thread.lastMessage;
   if (!last) return null;
 
+  const { ownEmails, ownDomains } = buildOwnIdentitySets(options);
   const subject = last.subject || '';
+  const bodyPrimary = stripQuotedOrSignatureText(getMessagePlainText(last)).slice(0, 3500);
   const snippet = last.snippet || thread.snippet || '';
-  const threadText = `${subject} ${snippet}`;
-  const threadTextUpper = threadText.toUpperCase();
-  const threadCodes = extractCandidateCodes(threadText);
-  const threadKeywords = tokenizeKeywords(subject);
+  const threadHeaderText = `${subject} ${snippet}`;
+  const threadFullText = `${subject} ${bodyPrimary} ${snippet}`;
+  const threadFullUpper = threadFullText.toUpperCase();
+  const threadCodes = extractCandidateCodes(threadFullText);
+  const threadSubjectKeywords = tokenizeKeywords(subject);
+  const threadBodyKeywords = tokenizeKeywords(`${snippet} ${bodyPrimary}`);
+  const isAutomated = isAutomatedOrNewsletterThread(thread);
 
-  const participantEmails = new Set<string>();
-  const participantDomains = new Set<string>();
+  // Collect ONLY external, non-own, non-generic, non-automated header participants
+  const externalParticipantEmails = new Set<string>();
+  const externalParticipantDomains = new Set<string>();
   const msgs = thread.messages?.length ? thread.messages : [last];
   for (const m of msgs) {
     const raw = [m.fromEmail, m.to, m.cc].filter(Boolean).join(',');
     const found = raw.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
     for (const em of found) {
       const low = em.toLowerCase();
-      participantEmails.add(low);
+      if (!isExternalRelevantEmail(low, ownEmails, ownDomains)) continue;
+      externalParticipantEmails.add(low);
       const dom = extractDomain(low);
-      if (isCorporateDomain(dom)) participantDomains.add(dom);
+      if (isCorporateDomain(dom) && !isOwnDomain(dom, ownDomains)) {
+        externalParticipantDomains.add(dom);
+      }
     }
   }
+
+  // Also avoid matching arbitrary non-code words when checking projectRef in text
+  const hasExplicitRefInText = (ref: string): { matched: boolean; inHeader: boolean } => {
+    const clean = (ref || '').trim().toUpperCase();
+    if (!clean || clean.length < 4) return { matched: false, inHeader: false };
+    // Pure alphabetic single words need >= 6 chars to avoid noisy hits
+    const looksLikeCode = /\d/.test(clean) || /[-_/]/.test(clean);
+    if (!looksLikeCode && clean.length < 6) return { matched: false, inHeader: false };
+    const inHeader = containsWholeTokenCaseInsensitive(threadHeaderText.toUpperCase(), clean);
+    const inFull = inHeader || containsWholeTokenCaseInsensitive(threadFullUpper, clean);
+    return { matched: inFull, inHeader };
+  };
 
   let best: ProjectRoutingSuggestion | null = null;
 
@@ -452,48 +657,100 @@ export function suggestProjectForThread(
     let score = 0;
     const reasons: string[] = [];
     let matchedCode: string | undefined;
+    let hasStrongCodeMatch = false;
+    let hasExternalMatch = false;
 
-    const itemRef = (item.projectRef || '').trim().toUpperCase();
-    if (itemRef && itemRef.length >= 4 && threadTextUpper.includes(itemRef)) {
-      score += 100;
-      matchedCode = item.projectRef;
-      reasons.push(`codice ${item.projectRef}`);
+    const itemRef = (item.projectRef || '').trim();
+    const refCheck = itemRef ? hasExplicitRefInText(itemRef) : { matched: false, inHeader: false };
+    if (refCheck.matched) {
+      score += refCheck.inHeader ? 115 : 100;
+      matchedCode = itemRef;
+      hasStrongCodeMatch = true;
+      reasons.push(`codice ${itemRef}`);
     } else {
-      const itemCodes = extractCandidateCodes(`${item.subject || ''} ${item.projectRef || ''}`);
+      const itemCodes = extractCandidateCodes(`${item.subject || ''} ${itemRef}`);
       const commonCode = itemCodes.find((c) => threadCodes.includes(c));
       if (commonCode) {
-        score += 90;
+        score += 95;
         matchedCode = commonCode;
+        hasStrongCodeMatch = true;
         reasons.push(`riferimento ${commonCode}`);
       }
     }
 
+    // For automated/newsletter/receipt threads, only allow explicit strong code matches
+    if (isAutomated && !hasStrongCodeMatch) {
+      continue;
+    }
+
+    // Only consider external corporate counterparty (never own account/domain, free provider, or noreply)
     const cpEmail = (item.counterpartyEmail || '').trim().toLowerCase();
-    if (cpEmail && participantEmails.has(cpEmail)) {
-      score += 40;
-      reasons.push(`contatto ${cpEmail}`);
-    } else if (cpEmail) {
-      const cpDom = extractDomain(cpEmail);
-      if (isCorporateDomain(cpDom) && participantDomains.has(cpDom)) {
+    if (cpEmail && isExternalRelevantEmail(cpEmail, ownEmails, ownDomains)) {
+      if (externalParticipantEmails.has(cpEmail)) {
         score += 28;
-        reasons.push(`dominio ${cpDom}`);
+        hasExternalMatch = true;
+        reasons.push(`contatto ${cpEmail}`);
+      } else {
+        const cpDom = extractDomain(cpEmail);
+        if (
+          isCorporateDomain(cpDom) &&
+          !isOwnDomain(cpDom, ownDomains) &&
+          externalParticipantDomains.has(cpDom)
+        ) {
+          score += 18;
+          hasExternalMatch = true;
+          reasons.push(`dominio ${cpDom}`);
+        }
       }
     }
 
     const itemKeywords = tokenizeKeywords(item.subject || '');
-    let kwOverlap = 0;
+    let subjectKwOverlap = 0;
+    let bodyOnlyKwOverlap = 0;
+    let maxMatchedSubjectKwLen = 0;
     for (const kw of itemKeywords) {
-      if (threadKeywords.has(kw)) kwOverlap += 1;
+      if (threadSubjectKeywords.has(kw)) {
+        subjectKwOverlap += 1;
+        if (kw.length > maxMatchedSubjectKwLen) maxMatchedSubjectKwLen = kw.length;
+      } else if (threadBodyKeywords.has(kw)) {
+        bodyOnlyKwOverlap += 1;
+      }
     }
-    if (kwOverlap >= 2) {
-      score += kwOverlap * 14;
-      reasons.push(`${kwOverlap} parole chiave`);
+    const totalKwOverlap = subjectKwOverlap + bodyOnlyKwOverlap;
+    const subjectOverlapRatio =
+      itemKeywords.size > 0 ? subjectKwOverlap / itemKeywords.size : 0;
+
+    if (subjectKwOverlap >= 2) {
+      score += subjectKwOverlap * 24;
+      reasons.push(`${subjectKwOverlap} parole chiave`);
+    } else if (hasExternalMatch && subjectKwOverlap === 1 && maxMatchedSubjectKwLen >= 5) {
+      score += 28;
+      reasons.push('oggetto coerente');
+    } else if (hasExternalMatch && totalKwOverlap >= 2) {
+      score += 26;
+      reasons.push(`${totalKwOverlap} parole chiave`);
+    } else if (hasStrongCodeMatch && totalKwOverlap >= 1) {
+      score += 12;
     }
 
-    if (item.recordKind === 'project' && score > 0) score += 8;
-    if (item.isClosed) score -= 20;
+    // Multi-signal corroboration bonus (external domain/email + keywords)
+    if (hasExternalMatch && (subjectKwOverlap >= 1 || totalKwOverlap >= 2)) {
+      score += 12;
+    }
 
-    if (score >= 28 && (!best || score > best.score)) {
+    // Require a genuinely reliable signal combination — never suggest on a lone contact/domain
+    const hasReliableMatch =
+      hasStrongCodeMatch ||
+      (hasExternalMatch && (subjectKwOverlap >= 1 || totalKwOverlap >= 2)) ||
+      subjectKwOverlap >= 3 ||
+      (subjectKwOverlap >= 2 && itemKeywords.size >= 2 && subjectOverlapRatio >= 0.6);
+
+    if (!hasReliableMatch) continue;
+
+    if (item.recordKind === 'project') score += 4;
+    if (item.isClosed) score -= hasStrongCodeMatch ? 12 : 25;
+
+    if (score >= MIN_PROJECT_SUGGESTION_SCORE && (!best || score > best.score)) {
       best = {
         item,
         reason: reasons.slice(0, 2).join(' · ') || 'corrispondenza rilevata',
@@ -504,6 +761,108 @@ export function suggestProjectForThread(
   }
 
   return best;
+}
+
+export function suggestNewLifecycleForThread(
+  thread: ThreadSummary,
+  entities: OperationalEntity[],
+  pecInfo: PecForwardAnalysis,
+  options?: SuggestProjectOptions
+): NewLifecycleSuggestion | null {
+  if (!thread || !thread.lastMessage) return null;
+  if (pecInfo.pecKind === 'accettazione' || pecInfo.pecKind === 'consegna') return null;
+  if (isAutomatedOrNewsletterThread(thread)) return null;
+
+  const { ownEmails, ownDomains } = buildOwnIdentitySets(options);
+  const last = thread.lastMessage;
+  const subject = last.subject || '';
+  const bodyPrimary = stripQuotedOrSignatureText(getMessagePlainText(last)).slice(0, 2500);
+  const combined = `${subject}\n${bodyPrimary}`;
+
+  const codeEntities = entities.filter((e) => e.kind === 'code');
+  const amountEntities = entities.filter((e) => e.kind === 'amount');
+  const deadlineEntities = entities.filter((e) => e.kind === 'deadline');
+  const externalCpEntities = entities.filter((e) => {
+    if (e.kind !== 'counterparty') return false;
+    const dom = (e.context || '').trim().toLowerCase();
+    if (!dom || !isCorporateDomain(dom)) return false;
+    if (isOwnDomain(dom, ownDomains)) return false;
+    return true;
+  });
+
+  // Check if at least one external participant exists in the message headers
+  const headerEmails = ([last.fromEmail, last.to, last.cc].filter(Boolean).join(',').match(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+  ) || []).map((e) => e.toLowerCase());
+  const hasExternalHeader = headerEmails.some((em) =>
+    isExternalRelevantEmail(em, ownEmails, ownDomains)
+  );
+
+  const isFormalPec = pecInfo.isPec && pecInfo.pecKind === 'pec';
+  const hasFormalRequest = FORMAL_REQUEST_RE.test(combined);
+  const hasProjectLikeCode = codeEntities.some((e) =>
+    /\b(?:idpcd|commessa|contratto|appalto|\d{2}-\d{3}-\d{2,4}|0\d{5})\b/i.test(e.value)
+  );
+
+  // Avoid suggesting creation on simple forwards without strong concrete signals
+  if (pecInfo.isForward && codeEntities.length === 0 && !isFormalPec) {
+    return null;
+  }
+
+  let confidence = 0;
+  const reasons: string[] = [];
+
+  if (codeEntities.length > 0) {
+    confidence += 40;
+    reasons.push(codeEntities[0].value);
+  }
+  if (isFormalPec) {
+    confidence += 35;
+    reasons.push('PEC formale');
+  }
+  if (hasFormalRequest) {
+    confidence += 22;
+    reasons.push('richiesta operativa');
+  }
+  if (amountEntities.length > 0) {
+    confidence += 18;
+    reasons.push('importo rilevato');
+  }
+  if (deadlineEntities.length > 0) {
+    confidence += 14;
+    reasons.push('scadenza rilevata');
+  }
+  if (externalCpEntities.length > 0 || hasExternalHeader) {
+    confidence += 12;
+  }
+
+  const hasConcreteAnchor =
+    (codeEntities.length > 0 &&
+      (externalCpEntities.length > 0 ||
+        hasExternalHeader ||
+        amountEntities.length > 0 ||
+        deadlineEntities.length > 0 ||
+        isFormalPec ||
+        hasFormalRequest)) ||
+    (isFormalPec &&
+      (codeEntities.length > 0 ||
+        amountEntities.length > 0 ||
+        deadlineEntities.length > 0 ||
+        hasFormalRequest)) ||
+    (hasFormalRequest && amountEntities.length > 0 && deadlineEntities.length > 0 && hasExternalHeader);
+
+  if (!hasConcreteAnchor || confidence < 60) {
+    return null;
+  }
+
+  const recommendedKind: 'project' | 'lifecycle' = hasProjectLikeCode ? 'project' : 'lifecycle';
+
+  return {
+    recommendedKind,
+    reason: reasons.slice(0, 2).join(' · '),
+    confidence,
+    suggestedCode: codeEntities[0]?.value,
+  };
 }
 
 export function extractOperationalEntities(thread: ThreadSummary): OperationalEntity[] {

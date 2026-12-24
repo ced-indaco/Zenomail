@@ -225,6 +225,7 @@ import {
   saveCollapsedInsightsPrefs,
   saveDismissedProjectSuggestion,
   saveWaitingOverride,
+  suggestNewLifecycleForThread,
   suggestProjectForThread,
   type OperationalEntity,
   type ProjectRoutingSuggestion,
@@ -7305,9 +7306,22 @@ export const MailView: React.FC<MailViewProps> = ({
           const isWaitingReply = isThreadWaitingForReply(liveThread);
           const linkedPrjs = projectsByThreadId.get(thread.id) || [];
           const hasAnyLinkedProject = linkedPrjs.length > 0;
+          const hasAnyLinkedLifecycle = Boolean(lifecycleByThreadId.get(thread.id));
+          const isSuggestionDismissed = Boolean(dismissedProjectSuggestions[thread.id]);
           const projectSuggestion =
-            !hasAnyLinkedProject && !dismissedProjectSuggestions[thread.id]
-              ? suggestProjectForThread(liveThread, lifecycles)
+            !hasAnyLinkedProject && !isSuggestionDismissed
+              ? suggestProjectForThread(liveThread, lifecycles, {
+                  selfEmails: selfEmailSet,
+                })
+              : null;
+          const newLifecycleSuggestion =
+            !hasAnyLinkedProject &&
+            !hasAnyLinkedLifecycle &&
+            !isSuggestionDismissed &&
+            !projectSuggestion
+              ? suggestNewLifecycleForThread(liveThread, threadEntities, pecInfo, {
+                  selfEmails: selfEmailSet,
+                })
               : null;
 
           return (
@@ -8230,6 +8244,57 @@ export const MailView: React.FC<MailViewProps> = ({
                   className="rounded p-1 text-slate-500 hover:bg-white/70 hover:text-slate-800 dark:text-slate-300 dark:hover:bg-slate-800"
                   title="Ignora suggerimento per questa conversazione"
                   aria-label="Ignora suggerimento progetto"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* [B] Conservative suggestion to create a new project/lifecycle when no match exists */}
+          {!projectSuggestion && newLifecycleSuggestion && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-1.5 text-xs dark:border-slate-700/80 dark:bg-slate-800/50">
+              <div className="flex min-w-0 items-center gap-2 text-slate-700 dark:text-slate-200">
+                {newLifecycleSuggestion.recommendedKind === 'project' ? (
+                  <FolderKanban className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                ) : (
+                  <Workflow className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                )}
+                <span className="truncate">
+                  {newLifecycleSuggestion.recommendedKind === 'project'
+                    ? 'Nessun progetto collegato · possibile nuovo progetto'
+                    : 'Nessun ciclo collegato · possibile nuovo lifecycle'}
+                  {newLifecycleSuggestion.reason && (
+                    <span className="ml-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      ({newLifecycleSuggestion.reason})
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLifecycleStartMode(newLifecycleSuggestion.recommendedKind);
+                    setLifecycleStartTarget(liveThread);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0F6CBD] hover:border-[#0F6CBD]/50 hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-900 dark:text-[#479EF5] dark:hover:bg-slate-800"
+                >
+                  <Plus className="h-3 w-3" />
+                  {newLifecycleSuggestion.recommendedKind === 'project'
+                    ? 'Crea progetto'
+                    : 'Crea ciclo'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDismissedProjectSuggestions(
+                      saveDismissedProjectSuggestion(userEmail, thread.id)
+                    )
+                  }
+                  className="rounded p-1 text-slate-500 hover:bg-white/70 hover:text-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  title="Ignora suggerimento per questa conversazione"
+                  aria-label="Ignora suggerimento nuovo ciclo"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
