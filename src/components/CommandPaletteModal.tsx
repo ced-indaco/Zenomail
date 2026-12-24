@@ -4,6 +4,7 @@ import {
   CalendarCheck,
   CalendarOff,
   CheckSquare,
+  ExternalLink,
   FileSpreadsheet,
   FileText,
   Filter,
@@ -59,6 +60,7 @@ export type PaletteModuleId =
   | 'portal'
   | 'support'
   | 'gemini'
+  | 'gemini-ia'
   | 'pst'
   | 'whatsapp';
 
@@ -450,10 +452,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       },
       {
         id: 'gemini',
-        title: 'Vai a Gemini AI Studio',
-        subtitle: 'Chat AI completa e analisi documenti',
-        keywords: 'gemini ai workspace chat',
+        title: 'Vai a Zeno tools',
+        subtitle: 'Strumenti AI sulle email e analisi Workspace',
+        keywords: 'zeno tools gemini ai workspace chat',
         icon: <Sparkles className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
+      },
+      {
+        id: 'gemini-ia',
+        title: 'Vai a Gemini IA',
+        subtitle: 'Apri gemini.google.com in una nuova scheda',
+        keywords: 'gemini ia launcher esterno google ai',
+        icon: <ExternalLink className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />,
       },
       {
         id: 'pst',

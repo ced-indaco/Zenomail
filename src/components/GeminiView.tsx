@@ -682,7 +682,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
             includeOpenMailContext: false,
             userName,
             userEmail,
-            activeModuleLabel: 'Gemini Studio',
+            activeModuleLabel: 'Zeno tools',
             contacts,
             model: conv.model,
             attachments: attachedNow,
@@ -1211,7 +1211,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="truncate font-display text-sm font-bold text-slate-900 dark:text-white">
-                Gemini per Google Workspace
+                Zeno tools
               </h2>
               <p className="truncate text-xs text-slate-500 dark:text-slate-400">
                 Assistente AI Business Starter · {userEmail || 'Workspace'}

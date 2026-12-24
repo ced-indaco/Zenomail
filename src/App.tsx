@@ -11,6 +11,7 @@ import {
   CheckSquare,
   ChevronDown,
   Clock,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -163,6 +164,7 @@ import { UserAvatar } from './components/UserAvatar';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import { GeminiPanel } from './components/GeminiPanel';
 import { GeminiView } from './components/GeminiView';
+import { GeminiIaHubView } from './components/GeminiIaHubView';
 import { SupportView } from './components/SupportView';
 import { ThreadsView } from './components/ThreadsView';
 import { PortalView } from './components/PortalView';
@@ -227,6 +229,7 @@ type ActiveModule =
   | 'portal'
   | 'support'
   | 'gemini'
+  | 'gemini-ia'
   | 'pst'
   | 'whatsapp';
 
@@ -2412,7 +2415,8 @@ export default function App() {
     { id: 'rules', label: 'Regole', title: 'Regole Gmail, Tag e Categorie' },
     { id: 'portal', label: 'Portale', title: 'Portale aziendale (ced.gruppoks.it) e app AppSheet' },
     { id: 'support', label: 'Assistenza', title: 'Ticket Assistenza IT (helpdesk@gruppoks.it)' },
-    { id: 'gemini', label: 'Gemini', title: 'Gemini Studio per Google Workspace Business Starter' },
+    { id: 'gemini', label: 'Zeno tools', title: 'Zeno tools — Strumenti AI sulle email e Workspace' },
+    { id: 'gemini-ia', label: 'Gemini IA', title: 'Apri Gemini (gemini.google.com) in una nuova scheda' },
   ];
 
   const toolNavItems: {
@@ -2472,6 +2476,8 @@ export default function App() {
         return <Headset className={cls} />;
       case 'gemini':
         return <Sparkles className={cls} />;
+      case 'gemini-ia':
+        return <ExternalLink className={cls} />;
       case 'pst':
         return <FolderOpen className={cls} />;
       case 'whatsapp':
@@ -4017,6 +4023,19 @@ export default function App() {
               }}
               onWorkspaceMutated={() => setRefreshTrigger((n) => n + 1)}
               onAuthExpired={handleAuthExpired}
+              onNotify={notify}
+            />
+          )}
+
+          {activeModule === 'gemini-ia' && (
+            <GeminiIaHubView
+              userEmail={userEmail}
+              mailContext={activeMailContext}
+              onOpenZenoTools={() => {
+                setActiveModule('gemini');
+                setGeminiOpen(false);
+              }}
+              onOpenMail={() => setActiveModule('mail')}
               onNotify={notify}
             />
           )}
