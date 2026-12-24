@@ -3669,6 +3669,7 @@ export default function App() {
                 void pollInboxUnread();
               }}
               openThreadRequest={openThreadRequest}
+              onClearOpenThreadRequest={() => setOpenThreadRequest(null)}
               targetFolderRequest={targetFolderRequest}
               followUps={followUps}
               onFollowUpsChanged={() => {
@@ -3909,8 +3910,19 @@ export default function App() {
                 setLifecycleStudioState({ open: true, initialTemplateId });
               }}
               onOpenThreadInMail={(gmailThreadId) => {
+                const raw = (gmailThreadId || '').trim();
+                const cleanId = raw.startsWith('thread:')
+                  ? raw.slice('thread:'.length).trim()
+                  : raw;
+                if (!cleanId || cleanId.startsWith('none_')) {
+                  notify('Questo elemento non ha ancora un’email collegata.', 'error');
+                  return;
+                }
+                setOpenThreadRequest((prev) => ({
+                  threadId: cleanId,
+                  nonce: Math.max(Date.now(), (prev?.nonce ?? 0) + 1),
+                }));
                 setActiveModule('mail');
-                setOpenThreadRequest({ threadId: gmailThreadId, nonce: Date.now() });
               }}
               onGoToMail={() => setActiveModule('mail')}
               onComposeReply={(initial) => handleOpenCompose(initial)}

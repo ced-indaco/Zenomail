@@ -1794,11 +1794,13 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
                       const isSelected = selectedCaseId === item.id;
                       const replyCue = renderReplyIndicator(item);
                       const firstThreadId = isProject
-                        ? item.linkedThreadIds[0] ||
+                        ? item.linkedThreadIds.find((id) => Boolean(id && !id.startsWith('none_'))) ||
                           (item.gmailThreadId && !item.gmailThreadId.startsWith('none_')
                             ? item.gmailThreadId
                             : '')
-                        : item.gmailThreadId;
+                        : item.gmailThreadId && !item.gmailThreadId.startsWith('none_')
+                        ? item.gmailThreadId
+                        : '';
                       return (
                         <div
                           key={item.id}
@@ -2051,8 +2053,27 @@ export const LifecycleView: React.FC<LifecycleViewProps> = ({
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => onOpenThreadInMail(selectedCase.gmailThreadId)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  disabled={
+                    !selectedCase.gmailThreadId ||
+                    selectedCase.gmailThreadId.startsWith('none_')
+                  }
+                  onClick={() => {
+                    if (
+                      !selectedCase.gmailThreadId ||
+                      selectedCase.gmailThreadId.startsWith('none_')
+                    ) {
+                      onNotify('Questo elemento non ha ancora un’email collegata.', 'error');
+                      return;
+                    }
+                    onOpenThreadInMail(selectedCase.gmailThreadId);
+                  }}
+                  title={
+                    !selectedCase.gmailThreadId ||
+                    selectedCase.gmailThreadId.startsWith('none_')
+                      ? 'Nessuna email collegata'
+                      : 'Apri conversazione in Mail'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
                   <Mail className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                   Apri in Mail

@@ -361,6 +361,7 @@ interface MailViewProps {
   onScheduledChanged?: () => void;
   onSnoozedChanged?: () => void;
   openThreadRequest?: { threadId: string; nonce: number } | null;
+  onClearOpenThreadRequest?: () => void;
   targetFolderRequest?: { folderId: string; nonce: number } | null;
   followUps?: FollowUpItem[];
   onFollowUpsChanged?: () => void;
@@ -608,6 +609,7 @@ export const MailView: React.FC<MailViewProps> = ({
   onScheduledChanged,
   onSnoozedChanged,
   openThreadRequest,
+  onClearOpenThreadRequest,
   targetFolderRequest,
   followUps: followUpsProp,
   onFollowUpsChanged,
@@ -2830,59 +2832,173 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, []);
 
+  const openThreadDepsRef = useRef({
+    itemCacheKey,
+    mailConversationView,
+    userEmail,
+    effectiveReadingLayout: (isMobile ? 'right' : readingPaneLayout) as ReadingPaneLayout,
+    isMobile,
+    applyLoadedThread,
+    upsertThreadSummaryInList,
+    onAuthExpired,
+    onNotify,
+    onClearOpenThreadRequest,
+    setPeopleViewOpen,
+  });
+  openThreadDepsRef.current = {
+    itemCacheKey,
+    mailConversationView,
+    userEmail,
+    effectiveReadingLayout: (isMobile ? 'right' : readingPaneLayout) as ReadingPaneLayout,
+    isMobile,
+    applyLoadedThread,
+    upsertThreadSummaryInList,
+    onAuthExpired,
+    onNotify,
+    onClearOpenThreadRequest,
+    setPeopleViewOpen,
+  };
+
   useEffect(() => {
     if (!openThreadRequest?.threadId || !token) return;
     if (lastHandledOpenThreadNonceRef.current === openThreadRequest.nonce) return;
     lastHandledOpenThreadNonceRef.current = openThreadRequest.nonce;
-    const tid = openThreadRequest.threadId;
-    let active = true;
+
+    const rawTid = openThreadRequest.threadId.trim();
+    const tid = rawTid.startsWith('thread:') ? rawTid.slice('thread:'.length).trim() : rawTid;
+    const deps = openThreadDepsRef.current;
+
+    if (!tid || tid.startsWith('none_')) {
+      deps.onNotify('Questo elemento non ha ancora un’email collegata.', 'error');
+      deps.onClearOpenThreadRequest?.();
+      return;
+    }
 
     autoReadCancelledRef.current = null;
+    deps.setPeopleViewOpen(false);
     setActivePstConsultation(null);
     setOpenedMsgEmail(null);
+    setInlinePreviewState(null);
+    setQuickReplyTarget(null);
+    if (inlineComposeTargetRef.current?.threadId !== tid) {
+      setInlineComposeTarget(null);
+    }
+    setReaderToolsOpen(false);
     setSelectedThreadId(tid);
     selectedThreadIdRef.current = tid;
     setThreadSummary(null);
 
-    const cKey = itemCacheKey(tid);
-    const cachedFull = threadCacheRef.current.get(cKey);
-    if (cachedFull && cachedFull.messages.length > 0) {
-      applyLoadedThread(cachedFull);
+    const cKey = deps.itemCacheKey(tid);
+    const cachedFull =
+      threadCacheRef.current.get(cKey) ||
+      threadCacheRef.current.get(tid) ||
+      threadCacheRef.current.get(`msg:${tid}`);
+    const hasCachedMessages = Boolean(cachedFull && cachedFull.messages.length > 0);
+    if (cachedFull && hasCachedMessages) {
+      deps.applyLoadedThread(cachedFull);
+      if (!deps.isMobile && deps.effectiveReadingLayout === 'hidden') {
+        readerModalThreadRef.current = cachedFull;
+        setReaderModalThread(cachedFull);
+        setReaderModalLoading(false);
+      }
     }
 
-    setLoadingThread(!(cachedFull && cachedFull.messages.length > 0));
+    setLoadingThread(!hasCachedMessages);
+    if (!deps.isMobile && deps.effectiveReadingLayout === 'hidden' && !hasCachedMessages) {
+      setReaderModalLoading(true);
+    }
+
     void (async () => {
       try {
-        const full = await getThread(token, tid);
-        if (!active) return;
-        threadCacheRef.current.set(cKey, full);
-        if (mailConversationView) {
-          void setCachedThread(userEmail || 'default', full);
+        let full: ThreadSummary | null = null;
+        let lastErr: unknown = null;
+
+        try {
+          full = await getThread(token, tid);
+        } catch (err) {
+          if (err instanceof WorkspaceAuthError) throw err;
+          lastErr = err;
+          // Fallback: stored ID might be a Gmail messageId instead of a threadId
+          try {
+            const single = await getSingleMessageAsThread(token, tid);
+            const realThreadId =
+              single.lastMessage?.threadId || single.messages[0]?.threadId || '';
+            if (realThreadId && realThreadId !== tid) {
+              full = await getThread(token, realThreadId).catch((tErr) => {
+                if (tErr instanceof WorkspaceAuthError) throw tErr;
+                return single;
+              });
+            } else {
+              full = single;
+            }
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof WorkspaceAuthError) throw fallbackErr;
+            lastErr = lastErr || fallbackErr;
+          }
         }
-        upsertThreadSummaryInList(full);
-        if (!cachedFull || !isCachedThreadFresh(cachedFull, full)) {
-          applyLoadedThread(full);
+
+        if (!full) {
+          throw lastErr || new Error('Email non trovata o non accessibile.');
+        }
+
+        const latestDeps = openThreadDepsRef.current;
+        const resolvedId = full.id;
+        threadCacheRef.current.set(latestDeps.itemCacheKey(tid), full);
+        threadCacheRef.current.set(latestDeps.itemCacheKey(resolvedId), full);
+        if (latestDeps.mailConversationView) {
+          void setCachedThread(latestDeps.userEmail || 'default', full);
+        }
+        latestDeps.upsertThreadSummaryInList(full);
+
+        // Guard only against a newer explicit user selection — never against unrelated re-renders
+        if (selectedThreadIdRef.current !== tid && selectedThreadIdRef.current !== resolvedId) {
+          return;
+        }
+        if (resolvedId !== tid) {
+          setSelectedThreadId(resolvedId);
+          selectedThreadIdRef.current = resolvedId;
+        }
+        if (!hasCachedMessages || !isCachedThreadFresh(cachedFull, full)) {
+          latestDeps.applyLoadedThread(full);
+        }
+        if (!latestDeps.isMobile && latestDeps.effectiveReadingLayout === 'hidden') {
+          readerModalThreadRef.current = full;
+          setReaderModalThread(full);
         }
       } catch (err) {
-        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        const latestDeps = openThreadDepsRef.current;
+        if (err instanceof WorkspaceAuthError) {
+          latestDeps.onAuthExpired();
+          return;
+        }
+        if (selectedThreadIdRef.current === tid) {
+          setSelectedThreadId(null);
+          selectedThreadIdRef.current = null;
+          setActiveThread(null);
+          if (readerModalThreadRef.current?.id === tid) {
+            readerModalThreadRef.current = null;
+            setReaderModalThread(null);
+          }
+        }
+        const rawMsg = err instanceof Error ? err.message : '';
+        const isNotFoundOrDenied =
+          /\b(404|not found|403|forbidden|permission|deleted)\b/i.test(rawMsg);
+        latestDeps.onNotify(
+          isNotFoundOrDenied
+            ? 'Email non più disponibile: potrebbe essere stata eliminata, spostata nel Cestino o non accessibile con questo account.'
+            : rawMsg
+            ? `Impossibile aprire la conversazione: ${rawMsg}`
+            : 'Impossibile aprire la conversazione collegata.',
+          'error'
+        );
       } finally {
-        if (active) setLoadingThread(false);
+        const latestDeps = openThreadDepsRef.current;
+        setLoadingThread(false);
+        setReaderModalLoading(false);
+        latestDeps.onClearOpenThreadRequest?.();
       }
     })();
-
-    return () => {
-      active = false;
-    };
-  }, [
-    openThreadRequest?.nonce,
-    openThreadRequest?.threadId,
-    token,
-    userEmail,
-    mailConversationView,
-    itemCacheKey,
-    onAuthExpired,
-    applyLoadedThread,
-  ]);
+  }, [openThreadRequest?.nonce, openThreadRequest?.threadId, token]);
 
   const handleOpenMsgFile = async (file: File) => {
     const lower = file.name.toLowerCase();
@@ -11776,18 +11892,27 @@ export const MailView: React.FC<MailViewProps> = ({
                   </div>
                 </div>
               ) : !activeThread ? (
-                <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200 bg-white text-slate-400 dark:border-slate-800 dark:bg-slate-900">
-                    <MailOpen className="h-7 w-7" />
+                loadingThread && selectedThreadId ? (
+                  <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                    <Loader2 className="h-7 w-7 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
+                    <p className="mt-3 text-sm font-medium text-slate-700 dark:text-slate-200">
+                      Caricamento conversazione in corso…
+                    </p>
                   </div>
-                  <p className="mt-4 font-display text-base font-semibold text-slate-700 dark:text-slate-200">
-                    Seleziona un elemento da leggere
-                  </p>
-                  <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-slate-400">
-                    Fai clic su un messaggio nell’elenco per visualizzare l’intera conversazione,
-                    scaricare gli allegati, esportare in .MSG o .EML oppure rispondere.
-                  </p>
-                </div>
+                ) : (
+                  <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200 bg-white text-slate-400 dark:border-slate-800 dark:bg-slate-900">
+                      <MailOpen className="h-7 w-7" />
+                    </div>
+                    <p className="mt-4 font-display text-base font-semibold text-slate-700 dark:text-slate-200">
+                      Seleziona un elemento da leggere
+                    </p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-slate-400">
+                      Fai clic su un messaggio nell’elenco per visualizzare l’intera conversazione,
+                      scaricare gli allegati, esportare in .MSG o .EML oppure rispondere.
+                    </p>
+                  </div>
+                )
               ) : (
                 renderThreadReaderContent(activeThread, 'pane', loadingThread)
               )}
