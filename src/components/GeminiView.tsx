@@ -368,7 +368,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<GeminiStudioAttachment[]>([]);
   const [loading, setLoading] = useState(false);
-  const [phaseLabel, setPhaseLabel] = useState('Gemini sta elaborando...');
+  const [phaseLabel, setPhaseLabel] = useState('Zeno tools sta elaborando...');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savingDocMsgId, setSavingDocMsgId] = useState<string | null>(null);
   const [savingNoteMsgId, setSavingNoteMsgId] = useState<string | null>(null);
@@ -543,7 +543,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
           },
         ]);
         setDrivePickerOpen(false);
-        onNotify(`"${file.name}" allegato al contesto Gemini.`, 'success');
+        onNotify(`"${file.name}" allegato al contesto Zeno tools.`, 'success');
       } else if (content.kind === 'image' && content.blob) {
         const b64 = await blobToBase64(content.blob);
         setAttachments((prev) => [
@@ -557,10 +557,10 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
           },
         ]);
         setDrivePickerOpen(false);
-        onNotify(`Immagine "${file.name}" allegata a Gemini.`, 'success');
+        onNotify(`Immagine "${file.name}" allegata a Zeno tools.`, 'success');
       } else {
         onNotify(
-          `"${file.name}" è un file binario non testuale. Puoi comunque chiedere a Gemini informazioni su questo file per nome in modalità Workspace.`,
+          `"${file.name}" è un file binario non testuale. Puoi comunque chiedere a Zeno tools informazioni su questo file per nome in modalità Workspace.`,
           'error'
         );
       }
@@ -669,7 +669,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
       setPhaseLabel(
         useWorkspace
           ? 'Analizzo e consulto Zeno Workspace...'
-          : 'Gemini sta preparando la risposta...'
+          : 'Zeno tools sta preparando la risposta...'
       );
 
       try {
@@ -746,7 +746,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
           onAuthExpired();
           return;
         }
-        const msg = err instanceof Error ? err.message : 'Errore richiesta Gemini.';
+        const msg = err instanceof Error ? err.message : 'Errore richiesta Zeno tools.';
         onNotify(msg, 'error');
         updateActiveConversation((c) => ({
           ...c,
@@ -860,8 +860,8 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
         text
           .split('\n')
           .map((l) => l.replace(/^#+\s*/, '').replace(/\*/g, '').trim())
-          .find(Boolean) || 'Documento Gemini';
-      const title = `Gemini - ${firstLine.slice(0, 48)}`;
+          .find(Boolean) || 'Documento Zeno tools';
+      const title = `Zeno tools - ${firstLine.slice(0, 48)}`;
       await createGoogleDocWithContent(token, title, text);
       onWorkspaceMutated();
       onNotify(`Creato Google Doc "${title}" in Docs.`, 'success');
@@ -882,7 +882,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
         text
           .split('\n')
           .map((l) => l.replace(/^#+\s*/, '').replace(/\*/g, '').trim())
-          .find(Boolean) || 'Appunto Gemini';
+          .find(Boolean) || 'Appunto Zeno tools';
       const newNote: ZenoNote = {
         id: `note-${Date.now()}`,
         title: firstLine.slice(0, 60),
@@ -969,7 +969,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
       setListeningMode('recording');
     } catch {
       setListeningMode('idle');
-      onNotify('Consenti l’accesso al microfono nel browser per parlare con Gemini.', 'error');
+      onNotify('Consenti l’accesso al microfono nel browser per parlare con Zeno tools.', 'error');
     }
   };
 
@@ -1087,7 +1087,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F6CBD] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0] whitespace-nowrap"
           >
             <Plus className="h-4 w-4" />
-            Nuova chat Gemini
+            Nuova chat Zeno tools
           </button>
         </div>
 
@@ -1198,7 +1198,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
           <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#0F6CBD] bg-sky-50/90 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-slate-900/90 dark:text-[#479EF5]">
             <Paperclip className="h-7 w-7" />
             <p className="mt-2 font-display text-sm font-bold">
-              Rilascia immagini o file testuali per analizzarli con Gemini
+              Rilascia immagini o file testuali per analizzarli con Zeno tools
             </p>
           </div>
         )}
@@ -1246,7 +1246,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
               }`}
               title={
                 activeConv.workspaceMode
-                  ? 'Attivo: Gemini può leggere Posta, Calendar, Drive, Docs, Fogli, Attività, Contatti e Chat'
+                  ? 'Attivo: Zeno tools può leggere Posta, Calendar, Drive, Docs, Fogli, Attività, Contatti e Chat'
                   : 'Disattivato: chat AI generale veloce senza consultare i dati Workspace'
               }
             >
@@ -1327,7 +1327,7 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
                     {firstName ? `Ciao ${firstName}, cosa prepariamo oggi?` : 'Cosa prepariamo oggi?'}
                   </h1>
                   <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-                    Qui hai tutto lo spazio di Gemini integrato nel tuo ambiente di lavoro: analizza
+                    Qui hai tutto lo spazio di Zeno tools integrato nel tuo ambiente di lavoro: analizza
                     email, agenda Calendar, documenti Drive, Docs e Fogli, allega immagini o file e
                     trasforma ogni risposta in una mail, una nota o un nuovo Google Doc.
                   </p>
@@ -1871,8 +1871,8 @@ export const GeminiView: React.FC<GeminiViewProps> = ({
                 }}
                 placeholder={
                   activeConv.workspaceMode
-                    ? 'Chiedi a Gemini su email, calendario, documenti Drive, attività o allega un file...'
-                    : 'Chiedi a Gemini di scrivere, tradurre, riassumere o generare formule...'
+                    ? 'Chiedi a Zeno tools su email, calendario, documenti Drive, attività o allega un file...'
+                    : 'Chiedi a Zeno tools di scrivere, tradurre, riassumere o generare formule...'
                 }
                 className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F6CBD] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />

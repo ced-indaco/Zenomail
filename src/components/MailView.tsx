@@ -7,7 +7,11 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpDown,
+  Banknote,
   BellOff,
+  Briefcase,
+  Building2,
+  CalendarClock,
   CalendarPlus,
   Check,
   CheckSquare,
@@ -23,6 +27,7 @@ import {
   FileDown,
   FileEdit,
   FileSpreadsheet,
+  FileStack,
   FileText,
   Filter,
   Folder,
@@ -39,6 +44,7 @@ import {
   Inbox,
   Keyboard,
   LayoutGrid,
+  Link2,
   List,
   Loader2,
   Mail,
@@ -52,6 +58,7 @@ import {
   MessagesSquare,
   Minimize2,
   MonitorUp,
+  MoreHorizontal,
   PanelBottom,
   PanelLeftClose,
   PanelLeftOpen,
@@ -69,8 +76,10 @@ import {
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Star,
+  StickyNote,
   Tag,
   Trash2,
   Upload,
@@ -184,8 +193,11 @@ import {
   DriveFile,
   listDriveFiles,
   listTaskLists,
+  loadZenoNotesFromDrive,
+  saveZenoNotesToDrive,
   uploadFileToDrive,
   WorkspaceContact,
+  type ZenoNote,
 } from '../lib/workspaceApis';
 import {
   ensureSnoozedLabelId,
@@ -199,8 +211,24 @@ import {
   FollowUpItem,
   loadFollowUps,
   removeFollowUp,
+  saveFollowUp,
   updateFollowUp,
 } from '../lib/followUpService';
+import {
+  analyzePecAndForward,
+  buildPreReplyBriefing,
+  extractOperationalEntities,
+  extractThreadDocuments,
+  loadCollapsedInsightsPrefs,
+  loadDismissedProjectSuggestions,
+  loadWaitingOverrides,
+  saveCollapsedInsightsPrefs,
+  saveDismissedProjectSuggestion,
+  saveWaitingOverride,
+  suggestProjectForThread,
+  type OperationalEntity,
+  type ProjectRoutingSuggestion,
+} from '../lib/mailInsights';
 import { ZENO_MAIL_MIME, ZenoDraggedMail } from '../lib/zenoDragDrop';
 import {
   AttachmentPreviewModal,
@@ -263,6 +291,7 @@ import {
   type WorkspaceDocLink,
 } from '../lib/workspaceLinks';
 import {
+  addThreadToProject,
   classifyEmailForLifecycle,
   DEFAULT_LIFECYCLE_TEMPLATES,
   LIFECYCLE_COLOR_STYLES,
@@ -637,7 +666,9 @@ export const MailView: React.FC<MailViewProps> = ({
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
-  const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'attachments' | 'sole_to_me'>('all');
+  const [filterMode, setFilterMode] = useState<
+    'all' | 'unread' | 'attachments' | 'sole_to_me' | 'waiting'
+  >('all');
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [localPeopleViewOpen, setLocalPeopleViewOpen] = useState(
     () => peopleViewOpenProp === true
@@ -871,6 +902,67 @@ export const MailView: React.FC<MailViewProps> = ({
     Record<string, boolean>
   >({});
   const [lifecycleInlineBusy, setLifecycleInlineBusy] = useState(false);
+
+  // [1] Toolbar overflow & view switcher dropdowns
+  const [showMoreActionsMenu, setShowMoreActionsMenu] = useState(false);
+  const [showViewsMenu, setShowViewsMenu] = useState(false);
+  const moreActionsMenuRef = useRef<HTMLDivElement>(null);
+  const viewsMenuRef = useRef<HTMLDivElement>(null);
+  const moveMenuRef = useRef<HTMLDivElement>(null);
+  const tagMenuRef = useRef<HTMLDivElement>(null);
+
+  // [5], [6], [7], [8], [9] Mail insights state (safe localStorage fallback)
+  const [insightsPanelsOpen, setInsightsPanelsOpen] = useState<{
+    docsOpen: boolean;
+    entitiesOpen: boolean;
+  }>(() => loadCollapsedInsightsPrefs());
+  const [dismissedProjectSuggestions, setDismissedProjectSuggestions] = useState<
+    Record<string, boolean>
+  >(() => loadDismissedProjectSuggestions(userEmail));
+  const [linkingSuggestedProjectId, setLinkingSuggestedProjectId] = useState<string | null>(null);
+  const [waitingOverrides, setWaitingOverrides] = useState<Record<string, boolean>>(() =>
+    loadWaitingOverrides(userEmail)
+  );
+  const [dismissedBriefings, setDismissedBriefings] = useState<Record<string, boolean>>({});
+  const [savingEntityKey, setSavingEntityKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDismissedProjectSuggestions(loadDismissedProjectSuggestions(userEmail));
+    setWaitingOverrides(loadWaitingOverrides(userEmail));
+  }, [userEmail]);
+
+  useEffect(() => {
+    if (!showMoreActionsMenu && !showViewsMenu && !showMoveMenu && !showTagMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showMoreActionsMenu && moreActionsMenuRef.current && !moreActionsMenuRef.current.contains(target)) {
+        setShowMoreActionsMenu(false);
+      }
+      if (showViewsMenu && viewsMenuRef.current && !viewsMenuRef.current.contains(target)) {
+        setShowViewsMenu(false);
+      }
+      if (showMoveMenu && moveMenuRef.current && !moveMenuRef.current.contains(target)) {
+        setShowMoveMenu(false);
+      }
+      if (showTagMenu && tagMenuRef.current && !tagMenuRef.current.contains(target)) {
+        setShowTagMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMoreActionsMenu(false);
+        setShowViewsMenu(false);
+        setShowMoveMenu(false);
+        setShowTagMenu(false);
+      }
+    };
+    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showMoreActionsMenu, showViewsMenu, showMoveMenu, showTagMenu]);
 
   // Persistent .PST Archives integration
   const [savedPstArchives, setSavedPstArchives] = useState<SavedPstMeta[]>([]);
@@ -3614,11 +3706,29 @@ export const MailView: React.FC<MailViewProps> = ({
     [userTagLabels]
   );
 
+  const isThreadWaitingForReply = useCallback(
+    (t: ThreadSummary): boolean => {
+      if (waitingOverrides[t.id]) return true;
+      const fu = followUpByThreadId.get(t.id);
+      if (fu && (fu.status === 'waiting' || fu.status === 'due')) return true;
+      const lc = lifecycleByThreadId.get(t.id);
+      if (lc && !lc.isClosed && lc.monitorsReply && lc.replyStatus === 'waiting') return true;
+      return false;
+    },
+    [waitingOverrides, followUpByThreadId, lifecycleByThreadId]
+  );
+
+  const waitingThreadsCount = useMemo(
+    () => threads.filter((t) => isThreadWaitingForReply(t)).length,
+    [threads, isThreadWaitingForReply]
+  );
+
   const visibleThreads = useMemo(() => {
     const filtered = threads.filter((t) => {
       if (filterMode === 'unread' && !t.isUnread) return false;
       if (filterMode === 'attachments' && !t.hasAttachments) return false;
       if (filterMode === 'sole_to_me' && !isThreadSoleToMe(t, userEmail)) return false;
+      if (filterMode === 'waiting' && !isThreadWaitingForReply(t)) return false;
       if (
         (activeFolder === 'INBOX' || activeFolder === SOLE_TO_ME_FOLDER_ID) &&
         inboxTagFilterId !== 'ALL' &&
@@ -3629,7 +3739,7 @@ export const MailView: React.FC<MailViewProps> = ({
       return true;
     });
     return [...filtered].sort(compareThreadsNewestFirst);
-  }, [threads, filterMode, activeFolder, inboxTagFilterId, userEmail]);
+  }, [threads, filterMode, activeFolder, inboxTagFilterId, userEmail, isThreadWaitingForReply]);
 
   const targetThreadIds = useMemo(() => {
     if (checkedIds.length > 0) return checkedIds;
@@ -4159,6 +4269,167 @@ export const MailView: React.FC<MailViewProps> = ({
       else onNotify(err instanceof Error ? err.message : 'Impossibile creare attività.', 'error');
     }
   };
+
+  const handleToggleWaitingForReply = useCallback(
+    (thread: ThreadSummary) => {
+      const userKey = userEmail || 'default';
+      const currentlyWaiting = isThreadWaitingForReply(thread);
+      const nextWaiting = !currentlyWaiting;
+      const updatedOverrides = saveWaitingOverride(userKey, thread.id, nextWaiting);
+      setWaitingOverrides(updatedOverrides);
+
+      try {
+        const existingFu = followUpByThreadId.get(thread.id);
+        if (nextWaiting) {
+          const sentMsg = thread.lastMessage;
+          const remindAt = Date.now() + 2 * 24 * 60 * 60 * 1000;
+          if (existingFu) {
+            updateFollowUp(userKey, existingFu.id, {
+              status: 'waiting',
+              remindAt: Math.max(existingFu.remindAt || 0, remindAt),
+              notifiedDue: false,
+            });
+          } else {
+            saveFollowUp(userKey, {
+              id: `fu_${thread.id}_${Date.now()}`,
+              userEmail: userKey,
+              threadId: thread.id,
+              sentMessageId: sentMsg?.id,
+              to: sentMsg?.to || sentMsg?.fromEmail || sentMsg?.fromName || 'Destinatario',
+              subject: sentMsg?.subject || '(Senza oggetto)',
+              snippet: sentMsg?.snippet || thread.snippet || '',
+              sentAt: sentMsg?.internalDate || Date.now(),
+              remindAt,
+              status: 'waiting',
+              createdAt: Date.now(),
+            });
+          }
+          onNotify('Email segnata "In attesa di risposta" (promemoria +2 giorni).', 'success');
+        } else {
+          if (existingFu) {
+            updateFollowUp(userKey, existingFu.id, { status: 'dismissed' });
+          }
+          onNotify('Rimossa dallo stato "In attesa di risposta".', 'success');
+        }
+        setFollowUpItems(loadFollowUps(userKey));
+        onFollowUpsChanged?.();
+      } catch {
+        onNotify(
+          nextWaiting
+            ? 'Segnata localmente "In attesa di risposta".'
+            : 'Rimossa localmente dallo stato "In attesa di risposta".',
+          'success'
+        );
+      }
+    },
+    [userEmail, isThreadWaitingForReply, followUpByThreadId, onFollowUpsChanged, onNotify]
+  );
+
+  const handleAcceptSuggestedProject = useCallback(
+    async (thread: ThreadSummary, suggestion: ProjectRoutingSuggestion) => {
+      if (linkingSuggestedProjectId) return;
+      if (suggestion.item.isClosed) {
+        onOpenLifecycleCase?.(suggestion.item.id);
+        return;
+      }
+      setLinkingSuggestedProjectId(suggestion.item.id);
+      try {
+        const res = await addThreadToProject({
+          project: suggestion.item,
+          thread,
+          selfEmail: userEmail,
+          includeResources: true,
+        });
+        if (res.alreadyLinked) {
+          onNotify(`Conversazione già collegata a “${suggestion.item.subject}”.`, 'success');
+        } else {
+          onNotify(
+            `Collegata a “${suggestion.item.subject}” (+${res.addedAttachments} allegati, +${res.addedDriveLinks} link Drive).`,
+            'success'
+          );
+        }
+        setDismissedProjectSuggestions(saveDismissedProjectSuggestion(userEmail, thread.id));
+      } catch (err) {
+        onNotify(
+          err instanceof Error
+            ? err.message
+            : 'Impossibile collegare al progetto suggerito.',
+          'error'
+        );
+      } finally {
+        setLinkingSuggestedProjectId(null);
+      }
+    },
+    [linkingSuggestedProjectId, userEmail, onOpenLifecycleCase, onNotify]
+  );
+
+  const handleCreateTaskFromEntity = useCallback(
+    async (thread: ThreadSummary, entity: OperationalEntity) => {
+      const busyKey = `task:${entity.id}`;
+      if (savingEntityKey) return;
+      setSavingEntityKey(busyKey);
+      try {
+        const lists = await listTaskLists(token);
+        const defaultListId = lists[0]?.id || '@default';
+        await createTask(token, defaultListId, {
+          title: `${entity.label}: ${entity.value} — ${thread.lastMessage.subject}`.slice(0, 140),
+          notes: `Estratto da email "${thread.lastMessage.subject}"\nMittente: ${thread.lastMessage.fromName} <${thread.lastMessage.fromEmail}>\n${entity.label}: ${entity.value}${entity.context ? ` (${entity.context})` : ''}`,
+        });
+        onNotify(`Task creato per ${entity.label.toLowerCase()} "${entity.value}".`, 'success');
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) onAuthExpired();
+        else onNotify(err instanceof Error ? err.message : 'Impossibile creare il task.', 'error');
+      } finally {
+        setSavingEntityKey(null);
+      }
+    },
+    [savingEntityKey, token, onAuthExpired, onNotify]
+  );
+
+  const handleCreateNoteFromEntity = useCallback(
+    async (thread: ThreadSummary, entity: OperationalEntity) => {
+      const busyKey = `note:${entity.id}`;
+      if (savingEntityKey) return;
+      setSavingEntityKey(busyKey);
+      const noteText = `${entity.label}: ${entity.value}${entity.context ? ` (${entity.context})` : ''}\nEmail: ${thread.lastMessage.subject}\nDa: ${thread.lastMessage.fromName} <${thread.lastMessage.fromEmail}>`;
+      try {
+        const { fileId, notes } = await loadZenoNotesFromDrive(token);
+        const newNote: ZenoNote = {
+          id: `note-ent-${Date.now()}`,
+          title: `${entity.label}: ${entity.value}`.slice(0, 60),
+          content: noteText,
+          color: entity.kind === 'deadline' ? 'amber' : entity.kind === 'amount' ? 'emerald' : 'sky',
+          pinned: false,
+          updatedAt: Date.now(),
+        };
+        await saveZenoNotesToDrive(token, [newNote, ...notes], fileId);
+        onWorkspaceMutated?.();
+        onNotify(`Nota creata in Zeno Note per "${entity.value}".`, 'success');
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else {
+          try {
+            await navigator.clipboard.writeText(noteText);
+            onNotify('Drive non raggiungibile: testo nota copiato negli appunti.', 'success');
+          } catch {
+            onNotify('Impossibile salvare la nota.', 'error');
+          }
+        }
+      } finally {
+        setSavingEntityKey(null);
+      }
+    },
+    [savingEntityKey, token, onWorkspaceMutated, onAuthExpired, onNotify]
+  );
+
+  const toggleInsightsPanel = useCallback((panel: 'docsOpen' | 'entitiesOpen') => {
+    setInsightsPanelsOpen((prev) => {
+      const next = { ...prev, [panel]: !prev[panel] };
+      saveCollapsedInsightsPrefs(next);
+      return next;
+    });
+  }, []);
 
   const handleDownloadAttachment = async (messageId: string, att: EmailAttachment) => {
     setDownloadingAttId(att.attachmentId);
@@ -5887,8 +6158,110 @@ export const MailView: React.FC<MailViewProps> = ({
   const renderInlineReplyComposer = (ownerKey: string) => {
     if (!inlineComposeTarget || inlineComposeTarget.ownerKey !== ownerKey) return null;
 
+    const composeMode = inlineComposeTarget.initial.mode;
+    const briefingKey = `${inlineComposeTarget.threadId || ownerKey}:${inlineComposeTarget.nonce}`;
+    const showBriefing =
+      (composeMode === 'reply' || composeMode === 'replyAll') &&
+      !dismissedBriefings[briefingKey] &&
+      Boolean(activeThread);
+    const briefing = showBriefing && activeThread
+      ? buildPreReplyBriefing(
+          activeThread,
+          contactByEmail,
+          lifecycleByThreadId.get(activeThread.id),
+          projectsByThreadId.get(activeThread.id) || [],
+          userEmail
+        )
+      : null;
+
     return (
-      <div data-zeno-inline-compose={ownerKey} className="mb-4">
+      <div data-zeno-inline-compose={ownerKey} className="mb-4 space-y-2.5">
+        {briefing && (
+          <div className="rounded-xl border border-sky-200 bg-sky-50/85 px-3.5 py-2.5 text-xs dark:border-sky-800/70 dark:bg-sky-950/35">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
+                <Briefcase className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span>Briefing pre-risposta</span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedBriefings((prev) => ({ ...prev, [briefingKey]: true }))
+                }
+                className="rounded p-0.5 text-slate-600 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                title="Chiudi briefing pre-risposta"
+                aria-label="Chiudi briefing pre-risposta"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {briefing.linkedCases.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {briefing.linkedCases.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => onOpenLifecycleCase?.(c.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors hover:opacity-90 ${
+                      c.isClosed
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200'
+                        : 'border-sky-300 bg-white text-[#0F6CBD] dark:border-sky-700 dark:bg-slate-900 dark:text-[#479EF5]'
+                    }`}
+                    title={`Apri ${c.isProject ? 'progetto' : 'ciclo'}: ${c.title}`}
+                  >
+                    <FolderKanban className="h-3 w-3 shrink-0" />
+                    <span className="max-w-[200px] truncate">{c.title}</span>
+                    {c.projectRef && (
+                      <span className="font-mono text-[10px] opacity-85">{c.projectRef}</span>
+                    )}
+                    <span className="text-[10px] font-medium opacity-85">· {c.stageLabel}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {briefing.contactRefs.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-700 dark:text-slate-200">
+                <span className="font-semibold text-slate-800 dark:text-slate-100">Contatti:</span>
+                {briefing.contactRefs.map((ref) => (
+                  <span key={ref.email} className="inline-flex flex-wrap items-center gap-1">
+                    <span className="font-medium text-slate-900 dark:text-white">{ref.name}</span>
+                    <span className="text-slate-600 dark:text-slate-300">&lt;{ref.email}&gt;</span>
+                    {ref.company && (
+                      <span className="text-slate-600 dark:text-slate-300">· {ref.company}</span>
+                    )}
+                    {ref.phone && (
+                      <span className="font-mono text-[10px] text-slate-700 dark:text-slate-200">
+                        · {ref.phone}
+                      </span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {briefing.lastMessages.length > 0 && (
+              <div className="mt-2 space-y-1 border-t border-sky-200/80 pt-2 dark:border-sky-800/60">
+                {briefing.lastMessages.map((lm) => (
+                  <div
+                    key={lm.id}
+                    className="flex flex-wrap items-baseline gap-x-1.5 text-[11px] leading-snug text-slate-700 dark:text-slate-200"
+                  >
+                    <span className="font-semibold text-slate-900 dark:text-white">{lm.sender}</span>
+                    <span className="font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                      ({lm.dateLabel}):
+                    </span>
+                    <span className="min-w-0 flex-1 text-slate-700 dark:text-slate-200">
+                      {lm.excerpt}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <ComposeModal
           key={`${inlineComposeTarget.ownerKey}:${inlineComposeTarget.initial.mode}:${inlineComposeTarget.nonce}`}
           open={true}
@@ -6334,7 +6707,7 @@ export const MailView: React.FC<MailViewProps> = ({
           location: extracted.location || undefined,
         }
       );
-      onNotify('Evento estratto da Gemini e precompilato in Calendar.', 'success');
+      onNotify('Evento estratto con Zeno tools e precompilato in Calendar.', 'success');
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Impossibile estrarre un evento da questa email.';
@@ -6361,11 +6734,11 @@ export const MailView: React.FC<MailViewProps> = ({
       if (found.length === 0) {
         onNotify('Nessun indirizzo fisico, hotel o sede rilevato in questa email.', 'success');
       } else {
-        onNotify(`Rilevat${found.length === 1 ? 'o 1 indirizzo' : `i ${found.length} indirizzi`} con Gemini.`, 'success');
+        onNotify(`Rilevat${found.length === 1 ? 'o 1 indirizzo' : `i ${found.length} indirizzi`} con Zeno tools.`, 'success');
       }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) onAuthExpired();
-      else onNotify('Impossibile estrarre indirizzi con Gemini.', 'error');
+      else onNotify('Impossibile estrarre indirizzi con Zeno tools.', 'error');
     } finally {
       setDetectingLocThreadId(null);
     }
@@ -6767,16 +7140,96 @@ export const MailView: React.FC<MailViewProps> = ({
         )}
 
         {/* Subject Header & Cross-Workspace Actions */}
+        {(() => {
+          const pecInfo = analyzePecAndForward(liveThread);
+          const threadDocs = extractThreadDocuments(liveThread, isAttachmentReferencedInline);
+          const threadEntities = extractOperationalEntities(liveThread);
+          const isWaitingReply = isThreadWaitingForReply(liveThread);
+          const linkedPrjs = projectsByThreadId.get(thread.id) || [];
+          const hasAnyLinkedProject = linkedPrjs.length > 0;
+          const projectSuggestion =
+            !hasAnyLinkedProject && !dismissedProjectSuggestions[thread.id]
+              ? suggestProjectForThread(liveThread, lifecycles)
+              : null;
+
+          return (
         <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0 flex-1">
-              <h1 className="font-display text-lg font-bold leading-snug text-slate-900 dark:text-white">
+              <div className="flex flex-wrap items-center gap-2">
+                {pecInfo.isPec && (
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                      pecInfo.pecKind === 'accettazione'
+                        ? 'border-sky-300 bg-sky-100 text-sky-900 dark:border-sky-700 dark:bg-sky-950/70 dark:text-sky-200'
+                        : pecInfo.pecKind === 'consegna'
+                        ? 'border-emerald-300 bg-emerald-100 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-200'
+                        : 'border-indigo-300 bg-indigo-100 text-indigo-900 dark:border-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-200'
+                    }`}
+                    title="Messaggio di Posta Elettronica Certificata (PEC)"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    {pecInfo.badgeLabel}
+                  </span>
+                )}
+                {pecInfo.isForward && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-900 dark:border-amber-700 dark:bg-amber-950/70 dark:text-amber-200"
+                    title="Conversazione inoltrata"
+                  >
+                    <Forward className="h-3 w-3" />
+                    {pecInfo.forwardDepth > 1 ? `Inoltro ×${pecInfo.forwardDepth}` : 'Inoltro'}
+                  </span>
+                )}
+                {isWaitingReply && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    <Hourglass className="h-3 w-3" />
+                    In attesa di risposta
+                  </span>
+                )}
+              </div>
+              <h1 className="mt-1 font-display text-lg font-bold leading-snug text-slate-900 dark:text-white">
                 {thread.lastMessage.subject}
               </h1>
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              {pecInfo.isForward && (pecInfo.originalSender || pecInfo.forwarder) && (
+                <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1 text-[11px] text-slate-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-slate-100">
+                  {pecInfo.originalSender && (
+                    <span>
+                      <strong className="font-semibold">Mittente reale:</strong>{' '}
+                      {pecInfo.originalSender.name}
+                      {pecInfo.originalSender.email &&
+                        pecInfo.originalSender.email !== pecInfo.originalSender.name.toLowerCase() && (
+                          <span className="text-slate-600 dark:text-slate-300">
+                            {' '}
+                            &lt;{pecInfo.originalSender.email}&gt;
+                          </span>
+                        )}
+                    </span>
+                  )}
+                  {pecInfo.originalSender && pecInfo.forwarder && (
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                  )}
+                  {pecInfo.forwarder && (
+                    <span>
+                      <strong className="font-semibold">Inoltrato da:</strong>{' '}
+                      {pecInfo.forwarder.name}
+                      {pecInfo.forwarder.email &&
+                        pecInfo.forwarder.email !== pecInfo.forwarder.name.toLowerCase() && (
+                          <span className="text-slate-600 dark:text-slate-300">
+                            {' '}
+                            &lt;{pecInfo.forwarder.email}&gt;
+                          </span>
+                        )}
+                    </span>
+                  )}
+                </p>
+              )}
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
                 {activeFolder === 'SENT' && (
                   <>
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    <span className="font-semibold text-slate-800 dark:text-slate-100">
                       A: {resolveThreadRecipientDisplay(liveThread, userEmail, contactByEmail).displayText}
                     </span>
                     <span aria-hidden="true">·</span>
@@ -6882,6 +7335,26 @@ export const MailView: React.FC<MailViewProps> = ({
                 )}
                 <button
                   type="button"
+                  onClick={() => handleToggleWaitingForReply(liveThread)}
+                  aria-pressed={isWaitingReply}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    isWaitingReply
+                      ? 'border-amber-300 bg-amber-100 text-amber-900 hover:bg-amber-200/80 dark:border-amber-700 dark:bg-amber-950/70 dark:text-amber-200'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  }`}
+                  title={
+                    isWaitingReply
+                      ? 'Rimuovi lo stato "In attesa di risposta"'
+                      : 'Segna questa email come "In attesa di risposta" (promemoria follow-up)'
+                  }
+                >
+                  <Hourglass className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <span className="hidden sm:inline">
+                    {isWaitingReply ? 'In attesa' : 'Attendi risposta'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setReaderToolsOpen((open) => !open)}
                   aria-expanded={readerToolsOpen}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
@@ -6919,14 +7392,14 @@ export const MailView: React.FC<MailViewProps> = ({
                 disabled={summarizingThread}
                 onClick={() => void handleSummarizeWithGemini(thread)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
-                title="Riassumi questa conversazione con Gemini"
+                title="Riassumi questa conversazione con Zeno tools"
               >
                 {summarizingThread ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="h-3.5 w-3.5" />
                 )}
-                Riassumi con Gemini
+                Riassumi con Zeno tools
               </button>
               <button
                 type="button"
@@ -7066,7 +7539,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 disabled={extractingEvent}
                 onClick={() => void handleExtractEventWithGemini(thread)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
-                title="Estrai data, titolo e partecipanti con Gemini per Google Calendar"
+                title="Estrai data, titolo e partecipanti con Zeno tools per Google Calendar"
               >
                 {extractingEvent ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -7545,25 +8018,289 @@ export const MailView: React.FC<MailViewProps> = ({
               disabled={detectingLocThreadId === thread.id}
               onClick={() => void handleDetectAddressesWithGemini(thread)}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-              title="Analizza l'email con Gemini per trovare hotel, sedi o indirizzi (a costo €0)"
+              title="Analizza l'email con Zeno tools per trovare hotel, sedi o indirizzi (a costo €0)"
             >
               {detectingLocThreadId === thread.id ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
               ) : (
                 <MapPin className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
               )}
-              Cerca indirizzi con Gemini
+              Cerca indirizzi con Zeno tools
             </button>
           </div>
-        </div>
 
-        {/* Gemini Thread Summary Card */}
+          {/* [6] Non-destructive routing suggestion to Progetti / Lifecycle */}
+          {projectSuggestion && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-3 py-2 text-xs dark:border-sky-800/70 dark:bg-sky-950/35">
+              <div className="flex min-w-0 items-center gap-2 text-slate-800 dark:text-slate-100">
+                <FolderKanban className="h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                <span className="truncate">
+                  Suggerimento Progetti: <strong>“{projectSuggestion.item.subject}”</strong>
+                  <span className="ml-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    ({projectSuggestion.reason})
+                  </span>
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={linkingSuggestedProjectId !== null}
+                  onClick={() => void handleAcceptSuggestedProject(liveThread, projectSuggestion)}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                >
+                  {linkingSuggestedProjectId === projectSuggestion.item.id ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Link2 className="h-3 w-3" />
+                  )}
+                  {projectSuggestion.item.isClosed ? 'Apri' : 'Collega'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenLifecycleCase?.(projectSuggestion.item.id)}
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Apri scheda
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDismissedProjectSuggestions(
+                      saveDismissedProjectSuggestion(userEmail, thread.id)
+                    )
+                  }
+                  className="rounded p-1 text-slate-500 hover:bg-white/70 hover:text-slate-800 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Ignora suggerimento per questa conversazione"
+                  aria-label="Ignora suggerimento progetto"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* [5] Collapsible Thread Attachments & Documents Panel */}
+          {threadDocs.totalCount > 0 && (
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/80 dark:border-slate-700/80 dark:bg-slate-800/45">
+              <button
+                type="button"
+                onClick={() => toggleInsightsPanel('docsOpen')}
+                aria-expanded={insightsPanelsOpen.docsOpen}
+                className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/70 dark:text-slate-100 dark:hover:bg-slate-800/80"
+              >
+                <span className="flex items-center gap-1.5">
+                  <FileStack className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span>Allegati e documenti del thread</span>
+                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 ring-1 ring-slate-200 tabular-nums dark:bg-slate-900 dark:text-slate-200 dark:ring-slate-700">
+                    {threadDocs.totalCount}
+                  </span>
+                  {threadDocs.pdfs.length > 0 && (
+                    <span className="text-[11px] font-medium text-red-700 dark:text-red-300">
+                      · {threadDocs.pdfs.length} PDF
+                    </span>
+                  )}
+                  {threadDocs.emailFiles.length > 0 && (
+                    <span className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                      · {threadDocs.emailFiles.length} .MSG/.EML
+                    </span>
+                  )}
+                  {threadDocs.driveLinks.length > 0 && (
+                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                      · {threadDocs.driveLinks.length} Drive/Docs
+                    </span>
+                  )}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 text-slate-600 transition-transform dark:text-slate-300 ${
+                    insightsPanelsOpen.docsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {insightsPanelsOpen.docsOpen && (
+                <div className="space-y-2 border-t border-slate-200 px-3 py-2.5 text-xs dark:border-slate-700/80">
+                  {[
+                    { title: 'PDF', items: threadDocs.pdfs, cls: 'text-red-700 dark:text-red-300' },
+                    {
+                      title: 'Email allegate (.MSG / .EML)',
+                      items: threadDocs.emailFiles,
+                      cls: 'text-[#0F6CBD] dark:text-[#479EF5]',
+                    },
+                    {
+                      title: 'Altri allegati',
+                      items: threadDocs.otherAttachments,
+                      cls: 'text-slate-700 dark:text-slate-200',
+                    },
+                  ]
+                    .filter((g) => g.items.length > 0)
+                    .map((group) => (
+                      <div key={group.title} className="space-y-1">
+                        <p className={`text-[10px] font-bold uppercase tracking-wide ${group.cls}`}>
+                          {group.title}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {group.items.map((entry) => {
+                            const srcMsg = msgs.find((x) => x.id === entry.messageId) || thread.lastMessage;
+                            const canPrev = isPreviewableAttachment(entry.att.filename, entry.att.mimeType);
+                            return (
+                              <button
+                                key={`${entry.messageId}:${entry.att.attachmentId}`}
+                                type="button"
+                                onClick={() =>
+                                  canPrev
+                                    ? openGmailAttachmentPreview(srcMsg, entry.att)
+                                    : void handleDownloadAttachment(entry.messageId, entry.att)
+                                }
+                                className="inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:border-[#0F6CBD]/50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:border-[#479EF5]/50 dark:hover:text-[#479EF5]"
+                                title={canPrev ? 'Anteprima rapida' : 'Scarica allegato'}
+                              >
+                                <Paperclip className="h-3 w-3 shrink-0 text-slate-500 dark:text-slate-300" />
+                                <span className="truncate">{entry.att.filename}</span>
+                                <span className="shrink-0 font-mono text-[10px] text-slate-600 tabular-nums dark:text-slate-300">
+                                  {formatBytes(entry.att.size)}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+
+                  {threadDocs.driveLinks.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                        Link Drive / Google Docs
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {threadDocs.driveLinks.map((lnk) =>
+                          lnk.workspaceLink ? (
+                            <button
+                              key={lnk.key}
+                              type="button"
+                              onClick={() => setQuickEditWorkspaceLink(lnk.workspaceLink!)}
+                              className="inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50/80 px-2.5 py-1 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
+                              title={`Apri "${lnk.label}" nel pannello interno`}
+                            >
+                              <FileText className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{lnk.label}</span>
+                            </button>
+                          ) : (
+                            <a
+                              key={lnk.key}
+                              href={lnk.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50/80 px-2.5 py-1 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
+                            >
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{lnk.label}</span>
+                            </a>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* [9] Guided Operational Entities Extraction Panel */}
+          {threadEntities.length > 0 && (
+            <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50/70 dark:border-slate-700/80 dark:bg-slate-800/40">
+              <button
+                type="button"
+                onClick={() => toggleInsightsPanel('entitiesOpen')}
+                aria-expanded={insightsPanelsOpen.entitiesOpen}
+                className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/70 dark:text-slate-100 dark:hover:bg-slate-800/80"
+              >
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <span>Entità operative rilevate</span>
+                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 ring-1 ring-slate-200 tabular-nums dark:bg-slate-900 dark:text-slate-200 dark:ring-slate-700">
+                    {threadEntities.length}
+                  </span>
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 text-slate-600 transition-transform dark:text-slate-300 ${
+                    insightsPanelsOpen.entitiesOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {insightsPanelsOpen.entitiesOpen && (
+                <div className="flex flex-wrap gap-1.5 border-t border-slate-200 px-3 py-2.5 dark:border-slate-700/80">
+                  {threadEntities.map((ent) => {
+                    const EntityIcon =
+                      ent.kind === 'deadline'
+                        ? CalendarClock
+                        : ent.kind === 'amount'
+                        ? Banknote
+                        : ent.kind === 'counterparty'
+                        ? Building2
+                        : Tag;
+                    const chipTone =
+                      ent.kind === 'deadline'
+                        ? 'border-amber-200 bg-amber-50/80 text-amber-950 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-100'
+                        : ent.kind === 'amount'
+                        ? 'border-emerald-200 bg-emerald-50/80 text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/35 dark:text-emerald-100'
+                        : ent.kind === 'counterparty'
+                        ? 'border-indigo-200 bg-indigo-50/80 text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950/35 dark:text-indigo-100'
+                        : 'border-sky-200 bg-sky-50/80 text-sky-950 dark:border-sky-800 dark:bg-sky-950/35 dark:text-sky-100';
+                    return (
+                      <div
+                        key={ent.id}
+                        className={`inline-flex max-w-full flex-wrap items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${chipTone}`}
+                      >
+                        <EntityIcon className="h-3 w-3 shrink-0 opacity-85" />
+                        <span className="font-semibold">{ent.label}:</span>
+                        <span className="max-w-[200px] truncate font-mono font-medium">
+                          {ent.value}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={savingEntityKey !== null}
+                          onClick={() => void handleCreateTaskFromEntity(liveThread, ent)}
+                          className="ml-1 inline-flex items-center gap-0.5 rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] ring-1 ring-slate-200 hover:bg-[#0F6CBD] hover:text-white disabled:opacity-50 dark:bg-slate-900 dark:text-[#479EF5] dark:ring-slate-700"
+                          title="Crea Task collegato in Google Tasks"
+                        >
+                          {savingEntityKey === `task:${ent.id}` ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <CheckSquare className="h-2.5 w-2.5" />
+                          )}
+                          Task
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingEntityKey !== null}
+                          onClick={() => void handleCreateNoteFromEntity(liveThread, ent)}
+                          className="inline-flex items-center gap-0.5 rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-50 dark:bg-slate-900 dark:text-slate-200 dark:ring-slate-700"
+                          title="Crea Nota rapida in Zeno Note (con fallback copia appunti)"
+                        >
+                          {savingEntityKey === `note:${ent.id}` ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <StickyNote className="h-2.5 w-2.5" />
+                          )}
+                          Nota
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+          );
+        })()}
+
+        {/* Zeno tools Thread Summary Card */}
         {(summarizingThread || threadSummary) && (
           <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-900/60 dark:bg-sky-950/30">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
                 <Sparkles className="h-4 w-4 text-[#0F6CBD] dark:text-[#479EF5]" />
-                <span>Riepilogo Gemini</span>
+                <span>Riepilogo Zeno tools</span>
               </div>
               <div className="flex items-center gap-1.5">
                 {threadSummary && (
@@ -7579,7 +8316,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       ) : (
                         <Reply className="h-3 w-3" />
                       )}
-                      Bozza risposta con Gemini
+                      Bozza risposta con Zeno tools
                     </button>
                     <button
                       type="button"
@@ -8538,6 +9275,44 @@ export const MailView: React.FC<MailViewProps> = ({
               >
                 <RefreshCw className={`h-4 w-4 ${loadingList ? 'animate-spin' : ''}`} />
               </button>
+              <div ref={moreActionsMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowMoreActionsMenu((v) => !v)}
+                  aria-expanded={showMoreActionsMenu}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  title="Altre azioni"
+                  aria-label="Altre azioni"
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+                {showMoreActionsMenu && (
+                  <div className="absolute right-0 top-11 z-40 w-52 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActionsMenu(false);
+                        setMailMergeOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-700"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" />
+                      Mail Merge
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActionsMenu(false);
+                        msgOpenInputRef.current?.click();
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Apri .MSG / .EML
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -8629,25 +9404,13 @@ export const MailView: React.FC<MailViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setMailMergeOpen(true)}
-            className="mr-1.5 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
-            title="Invia email personalizzate in blocco leggendo un Google Sheet (Mail Merge)"
+            disabled={!activeMessage}
+            onClick={() => activeMessage && void openInlineMessageAction('reply', activeMessage)}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+            title="Rispondi all'email attiva"
           >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Mail Merge</span>
-          </button>
-
-          <div className="h-5 w-px bg-slate-200 dark:bg-slate-800" />
-
-          <button
-            type="button"
-            disabled={targetThreadIds.length === 0}
-            onClick={() => requestTrash(targetThreadIds)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
-            title="Elimina"
-          >
-            <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-            <span className="hidden sm:inline">Elimina</span>
+            <Reply className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <span>Rispondi</span>
           </button>
 
           <button
@@ -8664,60 +9427,213 @@ export const MailView: React.FC<MailViewProps> = ({
           <button
             type="button"
             disabled={targetThreadIds.length === 0}
-            onClick={() => {
-              const selected = visibleThreads.filter((t) => targetThreadIds.includes(t.id));
-              if (selected.length > 0) openSnoozePicker(selected);
-            }}
+            onClick={() => requestTrash(targetThreadIds)}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
-            title="Posticipa email selezionate"
+            title="Elimina"
           >
-            <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-            <span className="hidden lg:inline">Posticipa</span>
+            <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+            <span className="hidden sm:inline">Elimina</span>
           </button>
 
-          <button
-            type="button"
-            disabled={targetThreadIds.length === 0}
-            onClick={() => requestSpam(targetThreadIds)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
-            title="Segna come posta indesiderata"
-          >
-            <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-            <span className="hidden lg:inline">Indesiderata</span>
-          </button>
+          <div className="h-5 w-px bg-slate-200 dark:bg-slate-800" />
 
-          <button
-            type="button"
-            disabled={targetThreadIds.length === 0}
-            onClick={() => requestToggleRead(targetThreadIds, activeAnyUnread)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            {activeAnyUnread ? (
-              <MailOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            ) : (
-              <Mail className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            )}
-            <span className="hidden md:inline">
-              {activeAnyUnread ? 'Segna come letto' : 'Segna da leggere'}
-            </span>
-          </button>
-
-          {/* Move To Dropdown */}
-          <div className="relative">
+          {/* [1] Overflow Actions Menu ("Altro") */}
+          <div ref={moreActionsMenuRef} className="relative">
             <button
               type="button"
-              disabled={targetThreadIds.length === 0}
               onClick={() => {
+                setShowViewsMenu(false);
+                setShowMoveMenu(false);
                 setShowTagMenu(false);
                 setShowArchivesMenu(false);
-                setShowMoveMenu((v) => !v);
+                setShowMoreActionsMenu((v) => !v);
               }}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+              aria-expanded={showMoreActionsMenu}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                showMoreActionsMenu
+                  ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              }`}
+              title="Altre azioni email, organizzazione e strumenti"
             >
-              <FolderInput className="h-3.5 w-3.5 text-slate-500" />
-              <span className="hidden md:inline">Sposta in</span>
+              <MoreHorizontal className="h-3.5 w-3.5" />
+              <span>Altro</span>
               <ChevronDown className="h-3 w-3" />
             </button>
+
+            {showMoreActionsMenu && (
+              <div className="absolute left-0 top-9 z-40 w-60 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  disabled={!activeMessage}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    if (activeMessage) void openInlineMessageAction('replyAll', activeMessage);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Rispondi a tutti
+                </button>
+                <button
+                  type="button"
+                  disabled={!activeMessage}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    if (activeMessage) void openInlineMessageAction('forward', activeMessage);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Inoltra
+                </button>
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+
+                <button
+                  type="button"
+                  disabled={targetThreadIds.length === 0}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    const selected = visibleThreads.filter((t) => targetThreadIds.includes(t.id));
+                    if (selected.length > 0) openSnoozePicker(selected);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  Posticipa
+                </button>
+                <button
+                  type="button"
+                  disabled={targetThreadIds.length === 0}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    requestToggleRead(targetThreadIds, activeAnyUnread);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {activeAnyUnread ? (
+                    <MailOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  ) : (
+                    <Mail className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  )}
+                  {activeAnyUnread ? 'Segna come letto' : 'Segna da leggere'}
+                </button>
+                <button
+                  type="button"
+                  disabled={targetThreadIds.length === 0}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    requestSpam(targetThreadIds);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  Segna come indesiderata
+                </button>
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+
+                <button
+                  type="button"
+                  disabled={targetThreadIds.length === 0}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setShowTagMenu(false);
+                    setShowArchivesMenu(false);
+                    setShowMoveMenu(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderInput className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
+                    Sposta in...
+                  </span>
+                  <ChevronRight className="h-3 w-3 text-slate-500" />
+                </button>
+                <button
+                  type="button"
+                  disabled={targetThreadIds.length === 0}
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setShowMoveMenu(false);
+                    setShowArchivesMenu(false);
+                    setShowTagMenu(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <span className="flex items-center gap-2">
+                    <Tag className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    Tag / Categorie...
+                  </span>
+                  <ChevronRight className="h-3 w-3 text-slate-500" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setShowMoveMenu(false);
+                    setShowTagMenu(false);
+                    setArchivesMenuArchiveId(activePstConsultation?.archiveId || null);
+                    if (activePstConsultation?.archiveId) {
+                      void ensureHydratedPstArchive(activePstConsultation.archiveId);
+                    }
+                    setShowArchivesMenu(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <span className="flex items-center gap-2">
+                    <Database className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    Archivi .PST...
+                  </span>
+                  {savedPstArchives.length > 0 && (
+                    <span className="font-mono text-[10px] font-semibold text-slate-600 tabular-nums dark:text-slate-300">
+                      {savedPstArchives.length}
+                    </span>
+                  )}
+                </button>
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setMailMergeOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-semibold text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-700"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  Mail Merge (da Google Sheet)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    msgOpenInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Apri file .MSG / .EML
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setShortcutsHelpOpen((v) => !v);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Keyboard className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
+                  Scorciatoie da tastiera (?)
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Anchor containers for existing Move / Tag / Archives .PST popovers */}
+          <div ref={moveMenuRef} className="relative">
             {showMoveMenu && (
               <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
                 {activeFolder !== 'INBOX' && (
@@ -8788,23 +9704,8 @@ export const MailView: React.FC<MailViewProps> = ({
             )}
           </div>
 
-          {/* Tag / Category Dropdown */}
-          <div className="relative">
-            <button
-              type="button"
-              disabled={targetThreadIds.length === 0}
-              onClick={() => {
-                setShowMoveMenu(false);
-                setShowArchivesMenu(false);
-                setShowTagMenu((v) => !v);
-              }}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
-              title="Applica o rimuovi Tag / Categorie senza spostare dalla Posta in arrivo"
-            >
-              <Tag className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-              <span className="hidden md:inline">Tag</span>
-              <ChevronDown className="h-3 w-3" />
-            </button>
+          {/* Tag / Category Dropdown Anchor */}
+          <div ref={tagMenuRef} className="relative">
             {showTagMenu && (
               <div className="zeno-scroll absolute left-0 top-9 z-30 max-h-80 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
                 {userTagLabels.length === 0 ? (
@@ -8889,43 +9790,8 @@ export const MailView: React.FC<MailViewProps> = ({
             )}
           </div>
 
-          {/* Archivi (.PST) Quick Consultation & Move Dropdown */}
+          {/* Archivi (.PST) Quick Consultation & Move Dropdown Anchor */}
           <div ref={archivesMenuRef} className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowMoveMenu(false);
-                setShowTagMenu(false);
-                setShowArchivesMenu((v) => {
-                  const next = !v;
-                  if (next) {
-                    setArchivesMenuArchiveId(
-                      activePstConsultation?.archiveId || null
-                    );
-                    if (activePstConsultation?.archiveId) {
-                      void ensureHydratedPstArchive(activePstConsultation.archiveId);
-                    }
-                  }
-                  return next;
-                });
-              }}
-              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                activePstConsultation || showArchivesMenu
-                  ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-              }`}
-              title="Consulta gli archivi .PST salvati, crea nuovi .PST o sposta le email selezionate"
-            >
-              <Database className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-              <span className="hidden md:inline">Archivi</span>
-              {savedPstArchives.length > 0 && (
-                <span className="hidden font-mono text-[10px] text-slate-400 tabular-nums lg:inline">
-                  {savedPstArchives.length}
-                </span>
-              )}
-              <ChevronDown className="h-3 w-3" />
-            </button>
-
             {showArchivesMenu && (
               <div className="absolute left-0 top-9 z-30 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-800">
                 {targetThreadIds.length > 0 && !activePstConsultation && (
@@ -9214,49 +10080,6 @@ export const MailView: React.FC<MailViewProps> = ({
             )}
           </div>
 
-          <div className="hidden h-5 w-px bg-slate-200 dark:bg-slate-800 sm:block" />
-
-          <button
-            type="button"
-            disabled={!activeMessage}
-            onClick={() => activeMessage && void openInlineMessageAction('reply', activeMessage)}
-            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 sm:inline-flex"
-          >
-            <Reply className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            Rispondi
-          </button>
-
-          <button
-            type="button"
-            disabled={!activeMessage}
-            onClick={() => activeMessage && void openInlineMessageAction('replyAll', activeMessage)}
-            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 lg:inline-flex"
-          >
-            <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            Rispondi a tutti
-          </button>
-
-          <button
-            type="button"
-            disabled={!activeMessage}
-            onClick={() => activeMessage && void openInlineMessageAction('forward', activeMessage)}
-            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800 lg:inline-flex"
-          >
-            <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            Inoltra
-          </button>
-
-          <div className="hidden h-5 w-px bg-slate-200 dark:bg-slate-800 xl:block" />
-
-          <button
-            type="button"
-            onClick={() => msgOpenInputRef.current?.click()}
-            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 sm:inline-flex"
-            title="Apri e leggi un file email .msg o .eml dal PC"
-          >
-            <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-            <span>Apri .MSG/.EML</span>
-          </button>
           <input
             ref={msgOpenInputRef}
             type="file"
@@ -9270,121 +10093,164 @@ export const MailView: React.FC<MailViewProps> = ({
           />
         </div>
 
-        {/* Right Ribbon Controls: View Mode (Classic vs Gmail), Reading Pane Layout & Refresh */}
+        {/* Right Ribbon Controls: Compact View Dropdown & Always-Visible Refresh */}
         <div className="flex items-center gap-2">
-          <div
-            className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800"
-            title="Scegli visualizzazione Classica (cartelle), Gmail (categorie) o People View (timeline per persona/gruppo/progetto)"
-          >
+          <div ref={viewsMenuRef} className="relative">
             <button
               type="button"
               onClick={() => {
-                setPeopleViewOpen(false);
-                onChangeMailViewMode('classic');
+                setShowMoreActionsMenu(false);
+                setShowMoveMenu(false);
+                setShowTagMenu(false);
+                setShowArchivesMenu(false);
+                setShowViewsMenu((v) => !v);
               }}
-              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                !peopleViewOpen && mailViewMode === 'classic'
-                  ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
+              aria-expanded={showViewsMenu}
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                showViewsMenu
+                  ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
               }`}
+              title="Cambia vista (Classica, Gmail, People View, Conversazioni, Riquadro di lettura)"
             >
-              <List className="h-3 w-3" />
-              <span>Classica</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPeopleViewOpen(false);
-                setActivePstConsultation(null);
-                onChangeMailViewMode('gmail');
-                if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
-              }}
-              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                !peopleViewOpen && mailViewMode === 'gmail'
-                  ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
-              }`}
-            >
-              <LayoutGrid className="h-3 w-3" />
-              <span>Gmail</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActivePstConsultation(null);
-                setPeopleViewOpen(true);
-              }}
-              className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                peopleViewOpen
-                  ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
-              }`}
-            >
-              <Users className="h-3 w-3" />
-              <span>People View</span>
-            </button>
-          </div>
-
-          {onChangeMailConversationView && (
-            <button
-              type="button"
-              onClick={() => onChangeMailConversationView(!mailConversationView)}
-              className={`hidden shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors md:inline-flex ${
-                mailConversationView
-                  ? 'border-[#0F6CBD]/40 bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5]/40 dark:bg-sky-950/60 dark:text-[#479EF5]'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-              }`}
-              title={
-                mailConversationView
-                  ? 'Conversazioni raggruppate (clicca per vedere messaggi singoli)'
-                  : 'Messaggi singoli (clicca per raggruppare in conversazioni)'
-              }
-            >
-              <MessagesSquare className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">
-                {mailConversationView ? 'Conversazioni' : 'Singole'}
+              {peopleViewOpen ? (
+                <Users className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+              ) : mailViewMode === 'gmail' ? (
+                <LayoutGrid className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+              ) : (
+                <List className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+              )}
+              <span>
+                {peopleViewOpen
+                  ? 'People View'
+                  : mailViewMode === 'gmail'
+                  ? 'Gmail'
+                  : 'Classica'}
               </span>
+              <ChevronDown className="h-3 w-3" />
             </button>
-          )}
 
-          <div className="hidden items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800 md:flex">
-            {[
-              { id: 'right' as const, icon: PanelRight, title: 'Riquadro a destra' },
-              { id: 'bottom' as const, icon: PanelBottom, title: 'Riquadro in basso' },
-              { id: 'hidden' as const, icon: EyeOff, title: 'Nascondi riquadro' },
-            ].map((opt) => {
-              const Icon = opt.icon;
-              return (
+            {showViewsMenu && (
+              <div className="absolute right-0 top-9 z-40 w-60 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  Modalità posta
+                </p>
                 <button
-                  key={opt.id}
                   type="button"
-                  title={opt.title}
-                  onClick={() => onChangeReadingPaneLayout(opt.id)}
-                  className={`rounded p-1 transition-colors ${
-                    readingPaneLayout === opt.id
-                      ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-900 dark:text-[#479EF5]'
-                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+                  onClick={() => {
+                    setShowViewsMenu(false);
+                    setPeopleViewOpen(false);
+                    onChangeMailViewMode('classic');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium ${
+                    !peopleViewOpen && mailViewMode === 'classic'
+                      ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <span className="flex items-center gap-2">
+                    <List className="h-3.5 w-3.5" />
+                    Classica (cartelle)
+                  </span>
+                  {!peopleViewOpen && mailViewMode === 'classic' && <Check className="h-3.5 w-3.5" />}
                 </button>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowViewsMenu(false);
+                    setPeopleViewOpen(false);
+                    setActivePstConsultation(null);
+                    onChangeMailViewMode('gmail');
+                    if (activeFolder !== 'INBOX') setActiveFolder('INBOX');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium ${
+                    !peopleViewOpen && mailViewMode === 'gmail'
+                      ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    Gmail (categorie)
+                  </span>
+                  {!peopleViewOpen && mailViewMode === 'gmail' && <Check className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowViewsMenu(false);
+                    setActivePstConsultation(null);
+                    setPeopleViewOpen(true);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium ${
+                    peopleViewOpen
+                      ? 'bg-sky-50 font-semibold text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Users className="h-3.5 w-3.5" />
+                    People View
+                  </span>
+                  {peopleViewOpen && <Check className="h-3.5 w-3.5" />}
+                </button>
 
-          <button
-            type="button"
-            onClick={() => setShortcutsHelpOpen((v) => !v)}
-            className={`hidden shrink-0 items-center justify-center rounded-lg border p-1.5 transition-colors md:inline-flex ${
-              shortcutsHelpOpen
-                ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-            }`}
-            title="Scorciatoie da tastiera (?)"
-            aria-label="Scorciatoie da tastiera"
-          >
-            <Keyboard className="h-3.5 w-3.5" />
-          </button>
+                {onChangeMailConversationView && (
+                  <>
+                    <div className="my-1.5 border-t border-slate-100 dark:border-slate-700" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowViewsMenu(false);
+                        onChangeMailConversationView(!mailConversationView);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <span className="flex items-center gap-2">
+                        <MessagesSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        Raggruppa conversazioni
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-100">
+                        {mailConversationView ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  </>
+                )}
+
+                <div className="my-1.5 border-t border-slate-100 dark:border-slate-700" />
+                <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  Riquadro di lettura
+                </p>
+                <div className="grid grid-cols-3 gap-1 px-1 pb-0.5">
+                  {[
+                    { id: 'right' as const, icon: PanelRight, label: 'Destra' },
+                    { id: 'bottom' as const, icon: PanelBottom, label: 'Basso' },
+                    { id: 'hidden' as const, icon: EyeOff, label: 'Nascosto' },
+                  ].map((opt) => {
+                    const Icon = opt.icon;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setShowViewsMenu(false);
+                          onChangeReadingPaneLayout(opt.id);
+                        }}
+                        className={`flex flex-col items-center gap-0.5 rounded-lg px-1.5 py-1.5 text-[10px] font-semibold transition-colors ${
+                          readingPaneLayout === opt.id
+                            ? 'bg-sky-50 text-[#0F6CBD] ring-1 ring-[#0F6CBD]/30 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                            : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -10344,7 +11210,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   className="hidden items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 sm:flex dark:border-slate-700 dark:bg-slate-800"
                   title="Formato file usato quando trascini un'email dalla lista in una cartella del PC"
                 >
-                  <span className="px-1 text-[10px] font-medium text-slate-400">Drag:</span>
+                  <span className="px-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                    Drag:
+                  </span>
                   {(['eml', 'msg'] as const).map((fmt) => (
                     <button
                       key={fmt}
@@ -10353,7 +11221,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase transition-colors ${
                         dragFormatState === fmt
                           ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
-                          : 'text-slate-500 hover:text-slate-900 dark:text-slate-300'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
                       }`}
                     >
                       .{fmt}
@@ -10361,12 +11229,16 @@ export const MailView: React.FC<MailViewProps> = ({
                   ))}
                 </div>
 
-                <div className="flex items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
+                <div className="flex flex-wrap items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
                   {[
                     { id: 'all' as const, label: 'Tutti' },
                     { id: 'unread' as const, label: 'Da leggere' },
                     { id: 'attachments' as const, label: 'Allegati' },
                     { id: 'sole_to_me' as const, label: 'Solo per me' },
+                    {
+                      id: 'waiting' as const,
+                      label: waitingThreadsCount > 0 ? `In attesa (${waitingThreadsCount})` : 'In attesa',
+                    },
                   ].map((f) => (
                     <button
                       key={f.id}
@@ -10375,12 +11247,14 @@ export const MailView: React.FC<MailViewProps> = ({
                       title={
                         f.id === 'sole_to_me'
                           ? 'Mostra solo email dove sei l’unico destinatario (A:), ignorando CC/BCC'
+                          : f.id === 'waiting'
+                          ? 'Filtra le email segnate "In attesa di risposta" (follow-up attivi)'
                           : undefined
                       }
                       className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
                         filterMode === f.id
-                          ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                          ? 'bg-white font-semibold text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                          : 'text-slate-700 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white'
                       }`}
                     >
                       {f.label}
@@ -11343,13 +12217,13 @@ export const MailView: React.FC<MailViewProps> = ({
                                         }`}
                                       >
                                         {sentRecip && (
-                                          <span className="mr-1 font-normal text-slate-400 dark:text-slate-500">
+                                          <span className="mr-1 font-medium text-slate-600 dark:text-slate-300">
                                             A:
                                           </span>
                                         )}
                                         {sentRecip ? sentRecip.displayText : last.fromName}
                                         {t.messageCount > 1 && (
-                                          <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400 tabular-nums">
+                                          <span className="ml-1.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums dark:text-slate-300">
                                             ({t.messageCount})
                                           </span>
                                         )}
@@ -11357,7 +12231,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                     </div>
                                     <div className="flex shrink-0 items-center gap-1.5">
                                       {t.hasAttachments && (
-                                        <Paperclip className="h-3 w-3 text-slate-400" />
+                                        <Paperclip className="h-3 w-3 text-slate-500 dark:text-slate-300" />
                                       )}
                                       {rowTick && (
                                         <MessageStatusTicks
@@ -11370,8 +12244,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                           t.isUnread
                                             ? 'font-bold text-[#0F6CBD] dark:text-[#479EF5]'
                                             : isSelected
-                                            ? 'text-slate-600 dark:text-slate-300'
-                                            : 'text-slate-400'
+                                            ? 'font-medium text-slate-700 dark:text-slate-200'
+                                            : 'text-slate-600 dark:text-slate-300'
                                         }`}
                                       >
                                         {formatOutlookDate(last.internalDate)}
@@ -11384,8 +12258,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                 t.isUnread
                                   ? 'font-bold text-slate-950 dark:text-white'
                                   : isSelected
-                                  ? 'font-medium text-slate-900 dark:text-slate-100'
-                                  : 'font-normal text-slate-700 dark:text-slate-300'
+                                  ? 'font-semibold text-slate-950 dark:text-white'
+                                  : 'font-medium text-slate-800 dark:text-slate-200'
                               }`}
                             >
                               {last.subject}
@@ -11393,8 +12267,8 @@ export const MailView: React.FC<MailViewProps> = ({
                             <p
                               className={`mt-0.5 truncate text-[11px] ${
                                 isSelected
-                                  ? 'text-slate-600 dark:text-slate-300'
-                                  : 'text-slate-500 dark:text-slate-400'
+                                  ? 'text-slate-700 dark:text-slate-200'
+                                  : 'text-slate-600 dark:text-slate-300'
                               }`}
                             >
                               {t.snippet}
@@ -11402,7 +12276,18 @@ export const MailView: React.FC<MailViewProps> = ({
                             {(() => {
                               const rowLc = lifecycleByThreadId.get(t.id);
                               const rowProjects = projectsByThreadId.get(t.id) || [];
-                              if (!rowLc && rowProjects.length === 0 && rowTags.length === 0) return null;
+                              const rowPec = analyzePecAndForward(t);
+                              const rowWaiting = isThreadWaitingForReply(t);
+                              if (
+                                !rowLc &&
+                                rowProjects.length === 0 &&
+                                rowTags.length === 0 &&
+                                !rowPec.isPec &&
+                                !rowPec.isForward &&
+                                !rowWaiting
+                              ) {
+                                return null;
+                              }
                               const lcStyle = rowLc
                                 ? LIFECYCLE_COLOR_STYLES[rowLc.stageColor] ||
                                   LIFECYCLE_COLOR_STYLES.blue
@@ -11415,6 +12300,28 @@ export const MailView: React.FC<MailViewProps> = ({
                                 rowLc.replyStatus !== 'replied';
                               return (
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                  {rowPec.isPec && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-1.5 py-0.25 text-[10px] font-bold uppercase text-indigo-900 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200">
+                                      <ShieldCheck className="h-2.5 w-2.5 shrink-0" />
+                                      {rowPec.pecKind === 'accettazione'
+                                        ? 'PEC Acc.'
+                                        : rowPec.pecKind === 'consegna'
+                                        ? 'PEC Cons.'
+                                        : 'PEC'}
+                                    </span>
+                                  )}
+                                  {rowPec.isForward && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-1.5 py-0.25 text-[10px] font-bold uppercase text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
+                                      <Forward className="h-2.5 w-2.5 shrink-0" />
+                                      {rowPec.forwardDepth > 1 ? `Inoltro ×${rowPec.forwardDepth}` : 'Fwd'}
+                                    </span>
+                                  )}
+                                  {rowWaiting && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-1.5 py-0.25 text-[10px] font-semibold text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
+                                      <Hourglass className="h-2.5 w-2.5 shrink-0" />
+                                      In attesa
+                                    </span>
+                                  )}
                                   {rowProjects.slice(0, 2).map((prj) => (
                                     <span
                                       key={prj.id}
