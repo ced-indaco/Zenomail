@@ -22,6 +22,7 @@ import {
   ReplyAll,
   Search,
   Send,
+  ShieldCheck,
   User,
   Users,
   X,
@@ -33,8 +34,10 @@ import { type WorkspaceContact } from '../lib/workspaceApis';
 import { type ZenoPresenceStatus } from '../lib/presenceService';
 import { type ZenoCollabDraft } from '../lib/liveEmailService';
 import {
+  buildMeaningfulPeoplePreview,
   buildPeopleConversationGroups,
   derivePeopleContextInsights,
+  detectPeoplePecKind,
   extractPeopleSharedFiles,
   filterAndSortPeopleGroups,
   formatPeopleDayDivider,
@@ -157,6 +160,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [optimisticReadOverrides, setOptimisticReadOverrides] = useState<Record<string, boolean>>({});
   const [collabToggleOn, setCollabToggleOn] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(!isMobile);
+  const [textFocusMode, setTextFocusMode] = useState(false);
   const [mobilePane, setMobilePane] = useState<'list' | 'timeline' | 'context'>('list');
   const [groupTransitionNotice, setGroupTransitionNotice] = useState<{
     threadId: string;
@@ -448,6 +452,27 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     setExpandedMsgIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   };
 
+  const expandableMessageIds = useMemo(
+    () => (selectedGroup ? selectedGroup.messages.filter((m) => m.isLong).map((m) => m.id) : []),
+    [selectedGroup]
+  );
+
+  const allLongExpanded =
+    expandableMessageIds.length > 0 && expandableMessageIds.every((id) => Boolean(expandedMsgIds[id]));
+
+  const handleToggleExpandAll = () => {
+    if (expandableMessageIds.length === 0) return;
+    setExpandedMsgIds((prev) => {
+      const next = { ...prev };
+      const shouldExpand = !allLongExpanded;
+      for (const id of expandableMessageIds) {
+        if (shouldExpand) next[id] = true;
+        else delete next[id];
+      }
+      return next;
+    });
+  };
+
   const handleSelectGroup = (key: string) => {
     setSelectedGroupKey(key);
     if (isMobile) {
@@ -557,7 +582,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
   const showListCol = !isMobile || mobilePane === 'list';
   const showTimelineCol = !isMobile || mobilePane === 'timeline';
-  const showContextCol = isMobile ? mobilePane === 'context' : contextPanelOpen;
+  const showContextCol = isMobile ? mobilePane === 'context' : contextPanelOpen && !textFocusMode;
 
   const renderFilterTab = (id: PeopleFilterTab, label: string, count: number) => {
     const active = filterTab === id;
@@ -1032,12 +1057,55 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     </button>
                   )}
 
+                  {expandableMessageIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleToggleExpandAll}
+                      className={`inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border px-2 text-[11px] font-semibold transition-colors ${
+                        allLongExpanded
+                          ? 'border-[#0F6CBD]/40 bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5]/40 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                      title={
+                        allLongExpanded
+                          ? 'Comprimi tutti i messaggi lunghi in anteprima'
+                          : 'Espandi tutti i messaggi della conversazione'
+                      }
+                    >
+                      {allLongExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                      <span className="hidden md:inline">
+                        {allLongExpanded ? 'Comprimi tutto' : 'Espandi tutto'}
+                      </span>
+                    </button>
+                  )}
+
+                  {!isMobile && (
+                    <button
+                      type="button"
+                      onClick={() => setTextFocusMode((v) => !v)}
+                      className={`inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border px-2 text-[11px] font-semibold transition-colors ${
+                        textFocusMode
+                          ? 'border-[#0F6CBD]/45 bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5]/45 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                      title="Attiva o disattiva la modalità focus sul testo"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      <span className="hidden xl:inline">Focus</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
                       if (isMobile) {
                         setMobilePane('context');
                       } else {
+                        setTextFocusMode(false);
                         setContextPanelOpen((v) => !v);
                       }
                     }}
@@ -1070,7 +1138,11 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
               {/* Message Timeline */}
               <div className="zeno-scroll min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5">
-                <div className="mx-auto flex max-w-3xl flex-col gap-2.5">
+                <div
+                  className={`mx-auto flex flex-col gap-3 ${
+                    textFocusMode ? 'max-w-4xl' : 'max-w-3xl'
+                  }`}
+                >
                   {selectedGroup.messages.map((m, idx) => {
                     const prev = idx > 0 ? selectedGroup.messages[idx - 1] : null;
                     const dayLabel = formatPeopleDayDivider(m.timestampMs);
@@ -1079,6 +1151,19 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     const isExpanded = Boolean(expandedMsgIds[m.id]);
                     const hasCcOrBcc = m.ccList.length > 0 || m.bccList.length > 0;
                     const nonInlineAttachments = m.attachments.filter((a) => !a.isInline);
+                    const pecKind = detectPeoplePecKind(m);
+                    const pecLabel =
+                      pecKind === 'accettazione'
+                        ? 'PEC · Acc.'
+                        : pecKind === 'consegna'
+                          ? 'PEC · Cons.'
+                          : pecKind === 'pec'
+                            ? 'PEC'
+                            : null;
+                    const collapsedPreviewText = buildMeaningfulPeoplePreview(
+                      m.plainText,
+                      m.previewText
+                    );
                     const timeStr = m.timestampMs
                       ? new Date(m.timestampMs).toLocaleTimeString('it-IT', {
                           hour: '2-digit',
@@ -1089,16 +1174,22 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     return (
                       <React.Fragment key={m.id}>
                         {showDayDivider && dayLabel && (
-                          <div className="my-1.5 flex items-center justify-center">
-                            <span className="rounded-md bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500 shadow-xs dark:bg-slate-800/90 dark:text-slate-400">
+                          <div
+                            className="my-2 flex items-center gap-3"
+                            role="separator"
+                            aria-label={dayLabel}
+                          >
+                            <div className="h-px flex-1 bg-slate-300/80 dark:bg-slate-700/80" />
+                            <span className="shrink-0 rounded-full border border-slate-300/80 bg-white px-3 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-600 shadow-2xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                               {dayLabel}
                             </span>
+                            <div className="h-px flex-1 bg-slate-300/80 dark:bg-slate-700/80" />
                           </div>
                         )}
 
                         {/* [A] Subject change indicator shown only when subject changes */}
                         {m.subjectChanged && (
-                          <div className="mt-1 flex items-center justify-center">
+                          <div className="mt-0.5 flex items-center justify-center">
                             <button
                               type="button"
                               onClick={() => onOpenThreadInStandardView?.(m.threadId)}
@@ -1107,7 +1198,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                                   ? 'Apri il thread completo nella vista standard'
                                   : m.subject
                               }
-                              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-slate-600 shadow-xs transition-colors hover:border-[#0F6CBD]/40 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-[#479EF5]"
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-slate-300/90 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-slate-700 shadow-2xs transition-colors hover:border-[#0F6CBD]/50 hover:text-[#0F6CBD] dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:text-[#7CC0FF]"
                             >
                               <span className="truncate">{m.subject}</span>
                             </button>
@@ -1120,70 +1211,128 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                           }`}
                         >
                           <article
-                            className={`w-full max-w-[88%] rounded-xl border px-3.5 py-2.5 shadow-xs transition-colors sm:max-w-[78%] ${
+                            className={`w-full rounded-xl border px-3.5 py-2.5 shadow-sm transition-colors ${
+                              textFocusMode ? 'max-w-[94%] sm:max-w-[86%]' : 'max-w-[90%] sm:max-w-[80%]'
+                            } ${
                               m.isOutgoing
-                                ? 'border-sky-200/90 bg-[#EAF4FD] text-slate-900 dark:border-sky-800/70 dark:bg-sky-950/45 dark:text-slate-100'
-                                : 'border-slate-200 bg-white text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
+                                ? 'border-[#0F6CBD]/45 border-r-4 border-r-[#0F6CBD] bg-[#DCEEFF] text-slate-950 dark:border-[#479EF5]/45 dark:border-r-[#479EF5] dark:bg-[#0E2E4F] dark:text-slate-50'
+                                : 'border-slate-300 border-l-4 border-l-slate-500 bg-white text-slate-950 dark:border-slate-600 dark:border-l-slate-400 dark:bg-slate-800 dark:text-slate-50'
                             }`}
                           >
-                            {/* Header line: sender + time */}
-                            <div className="flex items-center justify-between gap-2 text-[11px]">
-                              <span
-                                className={`truncate font-semibold ${
+                            {/* Header line: sender + compact PEC/attachment badges + time */}
+                            <div
+                              className={`flex items-center justify-between gap-2 border-b pb-1.5 text-[11px] ${
+                                m.isOutgoing
+                                  ? 'border-[#0F6CBD]/20 dark:border-[#479EF5]/25'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`truncate font-bold ${
+                                    m.isOutgoing
+                                      ? 'text-[#0A4E8C] dark:text-[#7CC0FF]'
+                                      : 'text-slate-900 dark:text-white'
+                                  }`}
+                                >
+                                  {m.isOutgoing ? 'Tu' : m.senderName}
+                                </span>
+                                {m.isOutgoing && (
+                                  <span className="shrink-0 rounded bg-[#0F6CBD]/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#0A4E8C] dark:bg-[#479EF5]/20 dark:text-[#93CDFF]">
+                                    Inviata
+                                  </span>
+                                )}
+                                {pecLabel && (
+                                  <span
+                                    className={`inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${
+                                      pecKind === 'accettazione'
+                                        ? 'border-sky-400/70 bg-sky-100 text-sky-900 dark:border-sky-600 dark:bg-sky-950/70 dark:text-sky-200'
+                                        : pecKind === 'consegna'
+                                          ? 'border-emerald-400/70 bg-emerald-100 text-emerald-900 dark:border-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-200'
+                                          : 'border-indigo-400/70 bg-indigo-100 text-indigo-900 dark:border-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-200'
+                                    }`}
+                                    title="Posta Elettronica Certificata (PEC)"
+                                  >
+                                    <ShieldCheck className="h-2.5 w-2.5" />
+                                    {pecLabel}
+                                  </span>
+                                )}
+                                {nonInlineAttachments.length > 0 && (
+                                  <span
+                                    className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                                      m.isOutgoing
+                                        ? 'bg-white/75 text-[#0A4E8C] dark:bg-slate-900/60 dark:text-[#93CDFF]'
+                                        : 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                                    }`}
+                                    title={`${nonInlineAttachments.length} allegati`}
+                                  >
+                                    <Paperclip className="h-2.5 w-2.5" />
+                                    {nonInlineAttachments.length}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`flex shrink-0 items-center gap-1.5 text-[10px] font-medium ${
                                   m.isOutgoing
-                                    ? 'text-[#0F6CBD] dark:text-[#479EF5]'
-                                    : 'text-slate-800 dark:text-slate-100'
+                                    ? 'text-[#0A4E8C]/85 dark:text-sky-200/90'
+                                    : 'text-slate-600 dark:text-slate-300'
                                 }`}
                               >
-                                {m.isOutgoing ? 'Tu' : m.senderName}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1.5 text-[10px] text-slate-400 dark:text-slate-500">
                                 <span className="font-mono tabular-nums">{timeStr}</span>
-                                {m.isOutgoing && (() => {
-                                  const tick = computeEmailMessageTickState({
-                                    msg: m.message,
-                                    threadMessages: selectedGroup.messages
-                                      .filter((item) => item.threadId === m.threadId)
-                                      .map((item) => item.message),
-                                    userEmail,
-                                  });
-                                  return tick ? (
-                                    <MessageStatusTicks
-                                      state={tick.state}
-                                      tooltip={tick.tooltip}
-                                    />
-                                  ) : null;
-                                })()}
+                                {m.isOutgoing &&
+                                  (() => {
+                                    const tick = computeEmailMessageTickState({
+                                      msg: m.message,
+                                      threadMessages: selectedGroup.messages
+                                        .filter((item) => item.threadId === m.threadId)
+                                        .map((item) => item.message),
+                                      userEmail,
+                                    });
+                                    return tick ? (
+                                      <MessageStatusTicks
+                                        state={tick.state}
+                                        tooltip={tick.tooltip}
+                                      />
+                                    ) : null;
+                                  })()}
                               </div>
                             </div>
 
                             {/* [B] Discreet CC / CCN indicator */}
                             {hasCcOrBcc && (
-                              <div className="mt-1 space-y-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                              <div
+                                className={`mt-1.5 space-y-0.5 text-[10px] ${
+                                  m.isOutgoing
+                                    ? 'text-[#0A4E8C]/85 dark:text-sky-200/85'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
                                 {m.ccList.length > 0 && (
                                   <p className="truncate">
-                                    <span className="font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                                      CC:
-                                    </span>{' '}
+                                    <span className="font-bold uppercase tracking-wide">CC:</span>{' '}
                                     {m.ccList.join(', ')}
                                   </p>
                                 )}
                                 {m.bccList.length > 0 && (
                                   <p className="truncate">
-                                    <span className="font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                                      CCN:
-                                    </span>{' '}
+                                    <span className="font-bold uppercase tracking-wide">CCN:</span>{' '}
                                     {m.bccList.join(', ')}
                                   </p>
                                 )}
                               </div>
                             )}
 
-                            {/* [C] Body with collapsible preview (~2 lines) for long emails */}
-                            <div className="mt-1.5 text-[13px] leading-relaxed text-slate-800 dark:text-slate-100">
+                            {/* [C] Body with guaranteed 2+ meaningful lines preview for collapsed long emails */}
+                            <div
+                              className={`mt-2 min-h-[2.6em] text-[13px] leading-[1.48] ${
+                                m.isOutgoing
+                                  ? 'text-slate-950 dark:text-slate-50'
+                                  : 'text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
                               {m.isLong && !isExpanded ? (
-                                <p className="line-clamp-2 whitespace-pre-line">
-                                  {m.plainText || m.previewText}
+                                <p className="line-clamp-3 whitespace-pre-line break-words">
+                                  {collapsedPreviewText}
                                 </p>
                               ) : (
                                 <p className="whitespace-pre-line break-words">
@@ -1194,22 +1343,26 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
                             {/* Inline attachments & Workspace links */}
                             {(nonInlineAttachments.length > 0 || m.workspaceLinks.length > 0) && (
-                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                                 {nonInlineAttachments.slice(0, isExpanded ? 12 : 3).map((att) => (
                                   <button
                                     key={`${m.id}-${att.attachmentId || att.filename}`}
                                     type="button"
                                     onClick={() => onDownloadAttachment?.(m.id, att)}
                                     disabled={!onDownloadAttachment}
-                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-slate-200/80 bg-white/80 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:border-[#0F6CBD]/50 hover:text-[#0F6CBD] disabled:cursor-default dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
+                                    className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors disabled:cursor-default ${
+                                      m.isOutgoing
+                                        ? 'border-[#0F6CBD]/30 bg-white/90 text-slate-800 hover:border-[#0F6CBD] hover:text-[#0A4E8C] dark:border-[#479EF5]/35 dark:bg-slate-900/75 dark:text-slate-100'
+                                        : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-[#0F6CBD]/60 hover:text-[#0F6CBD] dark:border-slate-600 dark:bg-slate-900/80 dark:text-slate-100'
+                                    }`}
                                     title={att.filename}
                                   >
-                                    <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
+                                    <Paperclip className="h-3 w-3 shrink-0 text-slate-500 dark:text-slate-300" />
                                     <span className="truncate">{att.filename}</span>
                                   </button>
                                 ))}
                                 {!isExpanded && nonInlineAttachments.length > 3 && (
-                                  <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                                  <span className="font-mono text-[10px] font-semibold text-slate-600 tabular-nums dark:text-slate-300">
                                     +{nonInlineAttachments.length - 3}
                                   </span>
                                 )}
@@ -1219,7 +1372,11 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                                     href={link.originalUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-slate-200/80 bg-white/80 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:border-[#0F6CBD]/50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
+                                    className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                                      m.isOutgoing
+                                        ? 'border-[#0F6CBD]/30 bg-white/90 text-slate-800 hover:border-[#0F6CBD] hover:text-[#0A4E8C] dark:border-[#479EF5]/35 dark:bg-slate-900/75 dark:text-slate-100'
+                                        : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-[#0F6CBD]/60 hover:text-[#0F6CBD] dark:border-slate-600 dark:bg-slate-900/80 dark:text-slate-100'
+                                    }`}
                                   >
                                     {getWorkspaceIcon(link.kind)}
                                     <span className="truncate">{link.label}</span>
@@ -1230,20 +1387,24 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
                             {/* Collapse/Expand toggle for long emails */}
                             {m.isLong && (
-                              <div className="mt-1.5 flex items-center justify-end">
+                              <div className="mt-2 flex items-center justify-end">
                                 <button
                                   type="button"
                                   onClick={() => toggleExpandMessage(m.id)}
-                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-[#0F6CBD] hover:bg-sky-100/70 dark:text-[#479EF5] dark:hover:bg-sky-900/40"
+                                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-bold transition-colors ${
+                                    m.isOutgoing
+                                      ? 'text-[#0A4E8C] hover:bg-white/75 dark:text-[#7CC0FF] dark:hover:bg-sky-900/60'
+                                      : 'text-[#0F6CBD] hover:bg-sky-50 dark:text-[#7CC0FF] dark:hover:bg-slate-700'
+                                  }`}
                                 >
                                   {isExpanded ? (
                                     <>
-                                      <ChevronUp className="h-3 w-3" />
+                                      <ChevronUp className="h-3.5 w-3.5" />
                                       <span>Riduci</span>
                                     </>
                                   ) : (
                                     <>
-                                      <ChevronDown className="h-3 w-3" />
+                                      <ChevronDown className="h-3.5 w-3.5" />
                                       <span>Espandi email</span>
                                     </>
                                   )}

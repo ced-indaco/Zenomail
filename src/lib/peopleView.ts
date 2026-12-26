@@ -290,8 +290,65 @@ function matchCollabDraftsForGroup(
   });
 }
 
+const LEADING_GREETING_LINE_RE =
+  /^(?:buongiorno|buonasera|buon\s+pomeriggio|salve|ciao|gentil[ei](?:\s+(?:sig\.?(?:ra|ri)?|dott\.?(?:ssa)?|avv\.?|ing\.?|arch\.?|cliente|clienti|collega|colleghi|fornitore|ufficio|team|staff))?|egregi[oa]|spett\.?(?:le)?|car[oa]|hi|hello|dear|good\s+(?:morning|afternoon|evening))[\s,.:;!a-zA-ZÀ-ÿ'’.-]{0,42}[,:;!]?\s*$/i;
+
+/**
+ * Strips empty leading lines and greeting-only opening lines for collapsed previews
+ * so users immediately see at least 2 lines of actual message content.
+ * Falls back safely to the original text if stripping would leave nothing.
+ */
+export function buildMeaningfulPeoplePreview(text: string, fallback = ''): string {
+  const source = (text || fallback || '').replace(/\r\n/g, '\n').trim();
+  if (!source) return '(Nessun testo)';
+  const lines = source
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return '(Nessun testo)';
+
+  let startIdx = 0;
+  // Strip up to 2 leading greeting-only lines only when meaningful lines remain after them
+  while (
+    startIdx < lines.length - 1 &&
+    startIdx < 2 &&
+    lines[startIdx].length <= 56 &&
+    LEADING_GREETING_LINE_RE.test(lines[startIdx])
+  ) {
+    startIdx += 1;
+  }
+
+  const remaining = lines.slice(startIdx).join('\n').trim();
+  return remaining || lines.join('\n').trim();
+}
+
+export type PeoplePecKind = 'pec' | 'accettazione' | 'consegna' | null;
+
+/** Lightweight display-only PEC detector for timeline header badges. */
+export function detectPeoplePecKind(msg: Pick<PeopleTimelineMessage, 'subject' | 'senderEmail' | 'senderName'>): PeoplePecKind {
+  const subject = msg.subject || '';
+  if (/\bACCETTAZIONE\s*:|ricevuta\s+di\s+accettazione/i.test(subject)) return 'accettazione';
+  if (/\bCONSEGNA\s*:|ricevuta\s+di\s+avvenuta\s+consegna/i.test(subject)) return 'consegna';
+  if (/\bPOSTA\s+CERTIFICATA\b/i.test(subject)) return 'pec';
+  const email = (msg.senderEmail || '').toLowerCase();
+  const domain = email.includes('@') ? email.slice(email.lastIndexOf('@') + 1) : '';
+  if (
+    domain.startsWith('pec.') ||
+    domain.includes('.pec.') ||
+    domain === 'pec.it' ||
+    domain === 'legalmail.it' ||
+    domain === 'arubapec.it' ||
+    domain === 'postecert.it' ||
+    /\bposta\s+certificata\b/i.test(msg.senderName || '')
+  ) {
+    return 'pec';
+  }
+  return null;
+}
+
 function buildCompactPreview(text: string, maxLen = 115): string {
-  const oneLine = text.replace(/\s+/g, ' ').trim();
+  const meaningful = buildMeaningfulPeoplePreview(text);
+  const oneLine = meaningful.replace(/\s+/g, ' ').trim();
   if (!oneLine) return '(Nessun testo)';
   return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen - 1).trimEnd()}…` : oneLine;
 }

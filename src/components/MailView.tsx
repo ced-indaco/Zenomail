@@ -667,6 +667,11 @@ export const MailView: React.FC<MailViewProps> = ({
   const [labels, setLabels] = useState<GmailLabel[]>([]);
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [activeGmailCategory, setActiveGmailCategory] = useState<GmailCategory>('primary');
+  const [revalidatingGmailCategory, setRevalidatingGmailCategory] = useState<GmailCategory | null>(
+    null
+  );
+  const gmailCategoryPrefetchInFlightRef = useRef<Set<string>>(new Set());
+  const gmailCategoryPrefetchLastTsRef = useRef<Map<string, number>>(new Map());
   const [filterMode, setFilterMode] = useState<
     'all' | 'unread' | 'attachments' | 'sole_to_me' | 'waiting'
   >('all');
@@ -1948,11 +1953,10 @@ export const MailView: React.FC<MailViewProps> = ({
           }
         }
 
+        const isGmailCategoryInbox =
+          mailViewMode === 'gmail' && activeFolder === 'INBOX' && !searchQuery.trim();
         const isGmailPrimaryInbox =
-          mailViewMode === 'gmail' &&
-          activeFolder === 'INBOX' &&
-          activeGmailCategory === 'primary' &&
-          !searchQuery.trim();
+          isGmailCategoryInbox && activeGmailCategory === 'primary';
 
         if (!isGmailPrimaryInbox) {
           setGmailPrimaryFallbackActive(false);
@@ -1966,11 +1970,19 @@ export const MailView: React.FC<MailViewProps> = ({
           }
           setNextPageToken(cachedEntry.nextPageToken);
           setLoadingList(false);
-          // Skip network only briefly (4s) unless forced
-          if (Date.now() - cachedEntry.ts < 4_000) {
+          // Stale-while-revalidate: keep cached category list instantly visible
+          const skipTtlMs = isGmailCategoryInbox ? 30_000 : 4_000;
+          if (Date.now() - cachedEntry.ts < skipTtlMs) {
+            setRevalidatingGmailCategory(null);
             return;
           }
+          if (isGmailCategoryInbox) {
+            setRevalidatingGmailCategory(activeGmailCategory);
+          }
         } else {
+          if (isGmailCategoryInbox) {
+            setRevalidatingGmailCategory(activeGmailCategory);
+          }
           setLoadingList(true);
         }
       }
@@ -2226,6 +2238,7 @@ export const MailView: React.FC<MailViewProps> = ({
         if (!controller.signal.aborted) {
           setLoadingList(false);
           setLoadingMore(false);
+          setRevalidatingGmailCategory(null);
         }
       }
     },
@@ -2604,7 +2617,111 @@ export const MailView: React.FC<MailViewProps> = ({
     }
   }, [draftDirtyTick, activeFolder, userEmail, loadFolderThreads]);
 
-  // Prefetch top visible thread bodies & key sibling folders gently in background
+  const buildGmailCategoryCacheKey = useCallback(
+    (category: GmailCategory) => {
+      const base = `INBOX|gmail|${mailConversationView ? 'conv' : 'flat'}|${category}|${searchQuery.trim()}`;
+      return filterMode === 'unread' ? `${base}|unread` : base;
+    },
+    [mailConversationView, searchQuery, filterMode]
+  );
+
+  const handleSelectGmailCategory = useCallback(
+    (nextCategory: GmailCategory) => {
+      if (nextCategory === activeGmailCategory) return;
+      const nextKey = buildGmailCategoryCacheKey(nextCategory);
+      const mem = folderCacheRef.current.get(nextKey);
+      const isPrimaryEmpty = nextCategory === 'primary' && mem && mem.threads.length === 0;
+      if (mem && !isPrimaryEmpty) {
+        const sortedCached = sortThreadsNewestFirst(mem.threads);
+        setThreads(sortedCached);
+        setNextPageToken(mem.nextPageToken);
+        setLoadingList(false);
+        setRevalidatingGmailCategory(Date.now() - mem.ts < 30_000 ? null : nextCategory);
+      } else {
+        setRevalidatingGmailCategory(nextCategory);
+      }
+      if (nextCategory !== 'primary') {
+        setGmailPrimaryFallbackActive(false);
+      }
+      setActiveGmailCategory(nextCategory);
+    },
+    [activeGmailCategory, buildGmailCategoryCacheKey]
+  );
+
+  const prefetchGmailCategory = useCallback(
+    async (category: GmailCategory) => {
+      if (!token || mailViewMode !== 'gmail' || activeFolder !== 'INBOX' || searchQuery.trim()) {
+        return;
+      }
+      const unreadOnly = filterMode === 'unread';
+      const catKey = `INBOX|gmail|${mailConversationView ? 'conv' : 'flat'}|${category}|${
+        unreadOnly ? '|unread' : ''
+      }`;
+      if (gmailCategoryPrefetchInFlightRef.current.has(catKey)) return;
+
+      const mem = folderCacheRef.current.get(catKey);
+      if (mem && Date.now() - mem.ts < 180_000) return;
+
+      const lastAttempt = gmailCategoryPrefetchLastTsRef.current.get(catKey) || 0;
+      if (Date.now() - lastAttempt < 30_000) return;
+
+      gmailCategoryPrefetchInFlightRef.current.add(catKey);
+      gmailCategoryPrefetchLastTsRef.current.set(catKey, Date.now());
+      try {
+        // Hydrate from IndexedDB first to avoid unnecessary API calls
+        if (!mem) {
+          const fromDb = await getCachedFolder(userEmail || 'default', catKey);
+          if (fromDb && (fromDb.threads.length > 0 || Date.now() - fromDb.ts < 180_000)) {
+            const dbEntry = {
+              threads: fromDb.threads,
+              nextPageToken: fromDb.nextPageToken,
+              historyId: fromDb.historyId,
+              ts: fromDb.ts,
+            };
+            folderCacheRef.current.set(catKey, dbEntry);
+            if (Date.now() - fromDb.ts < 180_000) return;
+          }
+        }
+
+        const { labelIds, q } = buildFolderQueryParams(
+          'INBOX',
+          'gmail',
+          category,
+          '',
+          unreadOnly
+        );
+        const res = await (mailConversationView ? listThreads : listMessages)(token, {
+          labelIds,
+          q,
+          maxResults: unreadOnly ? 50 : 20,
+        });
+        const entry = {
+          threads: res.threads,
+          nextPageToken: res.nextPageToken,
+          historyId: res.latestHistoryId,
+          ts: Date.now(),
+        };
+        folderCacheRef.current.set(catKey, entry);
+        void setCachedFolder(userEmail || 'default', catKey, entry);
+      } catch {
+        // silent background prefetch
+      } finally {
+        gmailCategoryPrefetchInFlightRef.current.delete(catKey);
+      }
+    },
+    [
+      token,
+      userEmail,
+      mailViewMode,
+      mailConversationView,
+      activeFolder,
+      searchQuery,
+      filterMode,
+      buildFolderQueryParams,
+    ]
+  );
+
+  // Prefetch top visible thread bodies & key sibling folders / Gmail categories gently in background
   useEffect(() => {
     if (!token || !isActive || loadingList || threads.length === 0) return;
 
@@ -2629,52 +2746,100 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const siblingTimer =
       activeFolder === 'INBOX' && !searchQuery.trim()
-        ? window.setTimeout(() => {
-            if (cancelled) return;
-            void (async () => {
-              const siblings: { folder: string; category: GmailCategory }[] =
-                mailViewMode === 'gmail'
-                  ? [
-                      { folder: 'INBOX', category: 'promotions' },
-                      { folder: 'SENT', category: activeGmailCategory },
-                    ]
-                  : [
-                      { folder: 'SENT', category: activeGmailCategory },
-                      { folder: 'DRAFT', category: activeGmailCategory },
-                    ];
+        ? window.setTimeout(
+            () => {
+              if (cancelled) return;
+              void (async () => {
+                if (mailViewMode === 'gmail') {
+                  // Prioritize adjacent Gmail categories (updates, forums, promotions, social) gently
+                  const priorityOrder: GmailCategory[] = [
+                    'updates',
+                    'forums',
+                    'promotions',
+                    'social',
+                    'primary',
+                  ];
+                  const adjacentCats = priorityOrder.filter((c) => c !== activeGmailCategory);
+                  for (const cat of adjacentCats) {
+                    if (cancelled) break;
+                    await prefetchGmailCategory(cat);
+                    if (cancelled) break;
+                    await new Promise((resolve) => window.setTimeout(resolve, 250));
+                  }
+                  if (!cancelled) {
+                    const sentKey = `SENT|gmail|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|`;
+                    const sentMem = folderCacheRef.current.get(sentKey);
+                    if (!sentMem || Date.now() - sentMem.ts >= 180_000) {
+                      try {
+                        const { labelIds, q } = buildFolderQueryParams(
+                          'SENT',
+                          'gmail',
+                          activeGmailCategory,
+                          ''
+                        );
+                        const res = await (mailConversationView ? listThreads : listMessages)(
+                          token,
+                          { labelIds, q, maxResults: 20 }
+                        );
+                        if (!cancelled) {
+                          const entry = {
+                            threads: res.threads,
+                            nextPageToken: res.nextPageToken,
+                            historyId: res.latestHistoryId,
+                            ts: Date.now(),
+                          };
+                          folderCacheRef.current.set(sentKey, entry);
+                          void setCachedFolder(userEmail || 'default', sentKey, entry);
+                        }
+                      } catch {
+                        // silent background prefetch
+                      }
+                    }
+                  }
+                } else {
+                  const siblings: { folder: string; category: GmailCategory }[] = [
+                    { folder: 'SENT', category: activeGmailCategory },
+                    { folder: 'DRAFT', category: activeGmailCategory },
+                  ];
 
-              for (const sib of siblings) {
-                if (cancelled) break;
-                const sibKey = `${sib.folder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${sib.category}|`;
-                const mem = folderCacheRef.current.get(sibKey);
-                if (mem && Date.now() - mem.ts < 180_000) continue;
-                try {
-                  const { labelIds, q } = buildFolderQueryParams(
-                    sib.folder,
-                    mailViewMode,
-                    sib.category,
-                    ''
-                  );
-                  const res = await (mailConversationView ? listThreads : listMessages)(token, {
-                    labelIds,
-                    q,
-                    maxResults: 20,
-                  });
-                  if (cancelled) break;
-                  const entry = {
-                    threads: res.threads,
-                    nextPageToken: res.nextPageToken,
-                    historyId: res.latestHistoryId,
-                    ts: Date.now(),
-                  };
-                  folderCacheRef.current.set(sibKey, entry);
-                  void setCachedFolder(userEmail || 'default', sibKey, entry);
-                } catch {
-                  // silent background prefetch
+                  for (const sib of siblings) {
+                    if (cancelled) break;
+                    const sibKey = `${sib.folder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${sib.category}|`;
+                    const mem = folderCacheRef.current.get(sibKey);
+                    if (mem && Date.now() - mem.ts < 180_000) continue;
+                    try {
+                      const { labelIds, q } = buildFolderQueryParams(
+                        sib.folder,
+                        mailViewMode,
+                        sib.category,
+                        ''
+                      );
+                      const res = await (mailConversationView ? listThreads : listMessages)(
+                        token,
+                        {
+                          labelIds,
+                          q,
+                          maxResults: 20,
+                        }
+                      );
+                      if (cancelled) break;
+                      const entry = {
+                        threads: res.threads,
+                        nextPageToken: res.nextPageToken,
+                        historyId: res.latestHistoryId,
+                        ts: Date.now(),
+                      };
+                      folderCacheRef.current.set(sibKey, entry);
+                      void setCachedFolder(userEmail || 'default', sibKey, entry);
+                    } catch {
+                      // silent background prefetch
+                    }
+                  }
                 }
-              }
-            })();
-          }, 1800)
+              })();
+            },
+            mailViewMode === 'gmail' ? 700 : 1800
+          )
         : null;
 
     return () => {
@@ -2694,6 +2859,7 @@ export const MailView: React.FC<MailViewProps> = ({
     activeGmailCategory,
     searchQuery,
     prefetchThread,
+    prefetchGmailCategory,
     buildFolderQueryParams,
   ]);
 
@@ -11651,18 +11817,24 @@ export const MailView: React.FC<MailViewProps> = ({
                 <div className="zeno-scroll flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950/50">
                   {GMAIL_CATEGORIES.map((cat) => {
                     const active = activeGmailCategory === cat.id;
+                    const isRevalidating = active && revalidatingGmailCategory === cat.id;
                     return (
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => setActiveGmailCategory(cat.id)}
-                        className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        onClick={() => handleSelectGmailCategory(cat.id)}
+                        onMouseEnter={() => void prefetchGmailCategory(cat.id)}
+                        onFocus={() => void prefetchGmailCategory(cat.id)}
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                           active
                             ? 'bg-white text-[#0F6CBD] shadow-sm dark:bg-slate-800 dark:text-[#479EF5]'
                             : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                         }`}
                       >
-                        {cat.label}
+                        <span>{cat.label}</span>
+                        {isRevalidating && (
+                          <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin opacity-80" />
+                        )}
                       </button>
                     );
                   })}
@@ -11676,7 +11848,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setActiveGmailCategory('updates')}
+                        onClick={() => handleSelectGmailCategory('updates')}
                         className="font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
                       >
                         Aggiornamenti
@@ -12281,7 +12453,8 @@ export const MailView: React.FC<MailViewProps> = ({
                         <button
                           key={c.id}
                           type="button"
-                          onClick={() => setActiveGmailCategory(c.id)}
+                          onClick={() => handleSelectGmailCategory(c.id)}
+                          onMouseEnter={() => void prefetchGmailCategory(c.id)}
                           className="rounded-lg px-2 py-1 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                         >
                           {c.label}
