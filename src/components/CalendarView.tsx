@@ -2,10 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Calendar as CalendarIcon,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   ExternalLink,
+  GripVertical,
   MapPin,
   Palette,
   Pencil,
@@ -133,6 +136,172 @@ function subtractOneDayIsoDate(ymd: string): string {
   return d.toISOString().slice(0, 10);
 }
 
+function addDaysToYmd(ymd: string, delta: number): string {
+  const parts = ymd.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return ymd;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + delta));
+  return d.toISOString().slice(0, 10);
+}
+
+function diffYmdDays(fromYmd: string, toYmd: string): number {
+  const a = fromYmd.split('-').map(Number);
+  const b = toYmd.split('-').map(Number);
+  if (a.length !== 3 || b.length !== 3 || a.some(Number.isNaN) || b.some(Number.isNaN)) return 0;
+  const utcA = Date.UTC(a[0], a[1] - 1, a[2]);
+  const utcB = Date.UTC(b[0], b[1] - 1, b[2]);
+  return Math.round((utcB - utcA) / 86_400_000);
+}
+
+function toLocalYmd(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function ymdToLocalDate(ymd: string): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1, 0, 0, 0, 0);
+}
+
+function formatHourLabel(hour: number): string {
+  return String(hour).padStart(2, '0');
+}
+
+function formatMinutesHHMM(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60, Math.round(totalMinutes)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function getEventKey(ev: WorkspaceEvent): string {
+  return `${ev.calendarId || 'primary'}:${ev.id}`;
+}
+
+function isEventAllDay(ev: WorkspaceEvent): boolean {
+  return !ev.start.dateTime && Boolean(ev.start.date);
+}
+
+const DEFAULT_WORK_START_HOUR = 8;
+const DEFAULT_WORK_END_HOUR = 19; // Renders hour rows 08..18 inclusive (22 x 30-min slots)
+const SLOT_MINUTES = 30;
+const SLOT_HEIGHT_PX = 28; // 56px per hour
+
+interface DraggedEventState {
+  event: WorkspaceEvent;
+  isAllDay: boolean;
+  durationMs: number;
+  offsetMinutes: number;
+}
+
+interface DropPreviewState {
+  dayYmd: string;
+  startMinutes: number | null; // null => all-day strip
+}
+
+interface DayTimedEventLayout {
+  event: WorkspaceEvent;
+  actualStartMin: number;
+  actualEndMin: number;
+  startsBeforeDay: boolean;
+  endsAfterDay: boolean;
+  colIndex: number;
+  colCount: number;
+}
+
+function getTimedEventSegmentForDay(
+  ev: WorkspaceEvent,
+  day: Date
+): { startMin: number; endMin: number; startsBeforeDay: boolean; endsAfterDay: boolean } | null {
+  if (isEventAllDay(ev) || !ev.start.dateTime) return null;
+  const dayStart = startOfDay(day).getTime();
+  const dayEnd = dayStart + 86_400_000;
+  const evStart = new Date(ev.start.dateTime).getTime();
+  const rawEnd = ev.end?.dateTime ? new Date(ev.end.dateTime).getTime() : evStart + 60 * 60_000;
+  const evEnd = Math.max(rawEnd, evStart + 15 * 60_000);
+  if (evEnd <= dayStart || evStart >= dayEnd) return null;
+  const startMin = Math.max(0, (evStart - dayStart) / 60_000);
+  const endMin = Math.min(24 * 60, (evEnd - dayStart) / 60_000);
+  return {
+    startMin,
+    endMin,
+    startsBeforeDay: evStart < dayStart,
+    endsAfterDay: evEnd > dayEnd,
+  };
+}
+
+function layoutTimedEvents(
+  items: {
+    event: WorkspaceEvent;
+    startMin: number;
+    endMin: number;
+    startsBeforeDay: boolean;
+    endsAfterDay: boolean;
+  }[]
+): DayTimedEventLayout[] {
+  if (items.length === 0) return [];
+  const sorted = [...items].sort((a, b) => {
+    if (a.startMin !== b.startMin) return a.startMin - b.startMin;
+    return b.endMin - a.endMin;
+  });
+
+  const clusters: (typeof sorted)[] = [];
+  let currentCluster: typeof sorted = [];
+  let clusterEnd = -1;
+
+  for (const item of sorted) {
+    if (currentCluster.length === 0 || item.startMin < clusterEnd) {
+      currentCluster.push(item);
+      clusterEnd = Math.max(clusterEnd, item.endMin);
+    } else {
+      clusters.push(currentCluster);
+      currentCluster = [item];
+      clusterEnd = item.endMin;
+    }
+  }
+  if (currentCluster.length > 0) clusters.push(currentCluster);
+
+  const out: DayTimedEventLayout[] = [];
+  for (const cluster of clusters) {
+    const laneEnds: number[] = [];
+    const assigned: { item: (typeof sorted)[number]; colIndex: number }[] = [];
+    for (const item of cluster) {
+      let lane = laneEnds.findIndex((end) => end <= item.startMin);
+      if (lane === -1) {
+        lane = laneEnds.length;
+        laneEnds.push(item.endMin);
+      } else {
+        laneEnds[lane] = item.endMin;
+      }
+      assigned.push({ item, colIndex: lane });
+    }
+    const colCount = Math.max(1, laneEnds.length);
+    for (const { item, colIndex } of assigned) {
+      out.push({
+        event: item.event,
+        actualStartMin: item.startMin,
+        actualEndMin: item.endMin,
+        startsBeforeDay: item.startsBeforeDay,
+        endsAfterDay: item.endsAfterDay,
+        colIndex,
+        colCount,
+      });
+    }
+  }
+  return out;
+}
+
+function getAllDayEventsForDay(events: WorkspaceEvent[], day: Date): WorkspaceEvent[] {
+  const dayYmd = toLocalYmd(day);
+  return events.filter((ev) => {
+    if (!isEventAllDay(ev) || !ev.start.date) return false;
+    const startYmd = ev.start.date.slice(0, 10);
+    const rawEndYmd = ev.end?.date ? ev.end.date.slice(0, 10) : '';
+    const inclusiveEnd = rawEndYmd ? subtractOneDayIsoDate(rawEndYmd) : startYmd;
+    const effectiveEnd = inclusiveEnd >= startYmd ? inclusiveEnd : startYmd;
+    return dayYmd >= startYmd && dayYmd <= effectiveEnd;
+  });
+}
+
 export const CalendarView: React.FC<CalendarViewProps> = ({
   token,
   isMobile = false,
@@ -152,7 +321,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     } catch {
       // ignore
     }
-    return 'week';
+    return 'workweek';
   });
 
   const [mobileViewMode, setMobileViewMode] = useState<'agenda' | 'day' | 'month'>(() => {
@@ -228,6 +397,31 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   } | null>(null);
 
   const [mutating, setMutating] = useState(false);
+
+  // Time grid & drag-and-drop state (Google Calendar-style)
+  const [showFullDayHours, setShowFullDayHours] = useState(false);
+  const [draggedEvent, setDraggedEvent] = useState<DraggedEventState | null>(null);
+  const [dropPreview, setDropPreview] = useState<DropPreviewState | null>(null);
+  const [movingEventKey, setMovingEventKey] = useState<string | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+  const [nowClock, setNowClock] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowClock(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!draggedEvent) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDraggedEvent(null);
+        setDropPreview(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [draggedEvent]);
 
   const contactByEmailMap = useMemo(() => {
     const map = new Map<string, WorkspaceContact>();
@@ -584,12 +778,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
   }, [effectiveViewMode, cursorDate, visibleDays, isMobile]);
 
-  const openNewEventModal = (targetDay?: Date) => {
+  const openNewEventModal = (targetDay?: Date, startMinutes?: number) => {
     const now = new Date();
     const startDefault = targetDay ? new Date(targetDay) : new Date();
     const isSameAsToday = startDefault.toDateString() === now.toDateString();
     let endDefault: Date;
-    if (targetDay && !isSameAsToday) {
+    if (typeof startMinutes === 'number') {
+      const hh = Math.floor(startMinutes / 60);
+      const mm = startMinutes % 60;
+      startDefault.setHours(hh, mm, 0, 0);
+      endDefault = new Date(startDefault.getTime() + 60 * 60_000);
+    } else if (targetDay && !isSameAsToday) {
       startDefault.setHours(9, 0, 0, 0);
       endDefault = new Date(startDefault.getTime() + 60 * 60_000);
     } else if (now.getHours() >= 23) {
@@ -772,6 +971,262 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       return new Date(startVal).toDateString() === dayIso;
     });
   };
+
+  const gridStartHour = showFullDayHours ? 0 : DEFAULT_WORK_START_HOUR;
+  const gridEndHour = showFullDayHours ? 24 : DEFAULT_WORK_END_HOUR;
+  const gridStartMin = gridStartHour * 60;
+  const gridEndMin = gridEndHour * 60;
+  const gridHours = useMemo(
+    () => Array.from({ length: gridEndHour - gridStartHour }, (_, idx) => gridStartHour + idx),
+    [gridStartHour, gridEndHour]
+  );
+  const gridSlots = useMemo(
+    () =>
+      Array.from(
+        { length: ((gridEndHour - gridStartHour) * 60) / SLOT_MINUTES },
+        (_, idx) => gridStartMin + idx * SLOT_MINUTES
+      ),
+    [gridStartHour, gridEndHour, gridStartMin]
+  );
+  const totalGridHeight = gridSlots.length * SLOT_HEIGHT_PX;
+
+  const outOfHoursSummary = useMemo(() => {
+    if (showFullDayHours || effectiveViewMode === 'month' || effectiveViewMode === 'agenda') {
+      return {
+        before: [] as { day: Date; event: WorkspaceEvent; startMin: number; endMin: number; partial: boolean }[],
+        after: [] as { day: Date; event: WorkspaceEvent; startMin: number; endMin: number; partial: boolean }[],
+      };
+    }
+    const before: { day: Date; event: WorkspaceEvent; startMin: number; endMin: number; partial: boolean }[] = [];
+    const after: { day: Date; event: WorkspaceEvent; startMin: number; endMin: number; partial: boolean }[] = [];
+    for (const day of visibleDays) {
+      for (const ev of events) {
+        const seg = getTimedEventSegmentForDay(ev, day);
+        if (!seg) continue;
+        if (seg.startMin < gridStartMin) {
+          before.push({
+            day,
+            event: ev,
+            startMin: seg.startMin,
+            endMin: seg.endMin,
+            partial: seg.endMin > gridStartMin,
+          });
+        }
+        if (seg.endMin > gridEndMin) {
+          after.push({
+            day,
+            event: ev,
+            startMin: seg.startMin,
+            endMin: seg.endMin,
+            partial: seg.startMin < gridEndMin,
+          });
+        }
+      }
+    }
+    before.sort((a, b) => a.startMin - b.startMin);
+    after.sort((a, b) => a.startMin - b.startMin);
+    return { before, after };
+  }, [showFullDayHours, effectiveViewMode, visibleDays, events, gridStartMin, gridEndMin]);
+
+  const clearDragState = useCallback(() => {
+    setDraggedEvent(null);
+    setDropPreview(null);
+  }, []);
+
+  const handleEventDragStart = useCallback(
+    (e: React.DragEvent, ev: WorkspaceEvent, forcedOffsetMin?: number) => {
+      if (movingEventKey) {
+        e.preventDefault();
+        return;
+      }
+      const allDay = isEventAllDay(ev);
+      let durationMs = 60 * 60_000;
+      if (allDay && ev.start.date) {
+        const sYmd = ev.start.date.slice(0, 10);
+        const rawEnd = ev.end?.date ? ev.end.date.slice(0, 10) : '';
+        const incEnd = rawEnd ? subtractOneDayIsoDate(rawEnd) : sYmd;
+        const daysSpan = Math.max(1, diffYmdDays(sYmd, incEnd >= sYmd ? incEnd : sYmd) + 1);
+        durationMs = daysSpan * 86_400_000;
+      } else if (ev.start.dateTime) {
+        const s = new Date(ev.start.dateTime).getTime();
+        const rawE = ev.end?.dateTime ? new Date(ev.end.dateTime).getTime() : s + 60 * 60_000;
+        durationMs = Math.max(15 * 60_000, rawE - s);
+      }
+
+      let offsetMinutes = 0;
+      if (!allDay) {
+        if (typeof forcedOffsetMin === 'number') {
+          offsetMinutes = forcedOffsetMin;
+        } else {
+          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          const relY = Math.max(0, e.clientY - rect.top);
+          const rawSlots = Math.floor(relY / SLOT_HEIGHT_PX);
+          const maxOffsetSlots = Math.max(0, Math.floor(durationMs / (SLOT_MINUTES * 60_000)) - 1);
+          offsetMinutes = Math.min(maxOffsetSlots, rawSlots) * SLOT_MINUTES;
+        }
+      }
+
+      e.dataTransfer.effectAllowed = 'move';
+      try {
+        e.dataTransfer.setData('text/plain', getEventKey(ev));
+      } catch {
+        // ignore
+      }
+      setDraggedEvent({ event: ev, isAllDay: allDay, durationMs, offsetMinutes });
+    },
+    [movingEventKey]
+  );
+
+  const computeSnappedDropMinutes = useCallback(
+    (rawSlotMinutes: number, dragState: DraggedEventState | null): number => {
+      const offset = dragState && !dragState.isAllDay ? dragState.offsetMinutes : 0;
+      const candidate = rawSlotMinutes - offset;
+      const snapped = Math.round(candidate / SLOT_MINUTES) * SLOT_MINUTES;
+      return Math.max(0, Math.min(24 * 60 - SLOT_MINUTES, snapped));
+    },
+    []
+  );
+
+  const handleDropMoveEvent = useCallback(
+    async (targetDayYmd: string, targetStartMinutes: number | null) => {
+      const dragState = draggedEvent;
+      clearDragState();
+      suppressClickUntilRef.current = Date.now() + 250;
+      if (!dragState) return;
+
+      const ev = dragState.event;
+      const calId = ev.calendarId || 'primary';
+      const evKey = getEventKey(ev);
+      if (movingEventKey === evKey) return;
+
+      const targetDayDate = ymdToLocalDate(targetDayYmd);
+      const nextIsAllDay = targetStartMinutes === null;
+
+      let nextStartInput = '';
+      let nextEndInput = '';
+      let optimisticStart: WorkspaceEvent['start'];
+      let optimisticEnd: WorkspaceEvent['end'];
+      let confirmLabel = '';
+
+      if (nextIsAllDay) {
+        let spanDays = 1;
+        if (dragState.isAllDay && ev.start.date) {
+          const origStart = ev.start.date.slice(0, 10);
+          const rawEnd = ev.end?.date ? ev.end.date.slice(0, 10) : '';
+          const origIncEnd = rawEnd ? subtractOneDayIsoDate(rawEnd) : origStart;
+          spanDays = Math.max(1, diffYmdDays(origStart, origIncEnd >= origStart ? origIncEnd : origStart) + 1);
+          if (origStart === targetDayYmd) return;
+        }
+        const incEndYmd = addDaysToYmd(targetDayYmd, spanDays - 1);
+        nextStartInput = targetDayYmd;
+        nextEndInput = incEndYmd;
+        optimisticStart = { date: targetDayYmd };
+        optimisticEnd = { date: addDaysToYmd(incEndYmd, 1) };
+        confirmLabel = targetDayDate.toLocaleDateString('it-IT', {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'short',
+        });
+      } else {
+        const clampedMin = Math.max(0, Math.min(24 * 60 - SLOT_MINUTES, targetStartMinutes));
+        const newStart = new Date(
+          targetDayDate.getFullYear(),
+          targetDayDate.getMonth(),
+          targetDayDate.getDate(),
+          Math.floor(clampedMin / 60),
+          clampedMin % 60,
+          0,
+          0
+        );
+        const effectiveDurationMs = dragState.isAllDay
+          ? 60 * 60_000
+          : Math.max(15 * 60_000, dragState.durationMs);
+        const newEnd = new Date(newStart.getTime() + effectiveDurationMs);
+
+        if (!dragState.isAllDay && ev.start.dateTime) {
+          const prevStart = new Date(ev.start.dateTime);
+          if (prevStart.getTime() === newStart.getTime()) return;
+        }
+
+        nextStartInput = toLocalDateInput(newStart);
+        nextEndInput = toLocalDateInput(newEnd);
+        optimisticStart = { dateTime: newStart.toISOString() };
+        optimisticEnd = { dateTime: newEnd.toISOString() };
+        confirmLabel = `${newStart.toLocaleDateString('it-IT', {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'short',
+        })} · ${formatMinutesHHMM(clampedMin)}–${newEnd.toLocaleTimeString('it-IT', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })}`;
+      }
+
+      const previousEvents = events;
+      const previousSelected = selectedEvent;
+      const optimisticEvent: WorkspaceEvent = {
+        ...ev,
+        start: optimisticStart,
+        end: optimisticEnd,
+      };
+
+      setEvents((prev) =>
+        prev.map((item) => (getEventKey(item) === evKey ? optimisticEvent : item))
+      );
+      setSelectedEvent((prev) =>
+        prev && getEventKey(prev) === evKey ? optimisticEvent : prev
+      );
+      setMovingEventKey(evKey);
+
+      try {
+        const updated = await updateEvent(token, calId, ev.id, {
+          summary: ev.summary || '(Senza titolo)',
+          description: ev.description || '',
+          location: ev.location || '',
+          isAllDay: nextIsAllDay,
+          startDateTime: nextStartInput,
+          endDateTime: nextEndInput,
+          attendees: (ev.attendees || []).map((a) => a.email).filter(Boolean),
+          alreadyHasMeetLink: Boolean(ev.hangoutLink),
+        });
+        const merged: WorkspaceEvent = {
+          ...optimisticEvent,
+          ...updated,
+          calendarId: calId,
+          calendarColor: ev.calendarColor,
+        };
+        setEvents((prev) => prev.map((item) => (getEventKey(item) === evKey ? merged : item)));
+        setSelectedEvent((prev) => (prev && getEventKey(prev) === evKey ? merged : prev));
+        onNotify(`Evento spostato: ${confirmLabel}.`, 'success');
+      } catch (err) {
+        // Safe rollback on error
+        setEvents(previousEvents);
+        setSelectedEvent(previousSelected);
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else {
+          onNotify(
+            err instanceof Error
+              ? `Spostamento annullato: ${err.message}`
+              : 'Impossibile spostare l’evento (calendario in sola lettura o errore di rete).',
+            'error'
+          );
+        }
+      } finally {
+        setMovingEventKey(null);
+      }
+    },
+    [
+      draggedEvent,
+      clearDragState,
+      movingEventKey,
+      events,
+      selectedEvent,
+      token,
+      onNotify,
+      onAuthExpired,
+    ]
+  );
 
   return (
     <div className="relative flex h-full flex-col bg-[#F5F7FA] dark:bg-[#0B1120]">
@@ -1272,130 +1727,506 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             </div>
           ) : (
             <div
-              className={`grid gap-2.5 ${
+              className={`flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900 ${
                 effectiveViewMode === 'day'
-                  ? 'mx-auto max-w-3xl grid-cols-1'
+                  ? 'mx-auto max-w-4xl'
                   : visibleDays.length === 5
-                  ? 'min-w-[680px] grid-cols-5'
-                  : 'min-w-[820px] grid-cols-7'
+                  ? 'min-w-[740px]'
+                  : 'min-w-[920px]'
               }`}
             >
-              {visibleDays.map((day) => {
-                const dayIso = day.toDateString();
-                const isToday = new Date().toDateString() === dayIso;
-                const dayEvents = getEventsForDay(day);
-
-                return (
-                  <div
-                    key={dayIso}
-                    className={`flex flex-col rounded-xl border bg-white dark:bg-slate-900 ${
-                      isMobile ? 'min-h-[300px]' : 'min-h-[460px]'
-                    } ${
-                      isToday
-                        ? 'border-[#0F6CBD] dark:border-[#479EF5]'
-                        : 'border-slate-200 dark:border-slate-800'
+              {/* Time Window Controls & Day Headers */}
+              <div className="sticky top-0 z-20 flex border-b border-slate-200 bg-white/95 backdrop-blur-xs dark:border-slate-800 dark:bg-slate-900/95">
+                <div className="flex w-14 shrink-0 flex-col items-center justify-center border-r border-slate-200 px-1 py-2 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowFullDayHours((v) => !v)}
+                    title={
+                      showFullDayHours
+                        ? 'Torna alla fascia lavorativa 08:00–18:00'
+                        : 'Espandi a tutte le 24 ore (00:00–23:30)'
+                    }
+                    className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+                      showFullDayHours
+                        ? 'border-[#0F6CBD] bg-[#0F6CBD] text-white dark:border-[#479EF5] dark:bg-[#479EF5] dark:text-slate-950'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-[#0F6CBD] hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
                     }`}
                   >
-                    <div
-                      className={`group/dayhdr flex items-center justify-between gap-2 border-b px-3 py-2.5 ${
-                        isToday
-                          ? 'border-[#0F6CBD]/20 bg-sky-50/70 dark:bg-sky-950/40'
-                          : 'border-slate-100 dark:border-slate-800'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
-                          {day.toLocaleDateString('it-IT', {
-                            weekday: effectiveViewMode === 'day' ? 'long' : 'short',
-                          })}
-                        </p>
-                        <p
-                          className={`mt-0.5 text-lg font-bold tabular-nums ${
-                            isToday
-                              ? 'text-[#0F6CBD] dark:text-[#479EF5]'
-                              : 'text-slate-900 dark:text-white'
-                          }`}
-                        >
-                          {day.getDate()}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => openNewEventModal(day)}
-                        title={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
-                          day: 'numeric',
-                          month: 'long',
-                        })}`}
-                        aria-label={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
-                          day: 'numeric',
-                          month: 'long',
-                        })}`}
-                        className={
-                          effectiveViewMode === 'day'
-                            ? 'inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]'
-                            : 'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 bg-white/90 text-slate-500 transition-colors hover:border-[#0F6CBD] hover:bg-[#0F6CBD] hover:text-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-[#479EF5] dark:hover:bg-[#479EF5] dark:hover:text-slate-950'
-                        }
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        {effectiveViewMode === 'day' && <span>Nuovo evento</span>}
-                      </button>
-                    </div>
+                    {showFullDayHours ? '00–24' : '08–18'}
+                  </button>
+                </div>
 
-                    <div
-                      onClick={(e) => {
-                        if (e.target === e.currentTarget) {
-                          openNewEventModal(day);
-                        }
-                      }}
-                      title={`Clicca per creare un evento il ${day.toLocaleDateString('it-IT', {
-                        day: 'numeric',
-                        month: 'long',
-                      })}`}
-                      className="group/daybody flex-1 cursor-pointer space-y-2 p-2"
-                    >
-                      {loading && dayEvents.length === 0 ? (
-                        <div className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800" />
-                      ) : dayEvents.length === 0 ? (
+                <div
+                  className="grid flex-1"
+                  style={{ gridTemplateColumns: `repeat(${visibleDays.length}, minmax(0, 1fr))` }}
+                >
+                  {visibleDays.map((day) => {
+                    const dayYmd = toLocalYmd(day);
+                    const isToday = toLocalYmd(nowClock) === dayYmd;
+                    const isDropDay = draggedEvent && dropPreview?.dayYmd === dayYmd;
+                    return (
+                      <div
+                        key={dayYmd}
+                        className={`flex items-center justify-between gap-1.5 border-r border-slate-200 px-2.5 py-2 last:border-r-0 dark:border-slate-800 ${
+                          isDropDay
+                            ? 'bg-sky-100/80 dark:bg-sky-900/40'
+                            : isToday
+                            ? 'bg-sky-50/70 dark:bg-sky-950/35'
+                            : ''
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p
+                            className={`text-[10px] font-semibold uppercase tracking-wide ${
+                              isToday
+                                ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {day.toLocaleDateString('it-IT', {
+                              weekday: effectiveViewMode === 'day' ? 'long' : 'short',
+                            })}
+                          </p>
+                          <p
+                            className={`mt-0.5 inline-flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-sm font-bold tabular-nums ${
+                              isToday
+                                ? 'bg-[#0F6CBD] text-white dark:bg-[#479EF5] dark:text-slate-950'
+                                : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {day.getDate()}
+                          </p>
+                        </div>
                         <button
                           type="button"
                           onClick={() => openNewEventModal(day)}
-                          className="flex w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-transparent py-6 text-center text-[11px] text-slate-400 transition-colors hover:border-[#0F6CBD]/50 hover:bg-sky-50/40 hover:text-[#0F6CBD] dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-800/50 dark:hover:text-[#479EF5]"
+                          title={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                            day: 'numeric',
+                            month: 'long',
+                          })}`}
+                          aria-label={`Nuovo evento il ${day.toLocaleDateString('it-IT', {
+                            day: 'numeric',
+                            month: 'long',
+                          })}`}
+                          className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-500 transition-colors hover:border-[#0F6CBD] hover:bg-[#0F6CBD] hover:text-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-[#479EF5] dark:hover:bg-[#479EF5] dark:hover:text-slate-950"
                         >
-                          <span>Nessun evento</span>
-                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold opacity-75 group-hover/daybody:opacity-100">
-                            <Plus className="h-3 w-3" />
-                            Aggiungi
-                          </span>
+                          <Plus className="h-3.5 w-3.5" />
                         </button>
-                      ) : (
-                        dayEvents.map((ev) => {
-                          const startStr = ev.start.dateTime
-                            ? new Date(ev.start.dateTime).toLocaleTimeString('it-IT', {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })
-                            : 'Tutto il giorno';
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* All-day Events Row */}
+              <div className="flex border-b border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/35">
+                <div className="flex w-14 shrink-0 items-center justify-center border-r border-slate-200 px-1 py-1.5 text-center text-[9px] font-semibold uppercase leading-tight text-slate-400 dark:border-slate-800 dark:text-slate-500">
+                  Tutto il giorno
+                </div>
+                <div
+                  className="grid flex-1"
+                  style={{ gridTemplateColumns: `repeat(${visibleDays.length}, minmax(0, 1fr))` }}
+                >
+                  {visibleDays.map((day) => {
+                    const dayYmd = toLocalYmd(day);
+                    const allDayEvents = getAllDayEventsForDay(events, day);
+                    const isAllDayDropTarget =
+                      draggedEvent &&
+                      dropPreview?.dayYmd === dayYmd &&
+                      dropPreview?.startMinutes === null;
+                    return (
+                      <div
+                        key={`allday-${dayYmd}`}
+                        onDragOver={(e) => {
+                          if (!draggedEvent) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dropPreview?.dayYmd !== dayYmd || dropPreview?.startMinutes !== null) {
+                            setDropPreview({ dayYmd, startMinutes: null });
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!draggedEvent) return;
+                          e.preventDefault();
+                          void handleDropMoveEvent(dayYmd, null);
+                        }}
+                        className={`min-h-[30px] space-y-1 border-r border-slate-200 p-1 transition-colors last:border-r-0 dark:border-slate-800 ${
+                          isAllDayDropTarget
+                            ? 'bg-sky-100/90 ring-1 ring-inset ring-[#0F6CBD] dark:bg-sky-900/50 dark:ring-[#479EF5]'
+                            : ''
+                        }`}
+                      >
+                        {allDayEvents.map((ev) => {
+                          const evKey = getEventKey(ev);
                           const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                          const isBeingDragged = draggedEvent && getEventKey(draggedEvent.event) === evKey;
+                          const isMoving = movingEventKey === evKey;
                           return (
-                            <button
-                              key={`${ev.calendarId}-${ev.id}`}
-                              type="button"
+                            <div
+                              key={`ad-${dayYmd}-${evKey}`}
+                              draggable={!movingEventKey}
+                              onDragStart={(e) => handleEventDragStart(e, ev, 0)}
+                              onDragEnd={clearDragState}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                if (Date.now() < suppressClickUntilRef.current) return;
                                 setSelectedEvent(ev);
                               }}
-                              style={{ borderLeftColor: evColor, borderLeftWidth: '4px' }}
-                              className="group/ev w-full rounded-lg border border-slate-200 bg-slate-50/80 p-2 text-left transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-[#479EF5] dark:hover:bg-slate-800"
+                              style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
+                              className={`group/ev flex cursor-grab items-center justify-between gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-slate-800 shadow-xs transition-opacity active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 ${
+                                isBeingDragged
+                                  ? 'opacity-40 ring-1 ring-dashed ring-[#0F6CBD]'
+                                  : isMoving
+                                  ? 'opacity-65'
+                                  : 'hover:border-[#0F6CBD] dark:hover:border-[#479EF5]'
+                              }`}
                             >
-                              <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                                <div className="flex items-center gap-1.5">
-                                  <span
-                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                    style={{ backgroundColor: evColor }}
-                                  />
-                                  <span>{startStr}</span>
+                              <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
+                              <span
+                                role="button"
+                                tabIndex={-1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditEventModal(ev);
+                                }}
+                                title="Modifica evento"
+                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] group-hover/ev:inline-flex dark:hover:bg-slate-700"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Out-of-hours indicator (before 08:00) */}
+              {!showFullDayHours && outOfHoursSummary.before.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/75 px-3 py-1.5 text-[11px] dark:border-amber-900/50 dark:bg-amber-950/35">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-800 dark:text-amber-200">
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      Prima delle 08:00 ({outOfHoursSummary.before.length}):
+                    </span>
+                    {outOfHoursSummary.before.slice(0, 6).map(({ day, event: ev, startMin, endMin }) => {
+                      const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                      return (
+                        <button
+                          key={`pre-${toLocalYmd(day)}-${getEventKey(ev)}`}
+                          type="button"
+                          draggable={!movingEventKey}
+                          onDragStart={(e) => handleEventDragStart(e, ev, 0)}
+                          onDragEnd={clearDragState}
+                          onClick={() => {
+                            if (Date.now() < suppressClickUntilRef.current) return;
+                            setSelectedEvent(ev);
+                          }}
+                          style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
+                          className="inline-flex max-w-[200px] items-center gap-1 rounded border border-amber-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-800 hover:border-[#0F6CBD] dark:border-amber-800/70 dark:bg-slate-900 dark:text-slate-100"
+                          title="Clicca per aprire o trascina nella griglia"
+                        >
+                          <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+                            {day.toLocaleDateString('it-IT', { weekday: 'short' })}{' '}
+                            {formatMinutesHHMM(startMin)}–{formatMinutesHHMM(endMin)}
+                          </span>
+                          <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
+                        </button>
+                      );
+                    })}
+                    {outOfHoursSummary.before.length > 6 && (
+                      <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        +{outOfHoursSummary.before.length - 6} altri
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowFullDayHours(true)}
+                    className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    Mostra 00–24
+                  </button>
+                </div>
+              )}
+
+              {/* Hourly & Half-Hourly Grid */}
+              <div className="relative flex">
+                {/* Left Hour Labels Gutter (08, 09, 10, ..., 18) */}
+                <div
+                  className="relative w-14 shrink-0 select-none border-r border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30"
+                  style={{ height: totalGridHeight }}
+                >
+                  {gridHours.map((hour, idx) => (
+                    <div
+                      key={`hl-${hour}`}
+                      style={{ top: idx * 2 * SLOT_HEIGHT_PX, height: 2 * SLOT_HEIGHT_PX }}
+                      className={`absolute left-0 right-0 flex flex-col justify-between pr-2 text-right ${
+                        idx > 0 ? 'border-t border-slate-300 dark:border-slate-700' : ''
+                      }`}
+                    >
+                      <span className="pt-0.5 font-mono text-[11px] font-bold leading-none text-slate-600 tabular-nums dark:text-slate-300">
+                        {formatHourLabel(hour)}
+                      </span>
+                      <span className="flex items-center justify-end pb-0.5 font-mono text-[9px] leading-none text-slate-300 dark:text-slate-600">
+                        :30
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Day Columns */}
+                <div
+                  className="relative grid flex-1"
+                  style={{
+                    gridTemplateColumns: `repeat(${visibleDays.length}, minmax(0, 1fr))`,
+                    height: totalGridHeight,
+                  }}
+                >
+                  {visibleDays.map((day) => {
+                    const dayYmd = toLocalYmd(day);
+                    const isToday = toLocalYmd(nowClock) === dayYmd;
+                    const nowMin = nowClock.getHours() * 60 + nowClock.getMinutes();
+                    const showNowLine = isToday && nowMin >= gridStartMin && nowMin <= gridEndMin;
+                    const nowTopPx = ((nowMin - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+
+                    const rawTimedItems = events
+                      .map((ev) => {
+                        const seg = getTimedEventSegmentForDay(ev, day);
+                        if (!seg) return null;
+                        if (seg.endMin <= gridStartMin || seg.startMin >= gridEndMin) return null;
+                        return {
+                          event: ev,
+                          startMin: seg.startMin,
+                          endMin: seg.endMin,
+                          startsBeforeDay: seg.startsBeforeDay,
+                          endsAfterDay: seg.endsAfterDay,
+                        };
+                      })
+                      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+                    const laidOutEvents = layoutTimedEvents(rawTimedItems);
+
+                    const previewForDay =
+                      draggedEvent &&
+                      dropPreview?.dayYmd === dayYmd &&
+                      dropPreview.startMinutes !== null
+                        ? dropPreview.startMinutes
+                        : null;
+
+                    const previewDurationMin = draggedEvent
+                      ? draggedEvent.isAllDay
+                        ? 60
+                        : Math.max(30, draggedEvent.durationMs / 60_000)
+                      : 60;
+
+                    return (
+                      <div
+                        key={`col-${dayYmd}`}
+                        className={`relative border-r border-slate-200 last:border-r-0 dark:border-slate-800 ${
+                          isToday ? 'bg-sky-50/20 dark:bg-sky-950/15' : ''
+                        }`}
+                      >
+                        {/* 30-minute interactive slot rows */}
+                        {gridSlots.map((slotMin) => {
+                          const isFullHour = slotMin % 60 === 0;
+                          const isDropSlot =
+                            previewForDay !== null &&
+                            slotMin >= previewForDay &&
+                            slotMin < previewForDay + previewDurationMin;
+                          return (
+                            <div
+                              key={`slot-${dayYmd}-${slotMin}`}
+                              data-day={dayYmd}
+                              data-minutes={slotMin}
+                              style={{
+                                top: ((slotMin - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX,
+                                height: SLOT_HEIGHT_PX,
+                              }}
+                              onClick={() => openNewEventModal(day, slotMin)}
+                              onDragOver={(e) => {
+                                if (!draggedEvent) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                const snappedStart = computeSnappedDropMinutes(slotMin, draggedEvent);
+                                if (
+                                  dropPreview?.dayYmd !== dayYmd ||
+                                  dropPreview?.startMinutes !== snappedStart
+                                ) {
+                                  setDropPreview({ dayYmd, startMinutes: snappedStart });
+                                }
+                              }}
+                              onDrop={(e) => {
+                                if (!draggedEvent) return;
+                                e.preventDefault();
+                                const targetMin =
+                                  dropPreview?.dayYmd === dayYmd &&
+                                  dropPreview?.startMinutes !== null
+                                    ? dropPreview.startMinutes
+                                    : computeSnappedDropMinutes(slotMin, draggedEvent);
+                                void handleDropMoveEvent(dayYmd, targetMin);
+                              }}
+                              title={`Clicca per creare un evento alle ${formatMinutesHHMM(slotMin)}`}
+                              className={`absolute left-0 right-0 cursor-pointer transition-colors ${
+                                isFullHour
+                                  ? slotMin > gridStartMin
+                                    ? 'border-t border-slate-300 dark:border-slate-700'
+                                    : ''
+                                  : 'border-t border-dashed border-slate-200 dark:border-slate-800/80'
+                              } ${
+                                isDropSlot
+                                  ? 'bg-sky-100/55 dark:bg-sky-900/30'
+                                  : 'hover:bg-sky-50/55 dark:hover:bg-slate-800/40'
+                              }`}
+                            />
+                          );
+                        })}
+
+                        {/* Loading skeleton hint on empty column */}
+                        {loading && laidOutEvents.length === 0 && (
+                          <div className="pointer-events-none absolute left-2 right-2 top-3 h-12 animate-pulse rounded-lg bg-slate-100/80 dark:bg-slate-800/60" />
+                        )}
+
+                        {/* Current time indicator line */}
+                        {showNowLine && (
+                          <div
+                            className="pointer-events-none absolute left-0 right-0 z-20 flex items-center"
+                            style={{ top: nowTopPx }}
+                          >
+                            <span className="-ml-1 h-2 w-2 rounded-full bg-rose-500 shadow-xs" />
+                            <span className="h-[2px] flex-1 bg-rose-500" />
+                          </div>
+                        )}
+
+                        {/* Drag & Drop Ghost Preview */}
+                        {draggedEvent && previewForDay !== null && (() => {
+                          const visStart = Math.max(gridStartMin, previewForDay);
+                          const visEnd = Math.min(gridEndMin, previewForDay + previewDurationMin);
+                          if (visEnd <= visStart) return null;
+                          const topPx = ((visStart - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+                          const heightPx = Math.max(
+                            24,
+                            ((visEnd - visStart) / SLOT_MINUTES) * SLOT_HEIGHT_PX - 2
+                          );
+                          const previewColor = resolveEventAccentColor(
+                            draggedEvent.event,
+                            localColorOverrides
+                          );
+                          return (
+                            <div
+                              style={{
+                                top: topPx + 1,
+                                height: heightPx,
+                                borderLeftColor: previewColor,
+                                borderLeftWidth: '4px',
+                              }}
+                              className="pointer-events-none absolute left-1 right-1 z-30 flex flex-col overflow-hidden rounded-lg border border-dashed border-[#0F6CBD] bg-sky-100/85 px-2 py-0.5 text-slate-900 shadow-md dark:border-[#479EF5] dark:bg-sky-900/75 dark:text-white"
+                            >
+                              <span className="font-mono text-[10px] font-bold leading-tight text-[#0F6CBD] tabular-nums dark:text-sky-200">
+                                {formatMinutesHHMM(previewForDay)} –{' '}
+                                {formatMinutesHHMM(previewForDay + previewDurationMin)}
+                              </span>
+                              <span className="truncate text-[11px] font-semibold leading-tight">
+                                {draggedEvent.event.summary || '(Senza titolo)'}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Timed Events */}
+                        {laidOutEvents.map((layout) => {
+                          const ev = layout.event;
+                          const evKey = getEventKey(ev);
+                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                          const visStart = Math.max(gridStartMin, layout.actualStartMin);
+                          const visEnd = Math.min(gridEndMin, layout.actualEndMin);
+                          const topPx = ((visStart - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+                          const rawHeightPx = ((visEnd - visStart) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+                          const heightPx = Math.max(24, rawHeightPx - 2);
+                          const widthPct = 100 / layout.colCount;
+                          const leftPct = layout.colIndex * widthPct;
+                          const isBeingDragged =
+                            draggedEvent && getEventKey(draggedEvent.event) === evKey;
+                          const isMoving = movingEventKey === evKey;
+                          const isCompact = heightPx < 42;
+                          const startsBeforeWindow = layout.actualStartMin < gridStartMin;
+                          const endsAfterWindow = layout.actualEndMin > gridEndMin;
+                          const timeText = `${
+                            layout.startsBeforeDay ? '00:00' : formatMinutesHHMM(layout.actualStartMin)
+                          }–${
+                            layout.endsAfterDay ? '24:00' : formatMinutesHHMM(layout.actualEndMin)
+                          }`;
+
+                          return (
+                            <div
+                              key={`ev-${dayYmd}-${evKey}`}
+                              draggable={!movingEventKey}
+                              onDragStart={(e) => handleEventDragStart(e, ev)}
+                              onDragEnd={clearDragState}
+                              onDragOver={(e) => {
+                                if (!draggedEvent) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                const colEl = e.currentTarget.parentElement;
+                                if (!colEl) return;
+                                const rect = colEl.getBoundingClientRect();
+                                const relY = Math.max(0, e.clientY - rect.top);
+                                const hoveredSlotMin =
+                                  gridStartMin + Math.floor(relY / SLOT_HEIGHT_PX) * SLOT_MINUTES;
+                                const snappedStart = computeSnappedDropMinutes(
+                                  hoveredSlotMin,
+                                  draggedEvent
+                                );
+                                if (
+                                  dropPreview?.dayYmd !== dayYmd ||
+                                  dropPreview?.startMinutes !== snappedStart
+                                ) {
+                                  setDropPreview({ dayYmd, startMinutes: snappedStart });
+                                }
+                              }}
+                              onDrop={(e) => {
+                                if (!draggedEvent) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const targetMin =
+                                  dropPreview?.dayYmd === dayYmd &&
+                                  dropPreview?.startMinutes !== null
+                                    ? dropPreview.startMinutes
+                                    : computeSnappedDropMinutes(layout.actualStartMin, draggedEvent);
+                                void handleDropMoveEvent(dayYmd, targetMin);
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (Date.now() < suppressClickUntilRef.current) return;
+                                setSelectedEvent(ev);
+                              }}
+                              style={{
+                                top: topPx + 1,
+                                height: heightPx,
+                                left: `calc(${leftPct}% + 2px)`,
+                                width: `calc(${widthPct}% - 4px)`,
+                                borderLeftColor: evColor,
+                                borderLeftWidth: '4px',
+                              }}
+                              title={`${ev.summary || '(Senza titolo)'} (${timeText}) — Trascina per spostare`}
+                              className={`group/ev absolute z-10 flex cursor-grab flex-col overflow-hidden rounded-lg border border-slate-200/90 bg-white/95 px-1.5 py-0.5 text-left shadow-xs transition-all active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800/95 ${
+                                isBeingDragged
+                                  ? 'opacity-35 ring-1 ring-dashed ring-[#0F6CBD]'
+                                  : isMoving
+                                  ? 'opacity-65 ring-1 ring-[#0F6CBD]/50'
+                                  : 'hover:z-20 hover:border-[#0F6CBD] hover:shadow-md dark:hover:border-[#479EF5]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-1">
+                                <div className="flex min-w-0 items-center gap-1">
+                                  <GripVertical className="hidden h-2.5 w-2.5 shrink-0 text-slate-300 group-hover/ev:inline dark:text-slate-500" />
+                                  <p className="truncate text-[11px] font-semibold leading-tight text-slate-900 dark:text-slate-100">
+                                    {ev.summary || '(Senza titolo)'}
+                                  </p>
                                 </div>
-                                <div className="flex items-center gap-0.5">
+                                <div className="hidden shrink-0 items-center gap-0.5 group-hover/ev:flex">
                                   <span
                                     role="button"
                                     tabIndex={-1}
@@ -1404,9 +2235,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                       openEditEventModal(ev);
                                     }}
                                     title="Modifica evento"
-                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
+                                    className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-700"
                                   >
-                                    <Pencil className="h-3 w-3" />
+                                    <Pencil className="h-2.5 w-2.5" />
                                   </span>
                                   <span
                                     role="button"
@@ -1415,29 +2246,83 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                       e.stopPropagation();
                                       setQuickColorTarget(ev);
                                     }}
-                                    title="Cambia colore evento (1 click)"
-                                    className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-700"
+                                    title="Cambia colore"
+                                    className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-700"
                                   >
-                                    <Palette className="h-3 w-3" />
+                                    <Palette className="h-2.5 w-2.5" />
                                   </span>
                                 </div>
                               </div>
-                              <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                                {ev.summary || '(Senza titolo)'}
-                              </p>
-                              {ev.hangoutLink && (
-                                <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
-                                  <Video className="h-3 w-3" /> Google Meet
+                              {!isCompact && (
+                                <p className="mt-0.5 truncate font-mono text-[10px] leading-tight text-slate-500 tabular-nums dark:text-slate-400">
+                                  {startsBeforeWindow ? '↑ ' : ''}
+                                  {timeText}
+                                  {endsAfterWindow ? ' ↓' : ''}
+                                </p>
+                              )}
+                              {!isCompact && heightPx >= 62 && ev.hangoutLink && (
+                                <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                                  <Video className="h-2.5 w-2.5 shrink-0" />
+                                  Meet
                                 </span>
                               )}
-                            </button>
+                            </div>
                           );
-                        })
-                      )}
-                    </div>
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Out-of-hours indicator (after 18:00 / 19:00) */}
+              {!showFullDayHours && outOfHoursSummary.after.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-200/80 bg-amber-50/75 px-3 py-1.5 text-[11px] dark:border-amber-900/50 dark:bg-amber-950/35">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-800 dark:text-amber-200">
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      Dopo le 18:00 ({outOfHoursSummary.after.length}):
+                    </span>
+                    {outOfHoursSummary.after.slice(0, 6).map(({ day, event: ev, startMin, endMin }) => {
+                      const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                      return (
+                        <button
+                          key={`post-${toLocalYmd(day)}-${getEventKey(ev)}`}
+                          type="button"
+                          draggable={!movingEventKey}
+                          onDragStart={(e) => handleEventDragStart(e, ev, 0)}
+                          onDragEnd={clearDragState}
+                          onClick={() => {
+                            if (Date.now() < suppressClickUntilRef.current) return;
+                            setSelectedEvent(ev);
+                          }}
+                          style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
+                          className="inline-flex max-w-[200px] items-center gap-1 rounded border border-amber-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-800 hover:border-[#0F6CBD] dark:border-amber-800/70 dark:bg-slate-900 dark:text-slate-100"
+                          title="Clicca per aprire o trascina nella griglia"
+                        >
+                          <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+                            {day.toLocaleDateString('it-IT', { weekday: 'short' })}{' '}
+                            {formatMinutesHHMM(startMin)}–{formatMinutesHHMM(endMin)}
+                          </span>
+                          <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
+                        </button>
+                      );
+                    })}
+                    {outOfHoursSummary.after.length > 6 && (
+                      <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        +{outOfHoursSummary.after.length - 6} altri
+                      </span>
+                    )}
                   </div>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => setShowFullDayHours(true)}
+                    className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    Mostra 00–24
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

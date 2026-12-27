@@ -8,14 +8,13 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.0',
-  updatedAtIso: '2026-12-27T13:52:45.000Z',
+  version: '2.4.1',
+  updatedAtIso: '2026-12-27T19:53:09.000Z',
   changes: [
-    'Cambio scheda Gmail più rapido con cache locale immediata (stale-while-revalidate) e prefetch discreto delle categorie adiacenti.',
-    'People View aggiornata: anteprime di almeno 2 righe prive di saluti vuoti, maggiore contrasto tra email inviate e ricevute, separatori di data, badge PEC/allegati e comandi Espandi tutto / Focus.',
-    'Suggerimento Progetti più preciso: esclusione di domini interni e provider generici, soglia minima multi-segnale e proposta discreta per la creazione di nuovi cicli operativi.',
-    'Menu della toolbar renderizzati sopra tutti i pannelli (portal fissi con clamp ai bordi dello schermo).',
-    'Nuova sezione Info con dettagli dell’ultima release, stato installazione PWA e crediti.',
+    'Calendario impostato di default su Settimana lavorativa (Lunedì–Venerdì, fascia 08:00–18:00), con cambio vista manuale invariato, indicatori per eventi fuori fascia e toggle 00–24.',
+    'Nuova griglia oraria stile Google Calendar con righe da 30 minuti, separatori distinti tra ora intera e mezzora ed etichette numeriche 08–18.',
+    'Drag & drop diretto degli appuntamenti tra orari (snap a 30 minuti) e giorni, con anteprima visiva, aggiornamento su Google Calendar e rollback automatico in caso di errore.',
+    'Sezione Info posizionata direttamente sotto WhatsApp nella navigazione principale.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };
