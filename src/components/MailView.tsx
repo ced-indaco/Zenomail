@@ -42,6 +42,7 @@ import {
   History,
   Hourglass,
   Inbox,
+  Info,
   Keyboard,
   LayoutGrid,
   Link2,
@@ -236,6 +237,8 @@ import {
   isPreviewableAttachment,
   PreviewAttachmentItem,
 } from './AttachmentPreviewModal';
+import { AppInfoModal } from './AppInfoModal';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 import { InlineAttachmentViewer } from './InlineAttachmentViewer';
 import { ComposeInitialState, ComposeModal } from './ComposeModal';
 import {
@@ -806,6 +809,8 @@ export const MailView: React.FC<MailViewProps> = ({
     initialIndex: number;
   } | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const [appInfoOpen, setAppInfoOpen] = useState(false);
+  const pwaInstall = usePWAInstall();
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledEmailJob[]>(() =>
     loadScheduledSends(userEmail || 'default')
   );
@@ -9723,6 +9728,18 @@ export const MailView: React.FC<MailViewProps> = ({
                           <FolderOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Apri .MSG / .EML
                         </button>
+                        <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMoreActionsMenu(false);
+                            setAppInfoOpen(true);
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <Info className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                          Info e aggiornamento
+                        </button>
                       </div>,
                       document.body
                     );
@@ -10085,6 +10102,18 @@ export const MailView: React.FC<MailViewProps> = ({
                 >
                   <Keyboard className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
                   Scorciatoie da tastiera (?)
+                </button>
+                <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreActionsMenu(false);
+                    setAppInfoOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Info className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  Info e aggiornamento
                 </button>
                   </div>,
                   document.body
@@ -13472,6 +13501,9 @@ export const MailView: React.FC<MailViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {appInfoOpen && (
+        <AppInfoModal pwa={pwaInstall} onClose={() => setAppInfoOpen(false)} />
       )}
       {/* Double-Click Full Reader Modal (Portaled outside MailView overflow/filter tree) */}
       {readerModalThread &&
