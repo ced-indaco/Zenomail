@@ -20,6 +20,7 @@ import {
   Globe,
   HardDrive,
   Headset,
+  Info,
   LayoutGrid,
   LogOut,
   Mail,
@@ -158,6 +159,7 @@ import { SheetsView } from './components/SheetsView';
 import { DocsView } from './components/DocsView';
 import { PstViewer } from './components/PstViewer';
 import { WhatsAppView } from './components/WhatsAppView';
+import { AppInfoView } from './components/AppInfoModal';
 import { ComposeInitialState, ComposeModal } from './components/ComposeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { UserAvatar } from './components/UserAvatar';
@@ -231,7 +233,8 @@ type ActiveModule =
   | 'gemini'
   | 'gemini-ia'
   | 'pst'
-  | 'whatsapp';
+  | 'whatsapp'
+  | 'info';
 
 interface ToastState {
   id: number;
@@ -2426,6 +2429,7 @@ export default function App() {
   }[] = [
     { id: 'pst', label: 'Archivio PST', title: 'Archivio Outlook (.PST)' },
     { id: 'whatsapp', label: 'WhatsApp', title: 'WhatsApp' },
+    { id: 'info', label: 'Info', title: 'Informazioni versione, aggiornamenti e installazione app' },
   ];
 
   const userName = authUserName;
@@ -2482,6 +2486,8 @@ export default function App() {
         return <FolderOpen className={cls} />;
       case 'whatsapp':
         return <MessageCircle className={cls} />;
+      case 'info':
+        return <Info className={cls} />;
     }
   };
 
@@ -4073,6 +4079,8 @@ export default function App() {
               onNotify={notify}
             />
           )}
+
+          {activeModule === 'info' && <AppInfoView />}
         </main>
 
         {myDayOpen && (
