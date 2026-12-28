@@ -514,7 +514,10 @@ const MAIL_BTN_3D_BASE =
   'border border-slate-300 bg-gradient-to-b from-white to-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_0_rgba(15,23,42,0.2)] transition-[transform,box-shadow,background-color,border-color,color] duration-75 hover:from-white hover:to-slate-50 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(15,23,42,0.2),0_0_0_rgba(15,23,42,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-none disabled:bg-slate-100/70 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 aria-disabled:translate-y-0 aria-disabled:cursor-not-allowed aria-disabled:border-slate-200 aria-disabled:bg-none aria-disabled:bg-slate-100/70 aria-disabled:text-slate-400 aria-disabled:shadow-none aria-disabled:opacity-60 dark:border-slate-600 dark:from-slate-800 dark:to-slate-900 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.55)] dark:hover:from-slate-700 dark:hover:to-slate-800 dark:active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.5),0_0_0_rgba(0,0,0,0)] dark:disabled:border-slate-800 dark:disabled:bg-slate-900/60 dark:disabled:text-slate-500 dark:disabled:shadow-none';
 
 const MAIL_BTN_3D_PRIMARY =
-  'border border-[#094a84] bg-[#0F6CBD] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_0_rgba(9,74,132,0.65)] transition-[transform,box-shadow,background-color] duration-75 hover:bg-[#0c5aa0] active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.3),0_0_0_rgba(9,74,132,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 dark:border-slate-700 dark:disabled:border-slate-800 dark:disabled:bg-slate-800 dark:disabled:text-slate-500 dark:disabled:shadow-none';
+  'border border-[#094a84] bg-[#0F6CBD] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_0_rgba(9,74,132,0.65)] transition-[transform,box-shadow,background-color,filter] duration-75 hover:bg-[#0c5aa0] active:translate-y-[1px] active:shadow-[inset_0_2px_4px_rgba(0,0,0,0.3),0_0_0_rgba(9,74,132,0)]';
+
+const MAIL_BTN_PRIMARY_DISABLED =
+  'cursor-not-allowed border border-neutral-200 bg-neutral-100/80 text-neutral-400 shadow-none opacity-60 dark:border-neutral-800 dark:bg-neutral-900/60 dark:text-neutral-500';
 
 const MAIL_BTN_3D_SPECIAL_RED =
   'border border-red-300/90 bg-gradient-to-b from-white to-rose-50 text-red-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.92),0_2px_0_rgba(185,28,28,0.28)] transition-[transform,box-shadow,background-color,border-color] duration-75 hover:from-white hover:to-rose-100/80 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(153,27,27,0.22),0_0_0_rgba(185,28,28,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-none disabled:bg-slate-100/70 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 aria-disabled:translate-y-0 aria-disabled:cursor-not-allowed aria-disabled:border-slate-200 aria-disabled:bg-none aria-disabled:bg-slate-100/70 aria-disabled:text-slate-400 aria-disabled:shadow-none aria-disabled:opacity-60 dark:border-red-500/60 dark:from-slate-800 dark:to-rose-950/60 dark:text-red-300 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.6)] dark:hover:from-slate-700 dark:hover:to-rose-950/80 dark:active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.55),0_0_0_rgba(0,0,0,0)] dark:disabled:border-slate-800 dark:disabled:bg-slate-900/60 dark:disabled:text-slate-500 dark:disabled:shadow-none';
@@ -7847,7 +7850,9 @@ export const MailView: React.FC<MailViewProps> = ({
                       type="button"
                       disabled={draftActionKey !== null}
                       onClick={() => handleSendDraftNow(headerDraftMsg)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_PRIMARY}`}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold ${
+                        draftActionKey !== null ? MAIL_BTN_PRIMARY_DISABLED : MAIL_BTN_3D_PRIMARY
+                      }`}
                       title="Invia questa bozza ora"
                     >
                       <Send className="h-3.5 w-3.5" />
@@ -9346,7 +9351,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
                             inlineComposeTarget?.ownerKey === msg.id &&
                             inlineComposeTarget.initial.mode === 'reply'
-                              ? 'border border-[#063259] bg-[#094a84] text-white shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)]'
+                              ? `${MAIL_BTN_3D_PRIMARY} translate-y-[1px] brightness-90`
                               : MAIL_BTN_3D_PRIMARY
                           }`}
                           title="Rispondi direttamente in questa finestra"
@@ -10040,10 +10045,12 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             disabled={!activeMessage}
             onClick={() => activeMessage && void openInlineMessageAction('reply', activeMessage)}
-            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+              activeMessage ? MAIL_BTN_3D_PRIMARY : MAIL_BTN_PRIMARY_DISABLED
+            }`}
             title="Rispondi all'email attiva"
           >
-            <Reply className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+            <Reply className="h-3.5 w-3.5" />
             <span>Rispondi</span>
           </button>
 
