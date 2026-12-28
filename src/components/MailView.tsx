@@ -454,32 +454,49 @@ const SELECTED_ROW_STYLE_OPTIONS: {
   id: SelectedRowStylePreset;
   label: string;
   rowClass: string;
+  unreadRingClass: string;
 }[] = [
   {
     id: 'accent-bar',
     label: 'Bordo accento',
     rowClass:
       'border-l-indigo-600 bg-indigo-50/75 ring-1 ring-inset ring-indigo-300/80 dark:border-l-indigo-400 dark:bg-indigo-950/45 dark:ring-indigo-500/45',
+    unreadRingClass:
+      'border-l-indigo-600 ring-2 ring-inset ring-indigo-500/80 dark:border-l-indigo-400 dark:ring-indigo-400/80',
   },
   {
     id: 'frame',
     label: 'Cornice',
     rowClass:
       'border-l-slate-900 bg-white ring-2 ring-inset ring-slate-900/75 dark:border-l-white dark:bg-slate-900 dark:ring-white/80',
+    unreadRingClass:
+      'border-l-slate-900 ring-2 ring-inset ring-slate-900/85 dark:border-l-white dark:ring-white/85',
   },
   {
     id: 'neutral',
     label: 'Sfondo neutro',
     rowClass:
       'border-l-slate-700 bg-slate-200/85 ring-1 ring-inset ring-slate-400/70 dark:border-l-slate-200 dark:bg-slate-700/80 dark:ring-slate-500/70',
+    unreadRingClass:
+      'border-l-slate-700 ring-2 ring-inset ring-slate-600/80 dark:border-l-slate-200 dark:ring-slate-300/80',
   },
   {
     id: 'subtle',
     label: 'Sottile',
     rowClass:
       'border-l-teal-600 bg-teal-50/55 dark:border-l-teal-400 dark:bg-teal-950/35',
+    unreadRingClass:
+      'border-l-teal-600 ring-1 ring-inset ring-teal-500/65 dark:border-l-teal-400 dark:ring-teal-400/60',
   },
 ];
+
+// Unread row surface & typography derived from the active theme primary (--zeno-accent).
+const UNREAD_ROW_BG_CLASS =
+  'bg-[color-mix(in_srgb,var(--zeno-accent)_12%,#ffffff)] hover:bg-[color-mix(in_srgb,var(--zeno-accent)_18%,#ffffff)] dark:bg-[color-mix(in_srgb,var(--zeno-accent)_22%,#0f172a)] dark:hover:bg-[color-mix(in_srgb,var(--zeno-accent)_30%,#0f172a)]';
+const UNREAD_SENDER_COLOR_CLASS =
+  'text-[color-mix(in_srgb,var(--zeno-accent)_62%,#475569)] dark:text-[color-mix(in_srgb,var(--zeno-accent)_55%,#cbd5e1)] in-[[data-theme=plastix-ceramix]]:text-[color-mix(in_srgb,var(--zeno-accent)_42%,#b45309)]';
+const UNREAD_SUBJECT_COLOR_CLASS =
+  'text-[color-mix(in_srgb,var(--zeno-accent)_88%,#0f172a)] dark:text-[color-mix(in_srgb,var(--zeno-accent)_82%,#ffffff)]';
 
 function getSelectedRowStyleStorageKey(accountKey?: string): string {
   const clean = (accountKey || 'default').trim().toLowerCase() || 'default';
@@ -806,12 +823,14 @@ export const MailView: React.FC<MailViewProps> = ({
     },
     [userEmail]
   );
-  const selectedRowStyleClass = useMemo(
+  const selectedRowStyleOption = useMemo(
     () =>
-      SELECTED_ROW_STYLE_OPTIONS.find((opt) => opt.id === selectedRowStyle)?.rowClass ||
-      SELECTED_ROW_STYLE_OPTIONS[0].rowClass,
+      SELECTED_ROW_STYLE_OPTIONS.find((opt) => opt.id === selectedRowStyle) ||
+      SELECTED_ROW_STYLE_OPTIONS[0],
     [selectedRowStyle]
   );
+  const selectedRowStyleClass = selectedRowStyleOption.rowClass;
+  const selectedRowUnreadRingClass = selectedRowStyleOption.unreadRingClass;
   const [filterMode, setFilterMode] = useState<
     'all' | 'unread' | 'attachments' | 'sole_to_me' | 'waiting'
   >('all');
@@ -12959,12 +12978,14 @@ export const MailView: React.FC<MailViewProps> = ({
                           }${isDraggingRow ? 'opacity-60 ' : ''}${
                             isSwipingRow
                               ? 'border-l-[#0F6CBD] bg-white dark:border-l-[#479EF5] dark:bg-slate-900'
+                              : isSelected && t.isUnread
+                              ? `${UNREAD_ROW_BG_CLASS} ${selectedRowUnreadRingClass}`
                               : isSelected
                               ? selectedRowStyleClass
                               : isChecked
                               ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/80 dark:border-l-[#479EF5]/80 dark:bg-slate-800/80 dark:hover:bg-slate-800'
                               : t.isUnread
-                              ? 'border-l-[#0F6CBD] bg-[#E8F3FF] hover:bg-[#DCEBFF] dark:border-l-[#479EF5] dark:bg-[#132840] dark:hover:bg-[#183352]'
+                              ? `border-l-[var(--zeno-accent)] ${UNREAD_ROW_BG_CLASS}`
                               : 'border-l-transparent bg-slate-50/70 hover:bg-slate-100/90 dark:bg-slate-950/85 dark:hover:bg-slate-900'
                           }`}
                         >
@@ -13042,12 +13063,12 @@ export const MailView: React.FC<MailViewProps> = ({
                                         </span>
                                       )}
                                       <p
-                                        className={`truncate text-xs ${
+                                        className={`truncate ${
                                           t.isUnread
-                                            ? 'font-bold text-slate-950 dark:text-white'
+                                            ? `text-[12.67px] font-bold ${UNREAD_SENDER_COLOR_CLASS}`
                                             : isSelected
-                                            ? 'font-semibold text-slate-950 dark:text-white'
-                                            : 'font-medium text-slate-600 dark:text-slate-400'
+                                            ? 'text-xs font-semibold text-slate-950 dark:text-white'
+                                            : 'text-xs font-medium text-slate-600 dark:text-slate-400'
                                         }`}
                                       >
                                         {sentRecip && (
@@ -13090,7 +13111,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             <p
                               className={`mt-0.5 truncate leading-snug ${
                                 t.isUnread
-                                  ? 'text-[12.75px] font-bold text-slate-950 dark:text-white'
+                                  ? `text-[13.33px] font-bold ${UNREAD_SUBJECT_COLOR_CLASS}`
                                   : isSelected
                                   ? 'text-xs font-semibold text-slate-950 dark:text-white'
                                   : 'text-xs font-normal text-slate-700 dark:text-slate-300'
