@@ -8,13 +8,13 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.1',
-  updatedAtIso: '2026-12-27T19:53:09.000Z',
+  version: '2.4.2',
+  updatedAtIso: '2026-12-28T08:49:00.000Z',
   changes: [
-    'Calendario impostato di default su Settimana lavorativa (Lunedì–Venerdì, fascia 08:00–18:00), con cambio vista manuale invariato, indicatori per eventi fuori fascia e toggle 00–24.',
-    'Nuova griglia oraria stile Google Calendar con righe da 30 minuti, separatori distinti tra ora intera e mezzora ed etichette numeriche 08–18.',
-    'Drag & drop diretto degli appuntamenti tra orari (snap a 30 minuti) e giorni, con anteprima visiva, aggiornamento su Google Calendar e rollback automatico in caso di errore.',
-    'Sezione Info posizionata direttamente sotto WhatsApp nella navigazione principale.',
+    'Calendario: colorazione piena degli eventi con calcolo automatico del contrasto WCAG (testo chiaro/scuro in base alla luminanza del colore) su griglia, riga Tutto il giorno, bande fuori fascia e viste Mese/Agenda.',
+    'Effetto tridimensionale leggero sulle card degli eventi (gradiente verticale, highlight superiore, bordo coerente e ombra morbida) senza appesantire il drag & drop.',
+    'Calendario Festività sempre attivo e non disattivabile dalla vista principale, con palette grigia dedicata e badge coerenti.',
+    'Campitura uniforme in grigio sulla fascia 09:00–18:00 nei giorni festivi, posizionata sotto gli eventi per mantenerli sempre ben leggibili.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };
