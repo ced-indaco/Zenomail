@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Inbox,
   Loader2,
+  MessageSquare,
   Paperclip,
   Plus,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
   Send,
   ShieldCheck,
   Smile,
+  Sparkles,
   Trash2,
   UserCheck,
   Users,
@@ -67,6 +69,117 @@ interface PendingFileItem {
   id: string;
   file: File;
   previewUrl?: string;
+}
+
+interface TicketSeenState {
+  updatedAtMs: number;
+  messageCount: number;
+  lastSenderRole?: 'requester' | 'helpdesk';
+  lastSenderEmail?: string;
+  seenAtMs: number;
+}
+
+type TicketSeenMap = Record<string, TicketSeenState>;
+
+type TicketNoveltyKind = 'none' | 'new_ticket' | 'user_reply' | 'helpdesk_reply' | 'update';
+
+interface TicketNoveltyInfo {
+  kind: TicketNoveltyKind;
+  unreadCount: number;
+  hasUnread: boolean;
+}
+
+function getSupportSeenStorageKey(accountKey: string): string {
+  const clean = (accountKey || 'default').trim().toLowerCase() || 'default';
+  return `zeno_support_seen_v1:${clean}`;
+}
+
+function loadTicketSeenMap(storageKey: string): TicketSeenMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as TicketSeenMap;
+  } catch {
+    return {};
+  }
+}
+
+function saveTicketSeenMap(storageKey: string, map: TicketSeenMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function classifyTicketNovelty(
+  tk: ZenoTicket,
+  seen: TicketSeenState | undefined,
+  selfEmailLower: string,
+  canViewAllTickets: boolean
+): TicketNoveltyInfo {
+  if (tk.status === 'chiuso') {
+    return { kind: 'none', unreadCount: 0, hasUnread: false };
+  }
+
+  const msgCount = Number.isFinite(tk.messageCount) ? tk.messageCount : 0;
+  const updatedMs = tk.updatedAtMs || tk.createdAtMs || 0;
+  const isOwnTicket =
+    Boolean(selfEmailLower) && tk.requesterEmail.trim().toLowerCase() === selfEmailLower;
+
+  if (!seen) {
+    if (tk.status === 'nuovo') {
+      if (isOwnTicket && !canViewAllTickets) {
+        return { kind: 'none', unreadCount: 0, hasUnread: false };
+      }
+      return { kind: 'new_ticket', unreadCount: Math.max(1, msgCount), hasUnread: true };
+    }
+    if (tk.status === 'in_lavorazione' && msgCount > 1) {
+      return {
+        kind: canViewAllTickets ? 'user_reply' : 'update',
+        unreadCount: 0,
+        hasUnread: true,
+      };
+    }
+    return { kind: 'none', unreadCount: 0, hasUnread: false };
+  }
+
+  const msgDelta = Math.max(0, msgCount - (seen.messageCount || 0));
+  const hasNewerActivity = msgDelta > 0 || updatedMs > (seen.updatedAtMs || 0);
+
+  if (!hasNewerActivity) {
+    return { kind: 'none', unreadCount: 0, hasUnread: false };
+  }
+
+  if (tk.status === 'nuovo' && msgCount <= 1) {
+    if (isOwnTicket && !canViewAllTickets) {
+      return { kind: 'none', unreadCount: 0, hasUnread: false };
+    }
+    return { kind: 'new_ticket', unreadCount: msgDelta || 1, hasUnread: true };
+  }
+
+  const lastRole = seen.lastSenderRole;
+  const lastSenderLower = (seen.lastSenderEmail || '').trim().toLowerCase();
+  const isFromSelf = Boolean(selfEmailLower) && lastSenderLower === selfEmailLower && msgDelta === 0;
+  if (isFromSelf) {
+    return { kind: 'none', unreadCount: 0, hasUnread: false };
+  }
+
+  if (lastRole === 'requester') {
+    return { kind: 'user_reply', unreadCount: msgDelta, hasUnread: true };
+  }
+  if (lastRole === 'helpdesk' && !canViewAllTickets) {
+    return { kind: 'helpdesk_reply', unreadCount: msgDelta, hasUnread: true };
+  }
+  return {
+    kind: canViewAllTickets ? 'user_reply' : 'update',
+    unreadCount: msgDelta,
+    hasUnread: true,
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -230,6 +343,70 @@ export const SupportView: React.FC<SupportViewProps> = ({
   const threadEndRef = useRef<HTMLDivElement>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
+  // Client-side last-seen state for ticket novelty badges (no Firestore schema changes)
+  const selfEmailLower = userEmail.trim().toLowerCase();
+  const seenStorageKey = useMemo(
+    () => getSupportSeenStorageKey(userEmail || effectiveUid || 'default'),
+    [userEmail, effectiveUid]
+  );
+  const [seenMap, setSeenMap] = useState<TicketSeenMap>(() =>
+    loadTicketSeenMap(getSupportSeenStorageKey(userEmail || effectiveUid || 'default'))
+  );
+  const explicitlyOpenedTicketIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSeenMap(loadTicketSeenMap(seenStorageKey));
+  }, [seenStorageKey]);
+
+  const markTicketSeen = useCallback(
+    (
+      ticketId: string,
+      snapshot: {
+        updatedAtMs: number;
+        messageCount: number;
+        lastSenderRole?: 'requester' | 'helpdesk';
+        lastSenderEmail?: string;
+      }
+    ) => {
+      if (!ticketId) return;
+      setSeenMap((prev) => {
+        const existing = prev[ticketId];
+        const nextEntry: TicketSeenState = {
+          updatedAtMs: Math.max(existing?.updatedAtMs || 0, snapshot.updatedAtMs || 0),
+          messageCount: Math.max(existing?.messageCount || 0, snapshot.messageCount || 0),
+          lastSenderRole: snapshot.lastSenderRole ?? existing?.lastSenderRole,
+          lastSenderEmail: snapshot.lastSenderEmail ?? existing?.lastSenderEmail,
+          seenAtMs: Date.now(),
+        };
+        if (
+          existing &&
+          existing.updatedAtMs === nextEntry.updatedAtMs &&
+          existing.messageCount === nextEntry.messageCount &&
+          existing.lastSenderRole === nextEntry.lastSenderRole &&
+          existing.lastSenderEmail === nextEntry.lastSenderEmail
+        ) {
+          return prev;
+        }
+        const nextMap = { ...prev, [ticketId]: nextEntry };
+        saveTicketSeenMap(seenStorageKey, nextMap);
+        return nextMap;
+      });
+    },
+    [seenStorageKey]
+  );
+
+  const handleSelectTicket = useCallback(
+    (tk: ZenoTicket) => {
+      explicitlyOpenedTicketIdRef.current = tk.id;
+      setSelectedTicketId(tk.id);
+      markTicketSeen(tk.id, {
+        updatedAtMs: tk.updatedAtMs || tk.createdAtMs || Date.now(),
+        messageCount: tk.messageCount || 0,
+      });
+    },
+    [markTicketSeen]
+  );
+
   // New Ticket Modal state
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newSubject, setNewSubject] = useState('');
@@ -338,8 +515,17 @@ export const SupportView: React.FC<SupportViewProps> = ({
       if (el) {
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       }
+      if (selectedTicket && explicitlyOpenedTicketIdRef.current === selectedTicket.id) {
+        const lastMsg = [...messages].reverse().find((m) => m.kind === 'message') || messages[messages.length - 1];
+        markTicketSeen(selectedTicket.id, {
+          updatedAtMs: Math.max(selectedTicket.updatedAtMs || 0, lastMsg?.createdAtMs || 0),
+          messageCount: Math.max(selectedTicket.messageCount || 0, messages.filter((m) => m.kind === 'message').length),
+          lastSenderRole: lastMsg?.senderRole,
+          lastSenderEmail: lastMsg?.senderEmail,
+        });
+      }
     }
-  }, [messages.length, selectedTicketId]);
+  }, [messages, selectedTicket, selectedTicketId, markTicketSeen]);
 
   const scopedTickets = useMemo(() => {
     if (canViewAllTickets && operatorScope === 'mine') {
@@ -353,6 +539,14 @@ export const SupportView: React.FC<SupportViewProps> = ({
     return tickets;
   }, [tickets, canViewAllTickets, operatorScope, userEmail]);
 
+  const ticketNoveltyById = useMemo(() => {
+    const map: Record<string, TicketNoveltyInfo> = {};
+    for (const tk of scopedTickets) {
+      map[tk.id] = classifyTicketNovelty(tk, seenMap[tk.id], selfEmailLower, canViewAllTickets);
+    }
+    return map;
+  }, [scopedTickets, seenMap, selfEmailLower, canViewAllTickets]);
+
   const counts = useMemo(() => {
     return {
       all: scopedTickets.length,
@@ -361,6 +555,23 @@ export const SupportView: React.FC<SupportViewProps> = ({
       chiuso: scopedTickets.filter((t) => t.status === 'chiuso').length,
     };
   }, [scopedTickets]);
+
+  const noveltyCounts = useMemo(() => {
+    let nuovo = 0;
+    let in_lavorazione = 0;
+    for (const tk of scopedTickets) {
+      if (ticketNoveltyById[tk.id]?.hasUnread) {
+        if (tk.status === 'nuovo') nuovo += 1;
+        else if (tk.status === 'in_lavorazione') in_lavorazione += 1;
+      }
+    }
+    return {
+      all: nuovo + in_lavorazione,
+      nuovo,
+      in_lavorazione,
+      chiuso: 0,
+    };
+  }, [scopedTickets, ticketNoveltyById]);
 
   const visibleTickets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -506,6 +717,13 @@ export const SupportView: React.FC<SupportViewProps> = ({
       clearQueuedFiles(setNewFiles);
       setNewEmojiOpen(false);
       setNewModalOpen(false);
+      explicitlyOpenedTicketIdRef.current = res.ticketId;
+      markTicketSeen(res.ticketId, {
+        updatedAtMs: Date.now(),
+        messageCount: 1,
+        lastSenderRole: 'requester',
+        lastSenderEmail: userEmail,
+      });
       setSelectedTicketId(res.ticketId);
       setStatusFilter('all');
       if (res.emailWarning) {
@@ -537,6 +755,13 @@ export const SupportView: React.FC<SupportViewProps> = ({
       setReplyText('');
       clearQueuedFiles(setReplyFiles);
       setReplyEmojiOpen(false);
+      explicitlyOpenedTicketIdRef.current = selectedTicket.id;
+      markTicketSeen(selectedTicket.id, {
+        updatedAtMs: Date.now(),
+        messageCount: (selectedTicket.messageCount || 0) + 1,
+        lastSenderRole: 'helpdesk',
+        lastSenderEmail: userEmail,
+      });
       if (res.emailWarning) {
         onNotify(res.emailWarning, 'error');
       } else {
@@ -560,6 +785,13 @@ export const SupportView: React.FC<SupportViewProps> = ({
         token,
         ticket: selectedTicket,
         action,
+      });
+      explicitlyOpenedTicketIdRef.current = selectedTicket.id;
+      markTicketSeen(selectedTicket.id, {
+        updatedAtMs: Date.now(),
+        messageCount: selectedTicket.messageCount || 0,
+        lastSenderRole: 'helpdesk',
+        lastSenderEmail: userEmail,
       });
       if (res.emailWarning) {
         onNotify(res.emailWarning, 'error');
@@ -754,19 +986,25 @@ export const SupportView: React.FC<SupportViewProps> = ({
             <div className="grid grid-cols-4 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
               {(
                 [
-                  { id: 'all', label: 'Tutti', count: counts.all },
-                  { id: 'nuovo', label: 'Nuovi', count: counts.nuovo },
-                  { id: 'in_lavorazione', label: 'In corso', count: counts.in_lavorazione },
-                  { id: 'chiuso', label: 'Chiusi', count: counts.chiuso },
-                ] as { id: 'all' | TicketStatus; label: string; count: number }[]
+                  { id: 'all', label: 'Tutti', count: counts.all, unread: noveltyCounts.all },
+                  { id: 'nuovo', label: 'Nuovi', count: counts.nuovo, unread: noveltyCounts.nuovo },
+                  {
+                    id: 'in_lavorazione',
+                    label: 'In corso',
+                    count: counts.in_lavorazione,
+                    unread: noveltyCounts.in_lavorazione,
+                  },
+                  { id: 'chiuso', label: 'Chiusi', count: counts.chiuso, unread: 0 },
+                ] as { id: 'all' | TicketStatus; label: string; count: number; unread: number }[]
               ).map((tab) => {
                 const active = statusFilter === tab.id;
+                const tabUnreadLabel = tab.unread > 99 ? '99+' : String(tab.unread);
                 return (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusFilter(tab.id)}
-                    className={`flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    className={`flex items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-semibold transition-colors ${
                       active
                         ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
@@ -776,6 +1014,22 @@ export const SupportView: React.FC<SupportViewProps> = ({
                     <span className="font-mono text-[10px] opacity-75 tabular-nums">
                       {tab.count}
                     </span>
+                    {tab.unread > 0 && tab.id !== 'all' && (
+                      <span
+                        className={`inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums ${
+                          tab.id === 'nuovo'
+                            ? 'bg-[#0F6CBD] text-white dark:bg-[#479EF5] dark:text-slate-950'
+                            : 'bg-amber-500 text-slate-950 dark:bg-amber-400 dark:text-slate-950'
+                        }`}
+                        title={
+                          tab.id === 'nuovo'
+                            ? `${tab.unread} nuovi ticket da leggere`
+                            : `${tab.unread} ticket con novità da leggere`
+                        }
+                      >
+                        {tabUnreadLabel}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -817,30 +1071,98 @@ export const SupportView: React.FC<SupportViewProps> = ({
               visibleTickets.map((tk) => {
                 const selected = tk.id === selectedTicketId;
                 const statusMeta = TICKET_STATUS_META[tk.status];
+                const novelty = ticketNoveltyById[tk.id] || {
+                  kind: 'none' as TicketNoveltyKind,
+                  unreadCount: 0,
+                  hasUnread: false,
+                };
+                const isNewTicket = novelty.kind === 'new_ticket';
+                const isUserReply = novelty.kind === 'user_reply';
+                const isHelpdeskReply = novelty.kind === 'helpdesk_reply';
+                const isGenericUpdate = novelty.kind === 'update';
+                const hasReplyNovelty = isUserReply || isHelpdeskReply || isGenericUpdate;
+                const unreadSuffix =
+                  novelty.unreadCount > 0
+                    ? ` (+${novelty.unreadCount > 99 ? '99+' : novelty.unreadCount})`
+                    : '';
+
+                const rowBorderClass = isNewTicket
+                  ? 'border-l-4 border-l-[#0F6CBD] dark:border-l-[#479EF5]'
+                  : hasReplyNovelty
+                    ? 'border-l-4 border-l-amber-500 dark:border-l-amber-400'
+                    : 'border-l-4 border-l-transparent';
+
+                const rowBgClass = selected
+                  ? 'bg-sky-50/90 dark:bg-sky-950/35'
+                  : isNewTicket
+                    ? 'bg-sky-50/55 hover:bg-sky-50 dark:bg-sky-950/20 dark:hover:bg-sky-950/30'
+                    : hasReplyNovelty
+                      ? 'bg-amber-50/60 hover:bg-amber-50/90 dark:bg-amber-950/20 dark:hover:bg-amber-950/30'
+                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/50';
+
                 return (
                   <button
                     key={tk.id}
                     type="button"
-                    onClick={() => setSelectedTicketId(tk.id)}
-                    className={`flex w-full flex-col gap-1.5 px-4 py-3 text-left transition-colors ${
-                      selected
-                        ? 'bg-sky-50/90 dark:bg-sky-950/35'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
+                    onClick={() => handleSelectTicket(tk)}
+                    className={`flex w-full flex-col gap-1.5 px-3.5 py-3 text-left transition-colors ${rowBorderClass} ${rowBgClass}`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums dark:text-slate-400">
-                        {tk.ticketNumber}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${statusMeta.badgeClass}`}
-                      >
-                        {renderStatusIcon(tk.status, 'h-3 w-3')}
-                        {statusMeta.label}
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {novelty.hasUnread && (
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              isNewTicket
+                                ? 'bg-[#0F6CBD] dark:bg-[#479EF5]'
+                                : 'bg-amber-500 dark:bg-amber-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums dark:text-slate-400">
+                          {tk.ticketNumber}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isNewTicket && (
+                          <span className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[10px] font-bold text-white shadow-xs dark:bg-[#479EF5] dark:text-slate-950">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            Nuovo ticket
+                          </span>
+                        )}
+                        {isUserReply && (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 shadow-xs dark:bg-amber-400 dark:text-slate-950">
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            {`Risposta utente${unreadSuffix}`}
+                          </span>
+                        )}
+                        {isHelpdeskReply && (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 shadow-xs dark:bg-amber-400 dark:text-slate-950">
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            {`Risposta IT${unreadSuffix}`}
+                          </span>
+                        )}
+                        {isGenericUpdate && (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 shadow-xs dark:bg-amber-400 dark:text-slate-950">
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            {`Nuova risposta${unreadSuffix}`}
+                          </span>
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${statusMeta.badgeClass}`}
+                        >
+                          {renderStatusIcon(tk.status, 'h-3 w-3')}
+                          {statusMeta.label}
+                        </span>
+                      </div>
                     </div>
 
-                    <p className="line-clamp-1 text-sm font-semibold text-slate-900 dark:text-white">
+                    <p
+                      className={`line-clamp-1 text-sm text-slate-900 dark:text-white ${
+                        novelty.hasUnread ? 'font-bold' : 'font-semibold'
+                      }`}
+                    >
                       {tk.subject}
                     </p>
 

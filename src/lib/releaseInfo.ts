@@ -8,11 +8,11 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.3',
-  updatedAtIso: '2026-12-28T12:58:19.000Z',
+  version: '2.4.4',
+  updatedAtIso: '2026-12-28T14:35:00.000Z',
   changes: [
-    'Calendario: salvataggio persistente per account della selezione dei calendari aggiuntivi e delle preferenze di vista (vista griglia, vista mobile, weekend, fascia 08–18 / 00–24), mantenendo il calendario Festività sempre attivo in grigio.',
-    'Lista email: rimosso il pallino blu come segnale principale per le email non lette, oggetto in grassetto leggermente più grande (+0,5 pt) e contrasto netto tra righe non lette e lette sia in tema chiaro sia in tema scuro.',
+    'Vista Gmail: aggiunti badge compatti con il conteggio delle email non lette sui tab Principale, Promozioni, Social, Aggiornamenti e Forum (nascosto a 0, limite 99+), calcolati dai soli dati già caricati/in cache senza nuove richieste di rete.',
+    'Assistenza: distinzione chiara tra Nuovo ticket (non ancora letto/preso in carico) e Risposta utente / nuova risposta su ticket esistenti tramite badge dedicati, bordi laterali e conteggio non letti locale rispetto all’ultimo stato visto, mantenendo coerenti i filtri Tutti, Nuovi, In corso e Chiusi.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };

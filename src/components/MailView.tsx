@@ -675,6 +675,7 @@ export const MailView: React.FC<MailViewProps> = ({
   );
   const gmailCategoryPrefetchInFlightRef = useRef<Set<string>>(new Set());
   const gmailCategoryPrefetchLastTsRef = useRef<Map<string, number>>(new Map());
+  const [gmailCategoryUnreadTick, setGmailCategoryUnreadTick] = useState(0);
   const [filterMode, setFilterMode] = useState<
     'all' | 'unread' | 'attachments' | 'sole_to_me' | 'waiting'
   >('all');
@@ -1811,6 +1812,9 @@ export const MailView: React.FC<MailViewProps> = ({
           threads: entry.threads.map(apply),
         });
       }
+      if (patch.isUnread !== undefined) {
+        setGmailCategoryUnreadTick((n) => n + 1);
+      }
       for (const id of ids) {
         const cKey = itemCacheKey(id);
         const cachedFull = threadCacheRef.current.get(cKey);
@@ -2630,6 +2634,65 @@ export const MailView: React.FC<MailViewProps> = ({
     [mailConversationView, searchQuery, filterMode]
   );
 
+  const gmailCategoryUnreadCounts = useMemo<Record<GmailCategory, number>>(() => {
+    const counts: Record<GmailCategory, number> = {
+      primary: 0,
+      promotions: 0,
+      social: 0,
+      updates: 0,
+      forums: 0,
+    };
+    if (mailViewMode !== 'gmail' || activeFolder !== 'INBOX') return counts;
+
+    const convToken = mailConversationView ? 'conv' : 'flat';
+    const trimmedSearch = searchQuery.trim();
+    const isUnreadFilter = filterMode === 'unread';
+
+    for (const cat of GMAIL_CATEGORIES) {
+      if (cat.id === activeGmailCategory) {
+        let unread = 0;
+        for (const t of threads) {
+          if (t.isUnread) unread += 1;
+        }
+        counts[cat.id] = unread;
+        continue;
+      }
+
+      if (trimmedSearch) {
+        counts[cat.id] = 0;
+        continue;
+      }
+
+      const primaryKey = buildGmailCategoryCacheKey(cat.id);
+      const allKey = `INBOX|gmail|${convToken}|${cat.id}|`;
+      const prefetchUnreadKey = `INBOX|gmail|${convToken}|${cat.id}||unread`;
+      const cached =
+        folderCacheRef.current.get(primaryKey) ||
+        (isUnreadFilter ? folderCacheRef.current.get(prefetchUnreadKey) : undefined) ||
+        folderCacheRef.current.get(allKey);
+
+      if (cached && Array.isArray(cached.threads)) {
+        let unread = 0;
+        for (const t of cached.threads) {
+          if (t.isUnread) unread += 1;
+        }
+        counts[cat.id] = unread;
+      }
+    }
+    return counts;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    mailViewMode,
+    activeFolder,
+    mailConversationView,
+    searchQuery,
+    filterMode,
+    activeGmailCategory,
+    threads,
+    buildGmailCategoryCacheKey,
+    gmailCategoryUnreadTick,
+  ]);
+
   const handleSelectGmailCategory = useCallback(
     (nextCategory: GmailCategory) => {
       if (nextCategory === activeGmailCategory) return;
@@ -2684,6 +2747,7 @@ export const MailView: React.FC<MailViewProps> = ({
               ts: fromDb.ts,
             };
             folderCacheRef.current.set(catKey, dbEntry);
+            setGmailCategoryUnreadTick((n) => n + 1);
             if (Date.now() - fromDb.ts < 180_000) return;
           }
         }
@@ -2707,6 +2771,7 @@ export const MailView: React.FC<MailViewProps> = ({
           ts: Date.now(),
         };
         folderCacheRef.current.set(catKey, entry);
+        setGmailCategoryUnreadTick((n) => n + 1);
         void setCachedFolder(userEmail || 'default', catKey, entry);
       } catch {
         // silent background prefetch
@@ -11847,6 +11912,8 @@ export const MailView: React.FC<MailViewProps> = ({
                   {GMAIL_CATEGORIES.map((cat) => {
                     const active = activeGmailCategory === cat.id;
                     const isRevalidating = active && revalidatingGmailCategory === cat.id;
+                    const unreadCount = gmailCategoryUnreadCounts[cat.id] || 0;
+                    const unreadLabel = unreadCount > 99 ? '99+' : String(unreadCount);
                     return (
                       <button
                         key={cat.id}
@@ -11861,6 +11928,18 @@ export const MailView: React.FC<MailViewProps> = ({
                         }`}
                       >
                         <span>{cat.label}</span>
+                        {unreadCount > 0 && (
+                          <span
+                            className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold leading-none tabular-nums ${
+                              active
+                                ? 'bg-[#0F6CBD] text-white dark:bg-[#479EF5] dark:text-slate-950'
+                                : 'bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-100'
+                            }`}
+                            title={`${unreadCount} non ${unreadCount === 1 ? 'letta' : 'lette'} in ${cat.label} (dai messaggi caricati)`}
+                          >
+                            {unreadLabel}
+                          </span>
+                        )}
                         {isRevalidating && (
                           <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin opacity-80" />
                         )}
