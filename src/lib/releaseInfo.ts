@@ -8,11 +8,11 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.4',
-  updatedAtIso: '2026-12-28T14:35:00.000Z',
+  version: '2.4.5',
+  updatedAtIso: '2026-12-28T14:51:00.000Z',
   changes: [
-    'Vista Gmail: aggiunti badge compatti con il conteggio delle email non lette sui tab Principale, Promozioni, Social, Aggiornamenti e Forum (nascosto a 0, limite 99+), calcolati dai soli dati già caricati/in cache senza nuove richieste di rete.',
-    'Assistenza: distinzione chiara tra Nuovo ticket (non ancora letto/preso in carico) e Risposta utente / nuova risposta su ticket esistenti tramite badge dedicati, bordi laterali e conteggio non letti locale rispetto all’ultimo stato visto, mantenendo coerenti i filtri Tutti, Nuovi, In corso e Chiusi.',
+    'Calendario — Disponibilità: aggiunto selettore Occupato / Disponibile (default e fallback Occupato) in creazione/modifica evento e badge nel dettaglio, persistito localmente per account/ID evento in zeno_cal_state_v1 senza alterare updateEvent né il rollback del drag & drop.',
+    'Calendario — Visibilità: aggiunto selettore Privato / Pubblico (default e fallback Privato) in creazione/modifica evento e badge nel dettaglio, con la stessa persistenza locale sicura per account/ID evento.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };

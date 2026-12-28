@@ -8,7 +8,9 @@ import {
   ChevronUp,
   Clock,
   ExternalLink,
+  Globe,
   GripVertical,
+  Lock,
   MapPin,
   Palette,
   Pencil,
@@ -192,6 +194,14 @@ const CALENDAR_STATE_STORAGE_PREFIX = 'zeno_cal_state_v1:';
 const VALID_VIEW_MODES: CalendarViewMode[] = ['day', 'workweek', 'week', 'month', 'agenda'];
 const VALID_MOBILE_VIEW_MODES: ('agenda' | 'day' | 'month')[] = ['agenda', 'day', 'month'];
 
+type EventAvailability = 'busy' | 'free';
+type EventVisibility = 'private' | 'public';
+
+interface PersistedEventMeta {
+  availability?: EventAvailability;
+  visibility?: EventVisibility;
+}
+
 interface PersistedCalendarState {
   selectedCalIds?: string[];
   viewMode?: CalendarViewMode;
@@ -199,6 +209,47 @@ interface PersistedCalendarState {
   hideWeekends?: boolean;
   showFullDayHours?: boolean;
   calendarViews?: Record<string, CalendarViewMode>;
+  eventMeta?: Record<string, PersistedEventMeta>;
+}
+
+function getEventMetaKey(calendarId: string | undefined, eventId: string): string {
+  return `${calendarId || 'primary'}:${eventId}`;
+}
+
+function resolveEventAvailability(
+  ev: WorkspaceEvent,
+  metaOverrides?: Record<string, PersistedEventMeta>
+): EventAvailability {
+  const key = getEventMetaKey(ev.calendarId, ev.id);
+  const localVal = metaOverrides?.[key]?.availability;
+  if (localVal === 'busy' || localVal === 'free') return localVal;
+
+  const custom = ev.extendedProperties?.private?.zenoAvailability;
+  if (custom === 'busy' || custom === 'free') return custom;
+
+  const nativeTransparency = (ev as { transparency?: string }).transparency;
+  if (nativeTransparency === 'transparent') return 'free';
+  if (nativeTransparency === 'opaque') return 'busy';
+
+  return 'busy';
+}
+
+function resolveEventVisibility(
+  ev: WorkspaceEvent,
+  metaOverrides?: Record<string, PersistedEventMeta>
+): EventVisibility {
+  const key = getEventMetaKey(ev.calendarId, ev.id);
+  const localVal = metaOverrides?.[key]?.visibility;
+  if (localVal === 'private' || localVal === 'public') return localVal;
+
+  const custom = ev.extendedProperties?.private?.zenoVisibility;
+  if (custom === 'private' || custom === 'public') return custom;
+
+  const nativeVisibility = (ev as { visibility?: string }).visibility;
+  if (nativeVisibility === 'public') return 'public';
+  if (nativeVisibility === 'private' || nativeVisibility === 'confidential') return 'private';
+
+  return 'private';
 }
 
 function getCalendarStateStorageKey(accountKey: string): string {
@@ -538,6 +589,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   });
   const [addMeetLink, setAddMeetLink] = useState(true);
   const [newEventColor, setNewEventColor] = useState<CalendarEventColorOption | null>(null);
+  const [newEventAvailability, setNewEventAvailability] = useState<EventAvailability>('busy');
+  const [newEventVisibility, setNewEventVisibility] = useState<EventVisibility>('private');
+  const [eventMetaOverrides, setEventMetaOverrides] = useState<Record<string, PersistedEventMeta>>(
+    () => readPersistedCalendarState('default')?.eventMeta || {}
+  );
   const [localColorOverrides, setLocalColorOverrides] = useState<Record<string, string>>(() => {
     try {
       const raw = localStorage.getItem('zeno_cal_event_colors_v1');
@@ -687,6 +743,27 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         } catch {
           // ignore
         }
+        return next;
+      });
+    },
+    []
+  );
+
+  const persistEventMeta = useCallback(
+    (calendarId: string | undefined, eventId: string, meta: PersistedEventMeta | null) => {
+      if (!eventId) return;
+      const key = getEventMetaKey(calendarId, eventId);
+      setEventMetaOverrides((prev) => {
+        const next = { ...prev };
+        if (meta) {
+          next[key] = {
+            availability: meta.availability === 'free' ? 'free' : 'busy',
+            visibility: meta.visibility === 'public' ? 'public' : 'private',
+          };
+        } else {
+          delete next[key];
+        }
+        writePersistedCalendarState(activeAccountKeyRef.current, { eventMeta: next });
         return next;
       });
     },
@@ -870,6 +947,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         }
         if (typeof persisted?.showFullDayHours === 'boolean') {
           setShowFullDayHours(persisted.showFullDayHours);
+        }
+        if (persisted?.eventMeta && typeof persisted.eventMeta === 'object') {
+          setEventMetaOverrides(persisted.eventMeta);
+        } else {
+          setEventMetaOverrides({});
         }
 
         const savedIds = Array.isArray(persisted?.selectedCalIds)
@@ -1072,6 +1154,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     setEndDt(toLocalDateInput(endDefault));
     setAddMeetLink(true);
     setNewEventColor(null);
+    setNewEventAvailability('busy');
+    setNewEventVisibility('private');
     setShowNewModal(true);
   };
 
@@ -1115,6 +1199,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     const matchedColor =
       ZENO_EVENT_COLORS.find((c) => c.hex.toLowerCase() === currentHex) || null;
     setNewEventColor(matchedColor);
+    setNewEventAvailability(resolveEventAvailability(ev, eventMetaOverrides));
+    setNewEventVisibility(resolveEventVisibility(ev, eventMetaOverrides));
     setShowNewModal(true);
   };
 
@@ -1165,10 +1251,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           existingPrivateProps: editingEvent.extendedProperties?.private,
         });
         persistLocalColorOverride(calId, updated.id || editingEvent.id, newEventColor ? newEventColor.hex : null);
+        persistEventMeta(calId, updated.id || editingEvent.id, {
+          availability: newEventAvailability,
+          visibility: newEventVisibility,
+        });
         onNotify('Evento aggiornato in Google Calendar.', 'success');
       } else {
         const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
-        await createEvent(token, targetCal, {
+        const created = await createEvent(token, targetCal, {
           summary: summary.trim() || 'Nuova riunione',
           location: location.trim(),
           description: description.trim(),
@@ -1179,6 +1269,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           addMeetLink,
           colorOption: newEventColor,
         });
+        if (created?.id) {
+          persistEventMeta(targetCal, created.id, {
+            availability: newEventAvailability,
+            visibility: newEventVisibility,
+          });
+        }
         onNotify('Evento creato in Google Calendar.', 'success');
       }
       setShowNewModal(false);
@@ -1190,6 +1286,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setAttendeeInput('');
       setAttendeeDropdownOpen(false);
       setNewEventColor(null);
+      setNewEventAvailability('busy');
+      setNewEventVisibility('private');
       await loadCalendarData(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
@@ -1208,6 +1306,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     setMutating(true);
     try {
       await deleteEvent(token, ev.calendarId || 'primary', ev.id);
+      persistEventMeta(ev.calendarId || 'primary', ev.id, null);
       onNotify('Evento eliminato da Google Calendar.', 'success');
       setConfirmDeleteTarget(null);
       setSelectedEvent(null);
@@ -2813,6 +2912,44 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           : selectedEvent.start.date}
                       </span>
                     </p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {(() => {
+                        const avail = resolveEventAvailability(selectedEvent, eventMetaOverrides);
+                        const vis = resolveEventVisibility(selectedEvent, eventMetaOverrides);
+                        return (
+                          <>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                avail === 'free'
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'
+                              }`}
+                            >
+                              {avail === 'free' ? (
+                                <Check className="h-2.5 w-2.5" />
+                              ) : (
+                                <Clock className="h-2.5 w-2.5" />
+                              )}
+                              {avail === 'free' ? 'Disponibile' : 'Occupato'}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                vis === 'public'
+                                  ? 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300'
+                                  : 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                              }`}
+                            >
+                              {vis === 'public' ? (
+                                <Globe className="h-2.5 w-2.5" />
+                              ) : (
+                                <Lock className="h-2.5 w-2.5" />
+                              )}
+                              {vis === 'public' ? 'Pubblico' : 'Privato'}
+                            </span>
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
                 </div>
                 <button
@@ -3333,6 +3470,84 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     >
                       <MapPin className="h-3.5 w-3.5" />
                       Mappa
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Disponibilità
+                  </label>
+                  <div
+                    role="group"
+                    aria-label="Disponibilità evento"
+                    className="mt-1 grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-1 dark:border-slate-700 dark:bg-slate-950/70"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setNewEventAvailability('busy')}
+                      aria-pressed={newEventAvailability === 'busy'}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        newEventAvailability === 'busy'
+                          ? 'bg-white text-rose-700 shadow-xs ring-1 ring-rose-200 dark:bg-slate-800 dark:text-rose-300 dark:ring-rose-800/70'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                      Occupato
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewEventAvailability('free')}
+                      aria-pressed={newEventAvailability === 'free'}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        newEventAvailability === 'free'
+                          ? 'bg-white text-emerald-700 shadow-xs ring-1 ring-emerald-200 dark:bg-slate-800 dark:text-emerald-300 dark:ring-emerald-800/70'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Disponibile
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Visibilità
+                  </label>
+                  <div
+                    role="group"
+                    aria-label="Visibilità evento"
+                    className="mt-1 grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-1 dark:border-slate-700 dark:bg-slate-950/70"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setNewEventVisibility('private')}
+                      aria-pressed={newEventVisibility === 'private'}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        newEventVisibility === 'private'
+                          ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-300 dark:bg-slate-800 dark:text-white dark:ring-slate-600'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      Privato
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewEventVisibility('public')}
+                      aria-pressed={newEventVisibility === 'public'}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        newEventVisibility === 'public'
+                          ? 'bg-white text-[#0F6CBD] shadow-xs ring-1 ring-sky-200 dark:bg-slate-800 dark:text-[#479EF5] dark:ring-sky-800/70'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Globe className="h-3.5 w-3.5" />
+                      Pubblico
                     </button>
                   </div>
                 </div>
