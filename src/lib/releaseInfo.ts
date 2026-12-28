@@ -8,13 +8,11 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.2',
-  updatedAtIso: '2026-12-28T08:49:00.000Z',
+  version: '2.4.3',
+  updatedAtIso: '2026-12-28T12:58:19.000Z',
   changes: [
-    'Calendario: colorazione piena degli eventi con calcolo automatico del contrasto WCAG (testo chiaro/scuro in base alla luminanza del colore) su griglia, riga Tutto il giorno, bande fuori fascia e viste Mese/Agenda.',
-    'Effetto tridimensionale leggero sulle card degli eventi (gradiente verticale, highlight superiore, bordo coerente e ombra morbida) senza appesantire il drag & drop.',
-    'Calendario Festività sempre attivo e non disattivabile dalla vista principale, con palette grigia dedicata e badge coerenti.',
-    'Campitura uniforme in grigio sulla fascia 09:00–18:00 nei giorni festivi, posizionata sotto gli eventi per mantenerli sempre ben leggibili.',
+    'Calendario: salvataggio persistente per account della selezione dei calendari aggiuntivi e delle preferenze di vista (vista griglia, vista mobile, weekend, fascia 08–18 / 00–24), mantenendo il calendario Festività sempre attivo in grigio.',
+    'Lista email: rimosso il pallino blu come segnale principale per le email non lette, oggetto in grassetto leggermente più grande (+0,5 pt) e contrasto netto tra righe non lette e lette sia in tema chiaro sia in tema scuro.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };

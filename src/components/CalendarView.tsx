@@ -188,6 +188,64 @@ const HOLIDAY_BAND_END_MIN = 18 * 60;
 const HOLIDAY_GRAY_HEX = '#64748B';
 const SLOT_MINUTES = 30;
 const SLOT_HEIGHT_PX = 28; // 56px per hour
+const CALENDAR_STATE_STORAGE_PREFIX = 'zeno_cal_state_v1:';
+const VALID_VIEW_MODES: CalendarViewMode[] = ['day', 'workweek', 'week', 'month', 'agenda'];
+const VALID_MOBILE_VIEW_MODES: ('agenda' | 'day' | 'month')[] = ['agenda', 'day', 'month'];
+
+interface PersistedCalendarState {
+  selectedCalIds?: string[];
+  viewMode?: CalendarViewMode;
+  mobileViewMode?: 'agenda' | 'day' | 'month';
+  hideWeekends?: boolean;
+  showFullDayHours?: boolean;
+  calendarViews?: Record<string, CalendarViewMode>;
+}
+
+function getCalendarStateStorageKey(accountKey: string): string {
+  const safe = (accountKey || 'default').trim().toLowerCase() || 'default';
+  return `${CALENDAR_STATE_STORAGE_PREFIX}${encodeURIComponent(safe)}`;
+}
+
+function getCalendarAccountKey(calList: WorkspaceCalendar[]): string {
+  const primary = calList.find((c) => c.primary)?.id?.trim().toLowerCase();
+  if (primary) return primary;
+  return 'default';
+}
+
+function readPersistedCalendarState(accountKey: string): PersistedCalendarState | null {
+  try {
+    const raw = localStorage.getItem(getCalendarStateStorageKey(accountKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed as PersistedCalendarState;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedCalendarState(
+  accountKey: string,
+  patch: Partial<PersistedCalendarState>
+): void {
+  try {
+    const existing = readPersistedCalendarState(accountKey) || {};
+    const next: PersistedCalendarState = {
+      ...existing,
+      ...patch,
+    };
+    localStorage.setItem(getCalendarStateStorageKey(accountKey), JSON.stringify(next));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function haveSameIdSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every((id) => setA.has(id));
+}
 
 function isHolidayCalendar(cal?: WorkspaceCalendar | null): boolean {
   if (!cal) return false;
@@ -449,6 +507,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [selectedCalIds, setSelectedCalIds] = useState<string[]>([]);
   const [events, setEvents] = useState<WorkspaceEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const activeAccountKeyRef = useRef<string>('default');
+  const hydratedAccountKeyRef = useRef<string | null>(null);
+  const lastHydratedFetchSigRef = useRef<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<WorkspaceEvent | null>(null);
 
   // Create / Edit Event modal state
@@ -709,6 +770,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const handleChangeViewMode = (mode: CalendarViewMode) => {
     setViewMode(mode);
+    writePersistedCalendarState(activeAccountKeyRef.current, { viewMode: mode });
     try {
       localStorage.setItem('zeno_cal_view', mode);
     } catch {
@@ -718,6 +780,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const handleChangeMobileViewMode = (mode: 'agenda' | 'day' | 'month') => {
     setMobileViewMode(mode);
+    writePersistedCalendarState(activeAccountKeyRef.current, { mobileViewMode: mode });
     try {
       localStorage.setItem('zeno_cal_mobile_view', mode);
     } catch {
@@ -727,11 +790,20 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const handleToggleHideWeekends = (next: boolean) => {
     setHideWeekends(next);
+    writePersistedCalendarState(activeAccountKeyRef.current, { hideWeekends: next });
     try {
       localStorage.setItem('zeno_cal_hide_weekends', String(next));
     } catch {
       // ignore
     }
+  };
+
+  const handleToggleFullDayHours = () => {
+    setShowFullDayHours((prev) => {
+      const next = !prev;
+      writePersistedCalendarState(activeAccountKeyRef.current, { showFullDayHours: next });
+      return next;
+    });
   };
 
   const dateRange = useMemo(() => {
@@ -753,27 +825,73 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return { start, end: addDays(start, 14) };
   }, [effectiveViewMode, cursorDate]);
 
-  const loadCalendarData = useCallback(async () => {
+  const loadCalendarData = useCallback(async (force = false) => {
+    const timeMin = dateRange.start.toISOString();
+    const timeMax = dateRange.end.toISOString();
+    const currentSig = `${activeAccountKeyRef.current}|${timeMin}|${timeMax}|${[...selectedCalIds]
+      .sort()
+      .join(',')}`;
+    if (!force && lastHydratedFetchSigRef.current === currentSig) {
+      lastHydratedFetchSigRef.current = null;
+      return;
+    }
+
     setLoading(true);
     try {
       const calList = await listCalendars(token);
       setCalendars(calList);
-      const holidayCalIds = calList.filter(isHolidayCalendar).map((c) => c.id);
-      const activeIds =
-        selectedCalIds.length > 0
-          ? selectedCalIds
-          : calList.filter((c) => c.primary || c.accessRole === 'owner').map((c) => c.id);
-      const baseIds = activeIds.length > 0 ? activeIds : calList.slice(0, 1).map((c) => c.id);
-      const effectiveIds = Array.from(new Set([...baseIds, ...holidayCalIds]));
-      setSelectedCalIds((prev) => {
-        if (prev.length === 0) return effectiveIds;
-        const missingHolidayIds = holidayCalIds.filter((id) => !prev.includes(id));
-        if (missingHolidayIds.length === 0) return prev;
-        return Array.from(new Set([...prev, ...missingHolidayIds]));
-      });
+      const accountKey = getCalendarAccountKey(calList);
+      activeAccountKeyRef.current = accountKey;
 
-      const timeMin = dateRange.start.toISOString();
-      const timeMax = dateRange.end.toISOString();
+      const holidayCalIds = calList.filter(isHolidayCalendar).map((c) => c.id);
+      const validCalIdSet = new Set(calList.map((c) => c.id));
+      const defaultOwnerIds = calList
+        .filter((c) => c.primary || c.accessRole === 'owner')
+        .map((c) => c.id);
+      const fallbackBaseIds =
+        defaultOwnerIds.length > 0 ? defaultOwnerIds : calList.slice(0, 1).map((c) => c.id);
+
+      let baseIds: string[];
+      const isFirstHydration = hydratedAccountKeyRef.current !== accountKey;
+
+      if (isFirstHydration) {
+        const persisted = readPersistedCalendarState(accountKey);
+        if (persisted?.viewMode && VALID_VIEW_MODES.includes(persisted.viewMode)) {
+          setViewMode(persisted.viewMode);
+        }
+        if (
+          persisted?.mobileViewMode &&
+          VALID_MOBILE_VIEW_MODES.includes(persisted.mobileViewMode)
+        ) {
+          setMobileViewMode(persisted.mobileViewMode);
+        }
+        if (typeof persisted?.hideWeekends === 'boolean') {
+          setHideWeekends(persisted.hideWeekends);
+        }
+        if (typeof persisted?.showFullDayHours === 'boolean') {
+          setShowFullDayHours(persisted.showFullDayHours);
+        }
+
+        const savedIds = Array.isArray(persisted?.selectedCalIds)
+          ? persisted.selectedCalIds.filter((id) => typeof id === 'string' && validCalIdSet.has(id))
+          : [];
+        baseIds = savedIds.length > 0 ? savedIds : fallbackBaseIds;
+        hydratedAccountKeyRef.current = accountKey;
+      } else {
+        const activeValid = selectedCalIds.filter((id) => validCalIdSet.has(id));
+        baseIds = activeValid.length > 0 ? activeValid : fallbackBaseIds;
+      }
+
+      const effectiveIds = Array.from(new Set([...baseIds, ...holidayCalIds]));
+      if (isFirstHydration) {
+        writePersistedCalendarState(accountKey, { selectedCalIds: effectiveIds });
+        const nextSig = `${accountKey}|${timeMin}|${timeMax}|${[...effectiveIds].sort().join(',')}`;
+        if (!haveSameIdSet(selectedCalIds, effectiveIds)) {
+          lastHydratedFetchSigRef.current = nextSig;
+        }
+      }
+
+      setSelectedCalIds((prev) => (haveSameIdSet(prev, effectiveIds) ? prev : effectiveIds));
 
       const allEvs = await Promise.all(
         effectiveIds.map((id) => {
@@ -794,7 +912,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   }, [token, dateRange, selectedCalIds, onAuthExpired, onNotify]);
 
   useEffect(() => {
-    loadCalendarData();
+    void loadCalendarData(false);
   }, [loadCalendarData, refreshTrigger]);
 
   useEffect(() => {
@@ -875,9 +993,16 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const toggleCalendar = (id: string) => {
     if (holidayCalendarIdSet.has(id)) return; // Holidays layer is always active
-    setSelectedCalIds((prev) =>
-      prev.includes(id) ? (prev.length > 1 ? prev.filter((x) => x !== id) : prev) : [...prev, id]
-    );
+    setSelectedCalIds((prev) => {
+      const toggled = prev.includes(id)
+        ? prev.length > 1
+          ? prev.filter((x) => x !== id)
+          : prev
+        : [...prev, id];
+      const next = Array.from(new Set([...toggled, ...holidayCalendarIdSet]));
+      writePersistedCalendarState(activeAccountKeyRef.current, { selectedCalIds: next });
+      return next;
+    });
   };
 
   const navigateStep = (direction: -1 | 1) => {
@@ -1065,7 +1190,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setAttendeeInput('');
       setAttendeeDropdownOpen(false);
       setNewEventColor(null);
-      await loadCalendarData();
+      await loadCalendarData(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
@@ -1086,7 +1211,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       onNotify('Evento eliminato da Google Calendar.', 'success');
       setConfirmDeleteTarget(null);
       setSelectedEvent(null);
-      await loadCalendarData();
+      await loadCalendarData(true);
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
@@ -1411,7 +1536,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={loadCalendarData}
+                onClick={() => void loadCalendarData(true)}
                 disabled={loading}
                 className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 aria-label="Sincronizza calendario"
@@ -1522,7 +1647,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
             <button
               type="button"
-              onClick={loadCalendarData}
+              onClick={() => void loadCalendarData(true)}
               disabled={loading}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
@@ -1908,7 +2033,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 <div className="flex w-14 shrink-0 flex-col items-center justify-center border-r border-slate-200 px-1 py-2 dark:border-slate-800">
                   <button
                     type="button"
-                    onClick={() => setShowFullDayHours((v) => !v)}
+                    onClick={handleToggleFullDayHours}
                     title={
                       showFullDayHours
                         ? 'Torna alla fascia lavorativa 08:00–18:00'

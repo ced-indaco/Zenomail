@@ -12707,8 +12707,8 @@ export const MailView: React.FC<MailViewProps> = ({
                               : isChecked
                               ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/80 dark:border-l-[#479EF5]/80 dark:bg-slate-800/80 dark:hover:bg-slate-800'
                               : t.isUnread
-                              ? 'border-l-[#0F6CBD] bg-sky-50/75 hover:bg-sky-100/60 dark:border-l-[#479EF5] dark:bg-sky-950/25 dark:hover:bg-slate-800/80'
-                              : 'border-l-transparent bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70'
+                              ? 'border-l-[#0F6CBD] bg-[#E8F3FF] hover:bg-[#DCEBFF] dark:border-l-[#479EF5] dark:bg-[#132840] dark:hover:bg-[#183352]'
+                              : 'border-l-transparent bg-slate-50/70 hover:bg-slate-100/90 dark:bg-slate-950/85 dark:hover:bg-slate-900'
                           }`}
                         >
                           <div className="flex shrink-0 flex-col items-center gap-2 pt-0.5">
@@ -12741,12 +12741,6 @@ export const MailView: React.FC<MailViewProps> = ({
                               }}
                               className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
                             />
-                            {t.isUnread && (
-                              <span
-                                className="h-2.5 w-2.5 rounded-full bg-[#0F6CBD] ring-2 ring-sky-200 dark:bg-[#479EF5] dark:ring-sky-900"
-                                title="Nuova email non letta"
-                              />
-                            )}
                           </div>
 
                           {(() => {
@@ -12796,7 +12790,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                             ? 'font-bold text-slate-950 dark:text-white'
                                             : isSelected
                                             ? 'font-semibold text-slate-950 dark:text-white'
-                                            : 'font-medium text-slate-700 dark:text-slate-200'
+                                            : 'font-medium text-slate-600 dark:text-slate-400'
                                         }`}
                                       >
                                         {sentRecip && (
@@ -12837,21 +12831,23 @@ export const MailView: React.FC<MailViewProps> = ({
                                   </div>
 
                             <p
-                              className={`mt-0.5 truncate text-xs ${
+                              className={`mt-0.5 truncate leading-snug ${
                                 t.isUnread
-                                  ? 'font-bold text-slate-950 dark:text-white'
+                                  ? 'text-[12.75px] font-bold text-slate-950 dark:text-white'
                                   : isSelected
-                                  ? 'font-semibold text-slate-950 dark:text-white'
-                                  : 'font-medium text-slate-800 dark:text-slate-200'
+                                  ? 'text-xs font-semibold text-slate-950 dark:text-white'
+                                  : 'text-xs font-normal text-slate-700 dark:text-slate-300'
                               }`}
                             >
                               {last.subject}
                             </p>
                             <p
                               className={`mt-0.5 truncate text-[11px] ${
-                                isSelected
+                                t.isUnread
+                                  ? 'font-medium text-slate-800 dark:text-slate-200'
+                                  : isSelected
                                   ? 'text-slate-700 dark:text-slate-200'
-                                  : 'text-slate-600 dark:text-slate-300'
+                                  : 'text-slate-500 dark:text-slate-400'
                               }`}
                             >
                               {t.snippet}
