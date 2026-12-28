@@ -446,6 +446,68 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
   { id: 'forums', label: 'Forum' },
 ];
 
+type SelectedRowStylePreset = 'accent-bar' | 'frame' | 'neutral' | 'subtle';
+
+const SELECTED_ROW_STYLE_STORAGE_PREFIX = 'zeno_mail_sel_style_v1:';
+
+const SELECTED_ROW_STYLE_OPTIONS: {
+  id: SelectedRowStylePreset;
+  label: string;
+  rowClass: string;
+}[] = [
+  {
+    id: 'accent-bar',
+    label: 'Bordo accento',
+    rowClass:
+      'border-l-indigo-600 bg-indigo-50/75 ring-1 ring-inset ring-indigo-300/80 dark:border-l-indigo-400 dark:bg-indigo-950/45 dark:ring-indigo-500/45',
+  },
+  {
+    id: 'frame',
+    label: 'Cornice',
+    rowClass:
+      'border-l-slate-900 bg-white ring-2 ring-inset ring-slate-900/75 dark:border-l-white dark:bg-slate-900 dark:ring-white/80',
+  },
+  {
+    id: 'neutral',
+    label: 'Sfondo neutro',
+    rowClass:
+      'border-l-slate-700 bg-slate-200/85 ring-1 ring-inset ring-slate-400/70 dark:border-l-slate-200 dark:bg-slate-700/80 dark:ring-slate-500/70',
+  },
+  {
+    id: 'subtle',
+    label: 'Sottile',
+    rowClass:
+      'border-l-teal-600 bg-teal-50/55 dark:border-l-teal-400 dark:bg-teal-950/35',
+  },
+];
+
+function getSelectedRowStyleStorageKey(accountKey?: string): string {
+  const clean = (accountKey || 'default').trim().toLowerCase() || 'default';
+  return `${SELECTED_ROW_STYLE_STORAGE_PREFIX}${encodeURIComponent(clean)}`;
+}
+
+function readSelectedRowStylePreset(accountKey?: string): SelectedRowStylePreset {
+  if (typeof window === 'undefined') return 'accent-bar';
+  try {
+    const raw = window.localStorage.getItem(getSelectedRowStyleStorageKey(accountKey));
+    if (raw === 'accent-bar' || raw === 'frame' || raw === 'neutral' || raw === 'subtle') {
+      return raw;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return 'accent-bar';
+}
+
+function saveSelectedRowStylePreset(accountKey: string | undefined, preset: SelectedRowStylePreset): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(getSelectedRowStyleStorageKey(accountKey), preset);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SOLE_TO_ME_FOLDER_ID = '__SOLE_TO_ME__';
@@ -676,6 +738,25 @@ export const MailView: React.FC<MailViewProps> = ({
   const gmailCategoryPrefetchInFlightRef = useRef<Set<string>>(new Set());
   const gmailCategoryPrefetchLastTsRef = useRef<Map<string, number>>(new Map());
   const [gmailCategoryUnreadTick, setGmailCategoryUnreadTick] = useState(0);
+  const [selectedRowStyle, setSelectedRowStyle] = useState<SelectedRowStylePreset>(() =>
+    readSelectedRowStylePreset(userEmail)
+  );
+  useEffect(() => {
+    setSelectedRowStyle(readSelectedRowStylePreset(userEmail));
+  }, [userEmail]);
+  const handleChangeSelectedRowStyle = useCallback(
+    (next: SelectedRowStylePreset) => {
+      setSelectedRowStyle(next);
+      saveSelectedRowStylePreset(userEmail, next);
+    },
+    [userEmail]
+  );
+  const selectedRowStyleClass = useMemo(
+    () =>
+      SELECTED_ROW_STYLE_OPTIONS.find((opt) => opt.id === selectedRowStyle)?.rowClass ||
+      SELECTED_ROW_STYLE_OPTIONS[0].rowClass,
+    [selectedRowStyle]
+  );
   const [filterMode, setFilterMode] = useState<
     'all' | 'unread' | 'attachments' | 'sole_to_me' | 'waiting'
   >('all');
@@ -11870,6 +11951,31 @@ export const MailView: React.FC<MailViewProps> = ({
                   ))}
                 </div>
 
+                <label
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  title="Stile di evidenziazione della mail selezionata nella lista"
+                >
+                  <span>Sel:</span>
+                  <select
+                    value={selectedRowStyle}
+                    onChange={(e) =>
+                      handleChangeSelectedRowStyle(e.target.value as SelectedRowStylePreset)
+                    }
+                    aria-label="Stile mail selezionata"
+                    className="cursor-pointer rounded bg-transparent text-[10px] font-semibold text-slate-800 focus:outline-none dark:text-slate-100"
+                  >
+                    {SELECTED_ROW_STYLE_OPTIONS.map((opt) => (
+                      <option
+                        key={opt.id}
+                        value={opt.id}
+                        className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+                      >
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
                 <div className="flex flex-wrap items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
                   {[
                     { id: 'all' as const, label: 'Tutti' },
@@ -12782,7 +12888,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             isSwipingRow
                               ? 'border-l-[#0F6CBD] bg-white dark:border-l-[#479EF5] dark:bg-slate-900'
                               : isSelected
-                              ? 'border-l-[#0F6CBD] bg-sky-100/90 dark:border-l-[#479EF5] dark:bg-slate-800 dark:ring-1 dark:ring-inset dark:ring-[#479EF5]/40'
+                              ? selectedRowStyleClass
                               : isChecked
                               ? 'border-l-[#0F6CBD]/80 bg-sky-50/95 hover:bg-sky-100/80 dark:border-l-[#479EF5]/80 dark:bg-slate-800/80 dark:hover:bg-slate-800'
                               : t.isUnread

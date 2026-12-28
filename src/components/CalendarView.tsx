@@ -252,6 +252,175 @@ function resolveEventVisibility(
   return 'private';
 }
 
+async function patchCalendarEventSafely(
+  token: string,
+  calendarId: string,
+  editingEvent: WorkspaceEvent,
+  payload: {
+    summary: string;
+    description: string;
+    location: string;
+    isAllDay: boolean;
+    startDateTime: string;
+    endDateTime: string;
+    attendees: string[];
+    addMeetLink: boolean;
+    colorOption: CalendarEventColorOption | null;
+  }
+): Promise<WorkspaceEvent> {
+  const safeCalId = (calendarId || 'primary').trim() || 'primary';
+  const safeEventId = (editingEvent.id || '').trim();
+  if (!safeEventId) {
+    throw new Error('Identificativo evento mancante: ricarica il calendario e riprova.');
+  }
+
+  const wasAllDay = isEventAllDay(editingEvent);
+  const fallbackStart = new Date();
+  fallbackStart.setMinutes(0, 0, 0);
+
+  let startObj: Record<string, string | null>;
+  let endObj: Record<string, string | null>;
+
+  if (payload.isAllDay) {
+    const startYmd = (payload.startDateTime || editingEvent.start?.date || toLocalYmd(fallbackStart)).slice(0, 10);
+    const rawEndYmd = (payload.endDateTime || startYmd).slice(0, 10);
+    const validStartYmd = /^\d{4}-\d{2}-\d{2}$/.test(startYmd) ? startYmd : toLocalYmd(fallbackStart);
+    const validEndYmd =
+      /^\d{4}-\d{2}-\d{2}$/.test(rawEndYmd) && rawEndYmd >= validStartYmd ? rawEndYmd : validStartYmd;
+    const exclusiveEnd = addDaysToYmd(validEndYmd, 1);
+
+    startObj = wasAllDay
+      ? { date: validStartYmd }
+      : { date: validStartYmd, dateTime: null };
+    endObj = wasAllDay
+      ? { date: exclusiveEnd }
+      : { date: exclusiveEnd, dateTime: null };
+  } else {
+    let parsedStart = payload.startDateTime ? new Date(payload.startDateTime) : new Date(NaN);
+    if (Number.isNaN(parsedStart.getTime()) && editingEvent.start?.dateTime) {
+      parsedStart = new Date(editingEvent.start.dateTime);
+    }
+    if (Number.isNaN(parsedStart.getTime())) {
+      throw new Error('Data o ora di inizio non valida.');
+    }
+
+    let parsedEnd = payload.endDateTime ? new Date(payload.endDateTime) : new Date(NaN);
+    if (Number.isNaN(parsedEnd.getTime()) && editingEvent.end?.dateTime) {
+      parsedEnd = new Date(editingEvent.end.dateTime);
+    }
+    if (Number.isNaN(parsedEnd.getTime()) || parsedEnd.getTime() <= parsedStart.getTime()) {
+      parsedEnd = new Date(parsedStart.getTime() + 60 * 60_000);
+    }
+
+    startObj = wasAllDay
+      ? { dateTime: parsedStart.toISOString(), date: null }
+      : {
+          dateTime: parsedStart.toISOString(),
+          ...(editingEvent.start?.timeZone ? { timeZone: editingEvent.start.timeZone } : {}),
+        };
+    endObj = wasAllDay
+      ? { dateTime: parsedEnd.toISOString(), date: null }
+      : {
+          dateTime: parsedEnd.toISOString(),
+          ...(editingEvent.end?.timeZone ? { timeZone: editingEvent.end.timeZone } : {}),
+        };
+  }
+
+  const existingAttendeeByEmail = new Map<string, NonNullable<WorkspaceEvent['attendees']>[number]>();
+  for (const att of editingEvent.attendees || []) {
+    if (att?.email) {
+      existingAttendeeByEmail.set(att.email.trim().toLowerCase(), att);
+    }
+  }
+  const cleanAttendees = payload.attendees
+    .map((em) => em.trim())
+    .filter((em) => em && em.includes('@'))
+    .map((email) => {
+      const existing = existingAttendeeByEmail.get(email.toLowerCase());
+      return existing ? { ...existing, email } : { email };
+    });
+
+  const body: Record<string, unknown> = {
+    summary: payload.summary.trim() || 'Nuova riunione',
+    description: payload.description ?? '',
+    location: payload.location ?? '',
+    start: startObj,
+    end: endObj,
+  };
+
+  if (cleanAttendees.length > 0 || (editingEvent.attendees && editingEvent.attendees.length > 0)) {
+    body.attendees = cleanAttendees;
+  }
+
+  // Only include colorId / extendedProperties when setting a color or clearing one that already exists.
+  // Sending { colorId: null, extendedProperties: { private: { zenoColor: null } } } unnecessarily triggers 400 "Required" on some Google Calendar events.
+  const hadGoogleColor = Boolean(editingEvent.colorId);
+  const hadZenoColor = Boolean(editingEvent.extendedProperties?.private?.zenoColor);
+  if (payload.colorOption) {
+    body.colorId = payload.colorOption.googleColorId;
+    body.extendedProperties = {
+      private: {
+        ...(editingEvent.extendedProperties?.private || {}),
+        zenoColor: payload.colorOption.hex,
+      },
+    };
+  } else {
+    if (hadGoogleColor) {
+      body.colorId = null;
+    }
+    if (hadZenoColor) {
+      body.extendedProperties = {
+        private: {
+          ...(editingEvent.extendedProperties?.private || {}),
+          zenoColor: null,
+        },
+      };
+    }
+  }
+
+  const shouldCreateMeet = Boolean(payload.addMeetLink && !editingEvent.hangoutLink);
+  if (shouldCreateMeet) {
+    body.conferenceData = {
+      createRequest: {
+        requestId: `zeno-upd-${Date.now()}`,
+        conferenceSolutionKey: { type: 'hangoutsMeet' },
+      },
+    };
+  }
+
+  const query = shouldCreateMeet ? '?conferenceDataVersion=1' : '';
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(safeCalId)}/events/${encodeURIComponent(safeEventId)}${query}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+  if (!res.ok) {
+    let errMsg = `Errore aggiornamento evento (${res.status})`;
+    try {
+      const errBody = (await res.json()) as {
+        error?: { message?: string; errors?: { message?: string; reason?: string }[] };
+      };
+      const detail = errBody?.error?.errors?.[0]?.message || errBody?.error?.message;
+      if (detail) errMsg = detail;
+    } catch {
+      // ignore JSON parse failure
+    }
+    throw new Error(errMsg);
+  }
+  if (res.status === 204) return editingEvent;
+  return (await res.json()) as WorkspaceEvent;
+}
+
 function getCalendarStateStorageKey(accountKey: string): string {
   const safe = (accountKey || 'default').trim().toLowerCase() || 'default';
   return `${CALENDAR_STATE_STORAGE_PREFIX}${encodeURIComponent(safe)}`;
@@ -1180,16 +1349,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     setIsAllDay(allDay);
 
     if (allDay) {
-      const startYmd = (ev.start.date || toLocalDateInput(new Date())).slice(0, 10);
+      const rawStartYmd = (ev.start?.date || toLocalYmd(new Date())).slice(0, 10);
+      const startYmd = /^\d{4}-\d{2}-\d{2}$/.test(rawStartYmd) ? rawStartYmd : toLocalYmd(new Date());
       const rawEndYmd = ev.end?.date ? ev.end.date.slice(0, 10) : '';
-      const inclusiveEnd = rawEndYmd ? subtractOneDayIsoDate(rawEndYmd) : startYmd;
+      const inclusiveEnd =
+        rawEndYmd && /^\d{4}-\d{2}-\d{2}$/.test(rawEndYmd)
+          ? subtractOneDayIsoDate(rawEndYmd)
+          : startYmd;
       setStartDt(startYmd);
       setEndDt(inclusiveEnd >= startYmd ? inclusiveEnd : startYmd);
     } else {
-      const startDate = ev.start.dateTime ? new Date(ev.start.dateTime) : new Date();
-      const endDate = ev.end?.dateTime
-        ? new Date(ev.end.dateTime)
-        : new Date(startDate.getTime() + 60 * 60_000);
+      const rawStart = ev.start?.dateTime ? new Date(ev.start.dateTime) : new Date();
+      const startDate = Number.isNaN(rawStart.getTime()) ? new Date() : rawStart;
+      const rawEnd = ev.end?.dateTime ? new Date(ev.end.dateTime) : new Date(NaN);
+      const endDate =
+        Number.isNaN(rawEnd.getTime()) || rawEnd.getTime() <= startDate.getTime()
+          ? new Date(startDate.getTime() + 60 * 60_000)
+          : rawEnd;
       setStartDt(toLocalDateInput(startDate));
       setEndDt(toLocalDateInput(endDate));
     }
@@ -1236,8 +1412,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       }
 
       if (editingEvent) {
-        const calId = editingEvent.calendarId || 'primary';
-        const updated = await updateEvent(token, calId, editingEvent.id, {
+        const calId =
+          (editingEvent.calendarId || '').trim() ||
+          calendars.find((c) => c.primary)?.id ||
+          'primary';
+        const updated = await patchCalendarEventSafely(token, calId, editingEvent, {
           summary: summary.trim() || 'Nuova riunione',
           location: location.trim(),
           description: description.trim(),
@@ -1246,9 +1425,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           endDateTime: endDt,
           attendees: attendeeList,
           addMeetLink,
-          alreadyHasMeetLink: Boolean(editingEvent.hangoutLink),
           colorOption: newEventColor,
-          existingPrivateProps: editingEvent.extendedProperties?.private,
         });
         persistLocalColorOverride(calId, updated.id || editingEvent.id, newEventColor ? newEventColor.hex : null);
         persistEventMeta(calId, updated.id || editingEvent.id, {

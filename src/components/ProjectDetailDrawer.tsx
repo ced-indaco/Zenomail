@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CalendarPlus,
@@ -93,6 +93,109 @@ interface ProjectDetailDrawerProps {
 }
 
 type ProjectTab = 'overview' | 'emails' | 'files' | 'contacts' | 'tasks' | 'calendar';
+
+interface GoogleConversionTarget {
+  mimeType: string;
+  label: string;
+}
+
+function getGoogleConversionTarget(file: File): GoogleConversionTarget | null {
+  const mime = (file.type || '').toLowerCase();
+  const name = (file.name || '').toLowerCase();
+
+  // Google Docs
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.oasis.opendocument.text' ||
+    mime === 'application/rtf' ||
+    mime === 'text/plain' ||
+    mime === 'text/html' ||
+    /\.(docx|doc|odt|rtf|txt|html|htm)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.document', label: 'Google Docs' };
+  }
+
+  // Google Sheets
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.oasis.opendocument.spreadsheet' ||
+    mime === 'text/csv' ||
+    mime === 'text/tab-separated-values' ||
+    /\.(xlsx|xls|ods|csv|tsv)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.spreadsheet', label: 'Fogli Google' };
+  }
+
+  // Google Slides
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    mime === 'application/vnd.ms-powerpoint' ||
+    mime === 'application/vnd.oasis.opendocument.presentation' ||
+    /\.(pptx|ppt|odp)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.presentation', label: 'Presentazioni Google' };
+  }
+
+  return null;
+}
+
+async function uploadLocalFileWithOptionalConversion(
+  token: string,
+  file: File,
+  convertToGoogle: boolean
+): Promise<{ uploaded: DriveFile; convertedLabel: string | null }> {
+  const sourceMime = file.type || 'application/octet-stream';
+  const target = convertToGoogle ? getGoogleConversionTarget(file) : null;
+
+  if (!target) {
+    const uploaded = await uploadFileToDrive(token, file.name, sourceMime, file);
+    return { uploaded, convertedLabel: null };
+  }
+
+  const baseName = file.name.replace(/\.[^/.]+$/, '').trim() || file.name;
+  const metadata = {
+    name: baseName,
+    mimeType: target.mimeType,
+  };
+  const boundary = `zeno_drive_conv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
+    metadata
+  )}\r\n--${boundary}\r\nContent-Type: ${sourceMime}\r\n\r\n`;
+  const endPart = `\r\n--${boundary}--`;
+  const body = new Blob([metaPart, file, endPart], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+    }
+  );
+  if (res.status === 401) {
+    const authErr = new Error('Sessione Google scaduta.');
+    authErr.name = 'WorkspaceAuthError';
+    throw authErr;
+  }
+  if (!res.ok) {
+    let detail = `Errore caricamento/conversione su Google Drive (${res.status}).`;
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      if (errBody?.error?.message) detail = errBody.error.message;
+    } catch {
+      // ignore JSON parse failure
+    }
+    throw new Error(detail);
+  }
+  const uploaded = (await res.json()) as DriveFile;
+  return { uploaded, convertedLabel: target.label };
+}
 
 function toDateInput(ms: number): string {
   if (!ms || ms <= 0) return '';
@@ -231,6 +334,13 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
   const [manualDocUrl, setManualDocUrl] = useState('');
   const [manualDocTitle, setManualDocTitle] = useState('');
   const [busyAttId, setBusyAttId] = useState<string | null>(null);
+  const [localUploadOpen, setLocalUploadOpen] = useState(false);
+  const [localUploadFiles, setLocalUploadFiles] = useState<File[]>([]);
+  const [convertUploadToGoogle, setConvertUploadToGoogle] = useState(false);
+  const [uploadingLocalFiles, setUploadingLocalFiles] = useState(false);
+  const [localUploadProgress, setLocalUploadProgress] = useState<string | null>(null);
+  const [localUploadError, setLocalUploadError] = useState<string | null>(null);
+  const localFileInputRef = useRef<HTMLInputElement>(null);
 
   // Contacts tab
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
@@ -652,6 +762,70 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
       }
     } finally {
       setBusyAttId(null);
+    }
+  };
+
+  const handleUploadLocalFilesToDrive = async () => {
+    if (uploadingLocalFiles || project.isClosed || localUploadFiles.length === 0) return;
+    setUploadingLocalFiles(true);
+    setLocalUploadError(null);
+    let successCount = 0;
+    const errors: string[] = [];
+
+    try {
+      for (let i = 0; i < localUploadFiles.length; i += 1) {
+        const file = localUploadFiles[i];
+        setLocalUploadProgress(`Caricamento ${i + 1}/${localUploadFiles.length}: ${file.name}`);
+        try {
+          const { uploaded, convertedLabel } = await uploadLocalFileWithOptionalConversion(
+            token,
+            file,
+            convertUploadToGoogle
+          );
+          await addProjectItem(project, {
+            kind: 'drive',
+            uniqueKey: uploaded.id,
+            title: uploaded.name || file.name,
+            subtitle: convertedLabel
+              ? `Caricato da PC · Convertito in ${convertedLabel}`
+              : 'Caricato da PC (formato originale)',
+            refId: uploaded.id,
+            url: uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`,
+            eventTitle: convertedLabel
+              ? `File caricato e convertito in ${convertedLabel}: ${uploaded.name || file.name}`
+              : `File caricato su Drive: ${uploaded.name || file.name}`,
+          });
+          successCount += 1;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'WorkspaceAuthError') {
+            onAuthExpired();
+            return;
+          }
+          const msg = err instanceof Error ? err.message : 'errore imprevisto';
+          errors.push(`${file.name}: ${msg}`);
+        }
+      }
+
+      if (successCount > 0) {
+        onNotify(
+          successCount === 1
+            ? 'File caricato su Google Drive e collegato al progetto.'
+            : `${successCount} file caricati su Google Drive e collegati al progetto.`,
+          'success'
+        );
+      }
+
+      if (errors.length > 0) {
+        setLocalUploadError(errors.join(' · '));
+        onNotify(`Alcuni file non sono stati caricati (${errors.length}).`, 'error');
+      } else {
+        setLocalUploadFiles([]);
+        if (localFileInputRef.current) localFileInputRef.current.value = '';
+        setLocalUploadOpen(false);
+      }
+    } finally {
+      setUploadingLocalFiles(false);
+      setLocalUploadProgress(null);
     }
   };
 
@@ -1552,17 +1726,18 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
           <div className="space-y-4">
             {/* Drive documents */}
             <div>
-              <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                   Google Drive, Docs, Fogli e Slide
                 </h3>
                 {!project.isClosed && (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
                         setManualLinkOpen((v) => !v);
                         setDrivePickerOpen(false);
+                        setLocalUploadOpen(false);
                       }}
                       className="text-[11px] font-medium text-slate-600 hover:underline dark:text-slate-300"
                     >
@@ -1571,8 +1746,22 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        setLocalUploadOpen((v) => !v);
+                        setDrivePickerOpen(false);
+                        setManualLinkOpen(false);
+                        setLocalUploadError(null);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                    >
+                      <UploadCloud className="h-3 w-3" />
+                      Carica da PC
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         setDrivePickerOpen((v) => !v);
                         setManualLinkOpen(false);
+                        setLocalUploadOpen(false);
                         setDriveQuery('');
                         void loadDrivePicker('');
                       }}
@@ -1584,6 +1773,143 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
                   </div>
                 )}
               </div>
+
+              {localUploadOpen && !project.isClosed && (
+                <div className="mb-3 space-y-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/40 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Carica file dal PC su Google Drive
+                    </span>
+                    <button
+                      type="button"
+                      disabled={uploadingLocalFiles}
+                      onClick={() => setLocalUploadOpen(false)}
+                      className="rounded p-1 text-slate-400 hover:text-slate-600 disabled:opacity-50"
+                      aria-label="Chiudi pannello caricamento"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <input
+                    ref={localFileInputRef}
+                    type="file"
+                    multiple
+                    disabled={uploadingLocalFiles}
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files || []);
+                      if (picked.length > 0) {
+                        setLocalUploadFiles(picked);
+                        setLocalUploadError(null);
+                      }
+                    }}
+                    className="block w-full cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 file:mr-2.5 file:cursor-pointer file:rounded file:border-0 file:bg-[#0F6CBD] file:px-2.5 file:py-1 file:text-[11px] file:font-semibold file:text-white hover:file:bg-[#0c5aa0] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  />
+
+                  <label className="flex cursor-pointer items-start gap-2 rounded-md border border-slate-200/80 bg-white/80 px-2.5 py-2 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={convertUploadToGoogle}
+                      disabled={uploadingLocalFiles}
+                      onChange={(e) => setConvertUploadToGoogle(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                    />
+                    <span>
+                      <span className="font-semibold">Converti nei formati Google</span> (Docs,
+                      Fogli, Slide) quando compatibile.{' '}
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Disattivato di default: mantiene il file originale.
+                      </span>
+                    </span>
+                  </label>
+
+                  {localUploadFiles.length > 0 && (
+                    <div className="space-y-1 rounded-md border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
+                      {localUploadFiles.map((file, idx) => {
+                        const target = convertUploadToGoogle
+                          ? getGoogleConversionTarget(file)
+                          : null;
+                        return (
+                          <div
+                            key={`${file.name}-${file.size}-${idx}`}
+                            className="flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                                {file.name}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  target
+                                    ? 'bg-sky-100 text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                }`}
+                              >
+                                {target ? `→ ${target.label}` : 'Originale'}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={uploadingLocalFiles}
+                                onClick={() =>
+                                  setLocalUploadFiles((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="rounded p-0.5 text-slate-400 hover:text-rose-600 disabled:opacity-40"
+                                aria-label={`Rimuovi ${file.name}`}
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {localUploadProgress && (
+                    <div className="flex items-center gap-2 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span className="truncate">{localUploadProgress}</span>
+                    </div>
+                  )}
+
+                  {localUploadError && (
+                    <p className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                      {localUploadError}
+                    </p>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingLocalFiles}
+                      onClick={() => {
+                        setLocalUploadFiles([]);
+                        setLocalUploadError(null);
+                        if (localFileInputRef.current) localFileInputRef.current.value = '';
+                      }}
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      Svuota
+                    </button>
+                    <button
+                      type="button"
+                      disabled={uploadingLocalFiles || localUploadFiles.length === 0}
+                      onClick={() => void handleUploadLocalFilesToDrive()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#0F6CBD] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#0c5aa0] disabled:opacity-50"
+                    >
+                      {uploadingLocalFiles ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <UploadCloud className="h-3.5 w-3.5" />
+                      )}
+                      {uploadingLocalFiles ? 'Caricamento...' : 'Carica su Drive'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {manualLinkOpen && !project.isClosed && (
                 <form

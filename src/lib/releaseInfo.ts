@@ -8,11 +8,12 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.4.5',
-  updatedAtIso: '2026-12-28T14:51:00.000Z',
+  version: '2.5.0',
+  updatedAtIso: '2026-12-28T15:40:00.000Z',
   changes: [
-    'Calendario — Disponibilità: aggiunto selettore Occupato / Disponibile (default e fallback Occupato) in creazione/modifica evento e badge nel dettaglio, persistito localmente per account/ID evento in zeno_cal_state_v1 senza alterare updateEvent né il rollback del drag & drop.',
-    'Calendario — Visibilità: aggiunto selettore Privato / Pubblico (default e fallback Privato) in creazione/modifica evento e badge nel dettaglio, con la stessa persistenza locale sicura per account/ID evento.',
+    'Mail: evidenza della riga selezionata ben distinta dalle email non lette, con selettore compatto personalizzabile (Bordo accento, Cornice, Sfondo neutro, Sottile) salvato localmente per account.',
+    'Calendario: risolto l’errore "Required" in modifica/salvataggio evento normalizzando date, orari, calendarId, partecipanti e rimuovendo campi null superflui dal PATCH.',
+    'Progetti: aggiunto caricamento file dal PC locale su Google Drive nella scheda File con opzione esplicita di conversione nei formati Google (Docs, Fogli, Slide), disattivata di default per mantenere il file originale.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };
