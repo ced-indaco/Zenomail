@@ -508,6 +508,58 @@ function saveSelectedRowStylePreset(accountKey: string | undefined, preset: Sele
   }
 }
 
+// 3D tactile relief exclusively for enabled clickable controls in MailView.
+// Disabled / aria-disabled controls stay flat (no offset shadow or press motion).
+const MAIL_BTN_3D_BASE =
+  'border border-slate-300 bg-gradient-to-b from-white to-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_0_rgba(15,23,42,0.2)] transition-[transform,box-shadow,background-color,border-color,color] duration-75 hover:from-white hover:to-slate-50 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(15,23,42,0.2),0_0_0_rgba(15,23,42,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-none disabled:bg-slate-100/70 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 aria-disabled:translate-y-0 aria-disabled:cursor-not-allowed aria-disabled:border-slate-200 aria-disabled:bg-none aria-disabled:bg-slate-100/70 aria-disabled:text-slate-400 aria-disabled:shadow-none aria-disabled:opacity-60 dark:border-slate-600 dark:from-slate-800 dark:to-slate-900 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.55)] dark:hover:from-slate-700 dark:hover:to-slate-800 dark:active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.5),0_0_0_rgba(0,0,0,0)] dark:disabled:border-slate-800 dark:disabled:bg-slate-900/60 dark:disabled:text-slate-500 dark:disabled:shadow-none';
+
+const MAIL_BTN_3D_PRIMARY =
+  'border border-[#094a84] bg-[#0F6CBD] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_0_rgba(9,74,132,0.65)] transition-[transform,box-shadow,background-color] duration-75 hover:bg-[#0c5aa0] active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.3),0_0_0_rgba(9,74,132,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 dark:border-slate-700 dark:disabled:border-slate-800 dark:disabled:bg-slate-800 dark:disabled:text-slate-500 dark:disabled:shadow-none';
+
+const MAIL_BTN_3D_SPECIAL_RED =
+  'border border-red-300/90 bg-gradient-to-b from-white to-rose-50 text-red-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.92),0_2px_0_rgba(185,28,28,0.28)] transition-[transform,box-shadow,background-color,border-color] duration-75 hover:from-white hover:to-rose-100/80 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(153,27,27,0.22),0_0_0_rgba(185,28,28,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-none disabled:bg-slate-100/70 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 aria-disabled:translate-y-0 aria-disabled:cursor-not-allowed aria-disabled:border-slate-200 aria-disabled:bg-none aria-disabled:bg-slate-100/70 aria-disabled:text-slate-400 aria-disabled:shadow-none aria-disabled:opacity-60 dark:border-red-500/60 dark:from-slate-800 dark:to-rose-950/60 dark:text-red-300 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.6)] dark:hover:from-slate-700 dark:hover:to-rose-950/80 dark:active:shadow-[inset_0_1px_2px_rgba(0,0,0,0.55),0_0_0_rgba(0,0,0,0)] dark:disabled:border-slate-800 dark:disabled:bg-slate-900/60 dark:disabled:text-slate-500 dark:disabled:shadow-none';
+
+const MAIL_BTN_3D_SPECIAL_RED_ACTIVE =
+  'border border-red-400 bg-gradient-to-b from-rose-50 to-rose-100 text-red-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_0_rgba(153,27,27,0.35)] transition-[transform,box-shadow,background-color,border-color] duration-75 hover:from-rose-100 hover:to-rose-100 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(153,27,27,0.28),0_0_0_rgba(153,27,27,0)] disabled:translate-y-0 disabled:shadow-none dark:border-red-400/80 dark:from-rose-950/80 dark:to-rose-900/80 dark:text-red-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.6)]';
+
+const MAIL_BTN_3D_AMBER_ACTIVE =
+  'border border-amber-400 bg-gradient-to-b from-amber-50 to-amber-100 text-amber-900 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_0_rgba(180,83,9,0.3)] transition-[transform,box-shadow,background-color,border-color] duration-75 hover:from-amber-100 hover:to-amber-200/80 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(146,64,14,0.25),0_0_0_rgba(180,83,9,0)] disabled:translate-y-0 disabled:shadow-none dark:border-amber-600 dark:from-amber-950/80 dark:to-amber-900/70 dark:text-amber-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.6)]';
+
+const MAIL_BTN_3D_EMERALD =
+  'border border-emerald-300 bg-gradient-to-b from-white to-emerald-50 text-emerald-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_0_rgba(4,120,87,0.26)] transition-[transform,box-shadow,background-color,border-color] duration-75 hover:from-white hover:to-emerald-100/80 active:translate-y-[1.5px] active:shadow-[inset_0_1px_2px_rgba(6,95,70,0.2),0_0_0_rgba(4,120,87,0)] disabled:translate-y-0 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-none disabled:bg-slate-100/70 disabled:text-slate-400 disabled:shadow-none disabled:opacity-60 dark:border-emerald-700/80 dark:from-slate-800 dark:to-emerald-950/60 dark:text-emerald-300 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_0_rgba(0,0,0,0.6)]';
+
+function extractHeaderEmailAddresses(value?: string | null): string[] {
+  if (!value) return [];
+  const matches = value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
+  return matches ? matches.map((m) => m.toLowerCase()) : [];
+}
+
+function shouldShowReplyAll(
+  participants: {
+    from?: string | null;
+    to?: string | null;
+    cc?: string | null;
+  },
+  currentUserEmail?: string | null
+): boolean {
+  const selfLower = (currentUserEmail || '').trim().toLowerCase();
+  const ccUnique = new Set(extractHeaderEmailAddresses(participants.cc));
+  const ccOthers = new Set([...ccUnique].filter((e) => !selfLower || e !== selfLower));
+  if (ccOthers.size > 0) return true;
+
+  const allUnique = new Set<string>([
+    ...extractHeaderEmailAddresses(participants.from),
+    ...extractHeaderEmailAddresses(participants.to),
+    ...ccUnique,
+  ]);
+  const othersUnique = new Set<string>();
+  for (const em of allUnique) {
+    if (!selfLower || em !== selfLower) othersUnique.add(em);
+  }
+  if (selfLower && othersUnique.size > 1) return true;
+  return allUnique.size > 2;
+}
+
 const GROUP_ALL_ID = '__GROUPS_ALL__';
 const GROUP_PREFIX = '__GROUP__:';
 const SOLE_TO_ME_FOLDER_ID = '__SOLE_TO_ME__';
@@ -7795,7 +7847,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       type="button"
                       disabled={draftActionKey !== null}
                       onClick={() => handleSendDraftNow(headerDraftMsg)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0c5aa0] disabled:opacity-50"
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_PRIMARY}`}
                       title="Invia questa bozza ora"
                     >
                       <Send className="h-3.5 w-3.5" />
@@ -7805,11 +7857,11 @@ export const MailView: React.FC<MailViewProps> = ({
                       type="button"
                       disabled={draftActionKey !== null}
                       onClick={() => void handleEditDraft(headerDraftMsg)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
                         inlineComposeTarget?.ownerKey === headerDraftMsg.id &&
                         inlineComposeTarget.initial.mode === 'draft'
-                          ? 'border-[#0F6CBD] bg-sky-100 text-[#094a84] ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5] dark:bg-sky-900/60 dark:text-white'
-                          : 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
+                          ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE
+                          : MAIL_BTN_3D_BASE + ' text-slate-700 dark:text-slate-200'
                       }`}
                       title="Modifica questa bozza direttamente in questa finestra"
                     >
@@ -7826,10 +7878,10 @@ export const MailView: React.FC<MailViewProps> = ({
                   type="button"
                   onClick={() => handleToggleWaitingForReply(liveThread)}
                   aria-pressed={isWaitingReply}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
                     isWaitingReply
-                      ? 'border-amber-300 bg-amber-100 text-amber-900 hover:bg-amber-200/80 dark:border-amber-700 dark:bg-amber-950/70 dark:text-amber-200'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      ? MAIL_BTN_3D_AMBER_ACTIVE
+                      : `${MAIL_BTN_3D_BASE} text-slate-700 dark:text-slate-200`
                   }`}
                   title={
                     isWaitingReply
@@ -7846,14 +7898,12 @@ export const MailView: React.FC<MailViewProps> = ({
                   type="button"
                   onClick={() => setReaderToolsOpen((open) => !open)}
                   aria-expanded={readerToolsOpen}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                    readerToolsOpen
-                      ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    readerToolsOpen ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE : MAIL_BTN_3D_SPECIAL_RED
                   }`}
                   title={readerToolsOpen ? 'Nascondi gli strumenti' : 'Mostra gli strumenti'}
                 >
-                  <Wrench className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                  <Wrench className="h-3.5 w-3.5" />
                   <span>{readerToolsOpen ? 'Nascondi tools' : 'Mostra tools'}</span>
                   <ChevronDown
                     className={`h-3.5 w-3.5 transition-transform ${
@@ -7868,7 +7918,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleOpenThreadInPopup(thread)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                       title="Apri questa email in un popup separato e spostabile"
                     >
                       <ExternalLink className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -7877,10 +7927,9 @@ export const MailView: React.FC<MailViewProps> = ({
                   )}
               <button
                 type="button"
-                data-zeno-gemini-btn="1"
                 disabled={summarizingThread}
                 onClick={() => void handleSummarizeWithGemini(thread)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_SPECIAL_RED}`}
                 title="Riassumi questa conversazione con Zeno tools"
               >
                 {summarizingThread ? (
@@ -7894,10 +7943,8 @@ export const MailView: React.FC<MailViewProps> = ({
                 type="button"
                 onClick={() => void handleToggleZenoRecap(thread)}
                 aria-pressed={zenoRecapOpen}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  zenoRecapOpen
-                    ? 'border-[#0F6CBD] bg-[#0F6CBD] text-white shadow-2xs hover:bg-[#0c5aa0] dark:border-[#479EF5] dark:bg-[#479EF5] dark:text-slate-950'
-                    : 'border-sky-200 bg-sky-50 text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]'
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  zenoRecapOpen ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE : MAIL_BTN_3D_SPECIAL_RED
                 }`}
                 title="Apri scheda laterale con memoria relazionale, offerte, impegni e appuntamenti con questo contatto"
               >
@@ -7916,7 +7963,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       conversationOrder === 'newest-first' ? 'oldest-first' : 'newest-first'
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                   title="Cambia l'ordine cronologico dei messaggi nella conversazione"
                 >
                   <ArrowUpDown className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -7931,7 +7978,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     messages: msgs.map(toPrintableMsgForReader),
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Stampa questa email"
               >
                 <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -7946,7 +7993,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     messages: msgs.map(toPrintableMsgForReader),
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Esporta e scarica questa email in formato PDF"
               >
                 {exportingPdfKey === `thread:${thread.id}` ? (
@@ -7965,7 +8012,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   e.preventDefault();
                   void handleSaveGmailMessageAs(thread.lastMessage, 'msg');
                 }}
-                className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .MSG"
               >
                 <GripVertical className="h-3 w-3 opacity-45" />
@@ -7985,7 +8032,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   e.preventDefault();
                   void handleSaveGmailMessageAs(thread.lastMessage, 'eml');
                 }}
-                className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Clicca per scaricare oppure trascina fuori sul Desktop per salvare in .EML"
               >
                 <GripVertical className="h-3 w-3 opacity-45" />
@@ -7999,7 +8046,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => requestCreateTaskFromEmail(thread.lastMessage)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Trasforma questa email in attività Google Tasks"
               >
                 <CheckSquare className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -8017,7 +8064,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       : undefined
                   )
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Fissa una riunione Google Meet con il mittente"
               >
                 <Video className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -8027,7 +8074,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 type="button"
                 disabled={extractingEvent}
                 onClick={() => void handleExtractEventWithGemini(thread)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5]"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_SPECIAL_RED}`}
                 title="Estrai data, titolo e partecipanti con Zeno tools per Google Calendar"
               >
                 {extractingEvent ? (
@@ -8048,7 +8095,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       } in Google Drive`
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_EMERALD}`}
                   title="Scegli una cartella Google Drive e salva tutti gli allegati"
                 >
                   <HardDriveUpload className="h-3.5 w-3.5" />
@@ -8059,7 +8106,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 type="button"
                 disabled={exportingDocThreadId === thread.id}
                 onClick={() => void handleExportThreadToGoogleDoc(thread)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Esporta l'intera conversazione in un nuovo Google Doc formattato"
               >
                 {exportingDocThreadId === thread.id ? (
@@ -8075,7 +8122,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   pendingSheetSelectionRef.current = window.getSelection()?.toString().trim() || '';
                 }}
                 onClick={() => void handleOpenEmailToSheet(thread)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/70"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${MAIL_BTN_3D_EMERALD}`}
                 title="Estrai dati strutturati dall'email (o dal testo evidenziato) in una riga di Google Fogli"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -8084,7 +8131,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => openSnoozePicker([liveThread])}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Posticipa questa email a più tardi"
               >
                 <AlarmClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
@@ -8100,7 +8147,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     subject: thread.lastMessage.subject,
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Crea una regola automatica Gmail 1-click per questo mittente"
               >
                 <Filter className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -8116,7 +8163,7 @@ export const MailView: React.FC<MailViewProps> = ({
                       unsubscribeSource.parsed
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_SPECIAL_RED}`}
                   title="Disiscriviti da questa newsletter"
                 >
                   <BellOff className="h-3.5 w-3.5" />
@@ -8126,7 +8173,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShareThreadTarget(liveThread)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-[#0F6CBD] hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-[#479EF5] dark:hover:bg-sky-900/50"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_SPECIAL_RED}`}
                 title="Aggiungi questa email a Discussioni per commenti interni privati con il team"
               >
                 <MessagesSquare className="h-3.5 w-3.5" />
@@ -8159,7 +8206,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setAddToProjectTarget(liveThread)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0F6CBD]/40 hover:bg-sky-50 hover:text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-[#479EF5]/50 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-700 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:text-[#479EF5] ${MAIL_BTN_3D_BASE}`}
                       title="Collega questa conversazione a un Progetto o a un Email Lifecycle esistente"
                     >
                       <FolderKanban className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -9296,40 +9343,49 @@ export const MailView: React.FC<MailViewProps> = ({
                               void openInlineMessageAction('reply', msg);
                             }
                           }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shadow-xs transition-colors ${
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
                             inlineComposeTarget?.ownerKey === msg.id &&
                             inlineComposeTarget.initial.mode === 'reply'
-                              ? 'bg-[#094a84] text-white ring-2 ring-[#0F6CBD]/35'
-                              : 'bg-[#0F6CBD] text-white hover:bg-[#0c5aa0]'
+                              ? 'border border-[#063259] bg-[#094a84] text-white shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)]'
+                              : MAIL_BTN_3D_PRIMARY
                           }`}
                           title="Rispondi direttamente in questa finestra"
                         >
                           <Reply className="h-3.5 w-3.5" />
                           Rispondi
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (
+                        {shouldShowReplyAll(
+                          {
+                            from: msg.fromEmail || msg.from,
+                            to: msg.to,
+                            cc: msg.cc,
+                          },
+                          userEmail
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (
+                                inlineComposeTarget?.ownerKey === msg.id &&
+                                inlineComposeTarget.initial.mode === 'replyAll'
+                              ) {
+                                setInlineComposeTarget(null);
+                              } else {
+                                void openInlineMessageAction('replyAll', msg);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
                               inlineComposeTarget?.ownerKey === msg.id &&
                               inlineComposeTarget.initial.mode === 'replyAll'
-                            ) {
-                              setInlineComposeTarget(null);
-                            } else {
-                              void openInlineMessageAction('replyAll', msg);
-                            }
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                            inlineComposeTarget?.ownerKey === msg.id &&
-                            inlineComposeTarget.initial.mode === 'replyAll'
-                              ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                          }`}
-                          title="Rispondi a tutti direttamente in questa finestra"
-                        >
-                          <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Rispondi a tutti
-                        </button>
+                                ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE
+                                : `${MAIL_BTN_3D_BASE} text-slate-700 dark:text-slate-200`
+                            }`}
+                            title="Rispondi a tutti direttamente in questa finestra"
+                          >
+                            <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                            Rispondi a tutti
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -9342,11 +9398,11 @@ export const MailView: React.FC<MailViewProps> = ({
                               void openInlineMessageAction('forward', msg);
                             }
                           }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
                             inlineComposeTarget?.ownerKey === msg.id &&
                             inlineComposeTarget.initial.mode === 'forward'
-                              ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                              ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE
+                              : `${MAIL_BTN_3D_BASE} text-slate-700 dark:text-slate-200`
                           }`}
                           title="Inoltra direttamente in questa finestra"
                         >
@@ -9364,7 +9420,7 @@ export const MailView: React.FC<MailViewProps> = ({
                               messages: [toPrintableMsgForReader(msg)],
                             })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Stampa questo singolo messaggio"
                         >
                           <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -9379,7 +9435,7 @@ export const MailView: React.FC<MailViewProps> = ({
                               messages: [toPrintableMsgForReader(msg)],
                             })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Esporta questo messaggio in PDF"
                         >
                           {exportingPdfKey === `msg:${msg.id}` ? (
@@ -9399,7 +9455,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             void handleSaveGmailMessageAs(msg, 'msg');
                           }}
                           title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                         >
                           <GripVertical className="h-3 w-3 opacity-45" />
                           <FileDown className="h-3.5 w-3.5" />
@@ -9415,7 +9471,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             void handleSaveGmailMessageAs(msg, 'eml');
                           }}
                           title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                         >
                           <GripVertical className="h-3 w-3 opacity-45" />
                           <FileDown className="h-3.5 w-3.5" />
@@ -9809,7 +9865,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 type="button"
                 onClick={refreshAll}
                 disabled={loadingList}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                 title="Aggiorna"
                 aria-label="Aggiorna"
               >
@@ -9825,7 +9881,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     setShowMoreActionsMenu((v) => !v);
                   }}
                   aria-expanded={showMoreActionsMenu}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                   title="Altre azioni"
                   aria-label="Altre azioni"
                 >
@@ -9904,7 +9960,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => requestTrash(targetThreadIds)}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-red-600 dark:border-slate-700 dark:bg-slate-800 dark:text-red-400"
+                className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-red-600 dark:text-red-400 ${MAIL_BTN_3D_BASE}`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Elimina
@@ -9912,7 +9968,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => requestArchive(targetThreadIds)}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-emerald-700 dark:border-slate-700 dark:bg-slate-800 dark:text-emerald-400"
+                className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 ${MAIL_BTN_3D_BASE}`}
               >
                 <Archive className="h-3.5 w-3.5" />
                 Archivia
@@ -9923,7 +9979,7 @@ export const MailView: React.FC<MailViewProps> = ({
                   const selected = visibleThreads.filter((t) => targetThreadIds.includes(t.id));
                   if (selected.length > 0) openSnoozePicker(selected);
                 }}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-amber-700 dark:border-slate-700 dark:bg-slate-800 dark:text-amber-400"
+                className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-amber-700 dark:text-amber-400 ${MAIL_BTN_3D_BASE}`}
               >
                 <AlarmClock className="h-3.5 w-3.5" />
                 Posticipa
@@ -9931,7 +9987,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => requestToggleRead(targetThreadIds, activeAnyUnread)}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
               >
                 {activeAnyUnread ? <MailOpen className="h-3.5 w-3.5" /> : <Mail className="h-3.5 w-3.5" />}
                 {activeAnyUnread ? 'Letto' : 'Da leggere'}
@@ -9939,7 +9995,7 @@ export const MailView: React.FC<MailViewProps> = ({
               <button
                 type="button"
                 onClick={() => setPstTransferModalState({ itemIds: targetThreadIds })}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-[#479EF5]"
+                className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5] ${MAIL_BTN_3D_BASE}`}
               >
                 <Archive className="h-3.5 w-3.5" />
                 In .PST
@@ -9956,7 +10012,7 @@ export const MailView: React.FC<MailViewProps> = ({
             aria-label={isFoldersCollapsed ? 'Mostra colonna cartelle' : 'Nascondi colonna cartelle'}
             aria-pressed={!isFoldersCollapsed}
             title={isFoldersCollapsed ? 'Mostra colonna cartelle' : 'Nascondi colonna cartelle'}
-            className="mr-0.5 hidden shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-white md:inline-flex"
+            className={`mr-0.5 hidden shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white md:inline-flex ${MAIL_BTN_3D_BASE}`}
           >
             {isFoldersCollapsed ? (
               <PanelLeftOpen className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -9974,7 +10030,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 subject: '',
               })
             }
-            className="mr-1 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0c5aa0]"
+            className={`mr-1 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-semibold ${MAIL_BTN_3D_PRIMARY}`}
           >
             <PenSquare className="h-3.5 w-3.5" />
             Nuova email
@@ -9984,7 +10040,7 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             disabled={!activeMessage}
             onClick={() => activeMessage && void openInlineMessageAction('reply', activeMessage)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
             title="Rispondi all'email attiva"
           >
             <Reply className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -9995,7 +10051,7 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             disabled={targetThreadIds.length === 0}
             onClick={() => requestArchive(targetThreadIds)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
             title="Archivia"
           >
             <Archive className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -10006,7 +10062,7 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             disabled={targetThreadIds.length === 0}
             onClick={() => requestTrash(targetThreadIds)}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
             title="Elimina"
           >
             <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
@@ -10030,10 +10086,10 @@ export const MailView: React.FC<MailViewProps> = ({
                 setShowMoreActionsMenu((v) => !v);
               }}
               aria-expanded={showMoreActionsMenu}
-              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium ${
                 showMoreActionsMenu
-                  ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE
+                  : `${MAIL_BTN_3D_BASE} text-slate-700 dark:text-slate-200`
               }`}
               title="Altre azioni email, organizzazione e strumenti"
             >
@@ -10063,18 +10119,27 @@ export const MailView: React.FC<MailViewProps> = ({
                     }}
                     className="zeno-scroll overflow-y-auto rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-800"
                   >
-                <button
-                  type="button"
-                  disabled={!activeMessage}
-                  onClick={() => {
-                    setShowMoreActionsMenu(false);
-                    if (activeMessage) void openInlineMessageAction('replyAll', activeMessage);
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
-                >
-                  <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                  Rispondi a tutti
-                </button>
+                {activeMessage &&
+                  shouldShowReplyAll(
+                    {
+                      from: activeMessage.fromEmail || activeMessage.from,
+                      to: activeMessage.to,
+                      cc: activeMessage.cc,
+                    },
+                    userEmail
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActionsMenu(false);
+                        void openInlineMessageAction('replyAll', activeMessage);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                      Rispondi a tutti
+                    </button>
+                  )}
                 <button
                   type="button"
                   disabled={!activeMessage}
@@ -10807,10 +10872,10 @@ export const MailView: React.FC<MailViewProps> = ({
                 setShowViewsMenu((v) => !v);
               }}
               aria-expanded={showViewsMenu}
-              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
                 showViewsMenu
-                  ? 'border-[#0F6CBD] bg-sky-50 text-[#0F6CBD] dark:border-[#479EF5] dark:bg-sky-950/60 dark:text-[#479EF5]'
-                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  ? MAIL_BTN_3D_SPECIAL_RED_ACTIVE
+                  : `${MAIL_BTN_3D_BASE} text-slate-700 dark:text-slate-200`
               }`}
               title="Cambia vista (Classica, Gmail, People View, Conversazioni, Riquadro di lettura)"
             >
@@ -10978,7 +11043,7 @@ export const MailView: React.FC<MailViewProps> = ({
             type="button"
             onClick={refreshAll}
             disabled={loadingList}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
             title="Invia e ricevi (Aggiorna)"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
@@ -13379,7 +13444,7 @@ export const MailView: React.FC<MailViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void runPrintDoc(buildLocalPrintableDoc(openedMsgEmail))}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Stampa questa email"
                         >
                           <Printer className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
@@ -13391,7 +13456,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           onClick={() =>
                             void runPdfExport('local-msg', buildLocalPrintableDoc(openedMsgEmail))
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Esporta e scarica questa email in formato PDF"
                         >
                           {exportingPdfKey === 'local-msg' ? (
@@ -13406,7 +13471,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           draggable
                           onDragStart={(e) => startDragLocalExport(e, openedMsgEmail, 'msg')}
                           onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'msg')}
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Clicca per scaricare oppure trascina sul Desktop per salvare in .MSG"
                         >
                           <GripVertical className="h-3 w-3 opacity-45" />
@@ -13418,7 +13483,7 @@ export const MailView: React.FC<MailViewProps> = ({
                           draggable
                           onDragStart={(e) => startDragLocalExport(e, openedMsgEmail, 'eml')}
                           onClick={() => handleSaveLocalEmailAs(openedMsgEmail, 'eml')}
-                          className="inline-flex cursor-grab items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex cursor-grab items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 active:cursor-grabbing dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                           title="Clicca per scaricare oppure trascina sul Desktop per salvare in .EML"
                         >
                           <GripVertical className="h-3 w-3 opacity-45" />
@@ -13428,23 +13493,32 @@ export const MailView: React.FC<MailViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void openInlineLocalMsgAction('reply', openedMsgEmail)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${MAIL_BTN_3D_PRIMARY}`}
                         >
                           <Reply className="h-3.5 w-3.5" />
                           Rispondi
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void openInlineLocalMsgAction('replyAll', openedMsgEmail)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                        >
-                          <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
-                          Rispondi a tutti
-                        </button>
+                        {shouldShowReplyAll(
+                          {
+                            from: openedMsgEmail.senderEmail,
+                            to: openedMsgEmail.displayTo,
+                            cc: openedMsgEmail.displayCc,
+                          },
+                          userEmail
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={() => void openInlineLocalMsgAction('replyAll', openedMsgEmail)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
+                          >
+                            <ReplyAll className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                            Rispondi a tutti
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void openInlineLocalMsgAction('forward', openedMsgEmail)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 ${MAIL_BTN_3D_BASE}`}
                         >
                           <Forward className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
                           Inoltra
@@ -13988,22 +14062,31 @@ export const MailView: React.FC<MailViewProps> = ({
             <Reply className="h-3.5 w-3.5 text-slate-500" />
             <span>Rispondi</span>
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              const th = contextMenu.thread;
-              setContextMenu(null);
-              void (async () => {
-                const full = await resolveFullThreadItem(th).catch(() => th);
-                await handleSelectThread(full);
-                await openInlineMessageAction('replyAll', full.lastMessage);
-              })();
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <ReplyAll className="h-3.5 w-3.5 text-slate-500" />
-            <span>Rispondi a tutti</span>
-          </button>
+          {shouldShowReplyAll(
+            {
+              from: contextMenu.thread.lastMessage.fromEmail || contextMenu.thread.lastMessage.from,
+              to: contextMenu.thread.lastMessage.to,
+              cc: contextMenu.thread.lastMessage.cc,
+            },
+            userEmail
+          ) && (
+            <button
+              type="button"
+              onClick={() => {
+                const th = contextMenu.thread;
+                setContextMenu(null);
+                void (async () => {
+                  const full = await resolveFullThreadItem(th).catch(() => th);
+                  await handleSelectThread(full);
+                  await openInlineMessageAction('replyAll', full.lastMessage);
+                })();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <ReplyAll className="h-3.5 w-3.5 text-slate-500" />
+              <span>Rispondi a tutti</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
