@@ -183,8 +183,105 @@ function isEventAllDay(ev: WorkspaceEvent): boolean {
 
 const DEFAULT_WORK_START_HOUR = 8;
 const DEFAULT_WORK_END_HOUR = 19; // Renders hour rows 08..18 inclusive (22 x 30-min slots)
+const HOLIDAY_BAND_START_MIN = 9 * 60;
+const HOLIDAY_BAND_END_MIN = 18 * 60;
+const HOLIDAY_GRAY_HEX = '#64748B';
 const SLOT_MINUTES = 30;
 const SLOT_HEIGHT_PX = 28; // 56px per hour
+
+function isHolidayCalendar(cal?: WorkspaceCalendar | null): boolean {
+  if (!cal) return false;
+  const id = (cal.id || '').toLowerCase();
+  const summary = (cal.summary || '').toLowerCase();
+  return (
+    id.includes('#holiday@') ||
+    id.includes('holiday@group.v.calendar.google.com') ||
+    /\bfestivit[aà]\b|\bholiday(?:s)?\b|\bgiorni festivi\b|\bfeste\b/i.test(summary)
+  );
+}
+
+function isHolidayEvent(ev: WorkspaceEvent, holidayCalIds: Set<string>): boolean {
+  if (ev.calendarId && holidayCalIds.has(ev.calendarId)) return true;
+  const calIdLower = (ev.calendarId || '').toLowerCase();
+  return calIdLower.includes('#holiday@') || calIdLower.includes('holiday@group.v.calendar.google.com');
+}
+
+function parseHexToRgb(hex: string): [number, number, number] {
+  const clean = (hex || '').trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return [r, g, b];
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return [15, 108, 189]; // fallback #0F6CBD
+}
+
+function shiftHexColor(hex: string, amount: number): string {
+  const [r, g, b] = parseHexToRgb(hex);
+  const target = amount >= 0 ? 255 : 0;
+  const t = Math.min(1, Math.abs(amount));
+  const mix = (c: number) => Math.max(0, Math.min(255, Math.round(c + (target - c) * t)));
+  const toHex = (c: number) => c.toString(16).padStart(2, '0');
+  return `#${toHex(mix(r))}${toHex(mix(g))}${toHex(mix(b))}`;
+}
+
+function getRelativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexToRgb(hex).map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+interface EventSurfaceTheme {
+  baseHex: string;
+  isLightBg: boolean;
+  style: React.CSSProperties;
+  mutedTextColor: string;
+  iconHoverClass: string;
+  subtleBadgeClass: string;
+}
+
+function getEventSurfaceTheme(baseHex: string, compact = false): EventSurfaceTheme {
+  const lum = getRelativeLuminance(baseHex);
+  const isLightBg = lum > 0.24;
+  const topHex = shiftHexColor(baseHex, isLightBg ? 0.16 : 0.14);
+  const bottomHex = shiftHexColor(baseHex, isLightBg ? -0.09 : -0.14);
+  const borderHex = shiftHexColor(baseHex, isLightBg ? -0.22 : -0.26);
+  const textColor = isLightBg ? '#0F172A' : '#FFFFFF';
+  const mutedTextColor = isLightBg ? 'rgba(15, 23, 42, 0.78)' : 'rgba(255, 255, 255, 0.88)';
+
+  const style: React.CSSProperties = {
+    backgroundColor: baseHex,
+    backgroundImage: `linear-gradient(180deg, ${topHex} 0%, ${baseHex} 48%, ${bottomHex} 100%)`,
+    borderColor: borderHex,
+    color: textColor,
+    boxShadow: compact
+      ? `inset 0 1px 0 rgba(255,255,255,${isLightBg ? 0.42 : 0.24}), 0 1px 2px rgba(15,23,42,0.16)`
+      : `inset 0 1px 0 rgba(255,255,255,${isLightBg ? 0.45 : 0.28}), inset 0 -1px 0 rgba(0,0,0,0.14), 0 2px 5px -1px rgba(15,23,42,0.22), 0 1px 2px rgba(15,23,42,0.12)`,
+  };
+
+  return {
+    baseHex,
+    isLightBg,
+    style,
+    mutedTextColor,
+    iconHoverClass: isLightBg
+      ? 'text-slate-800/75 hover:bg-slate-900/10 hover:text-slate-950'
+      : 'text-white/80 hover:bg-white/20 hover:text-white',
+    subtleBadgeClass: isLightBg
+      ? 'bg-slate-900/10 text-slate-900'
+      : 'bg-white/20 text-white',
+  };
+}
 
 interface DraggedEventState {
   event: WorkspaceEvent;
@@ -661,12 +758,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     try {
       const calList = await listCalendars(token);
       setCalendars(calList);
+      const holidayCalIds = calList.filter(isHolidayCalendar).map((c) => c.id);
       const activeIds =
         selectedCalIds.length > 0
           ? selectedCalIds
           : calList.filter((c) => c.primary || c.accessRole === 'owner').map((c) => c.id);
-      const effectiveIds = activeIds.length > 0 ? activeIds : calList.slice(0, 1).map((c) => c.id);
-      if (selectedCalIds.length === 0) setSelectedCalIds(effectiveIds);
+      const baseIds = activeIds.length > 0 ? activeIds : calList.slice(0, 1).map((c) => c.id);
+      const effectiveIds = Array.from(new Set([...baseIds, ...holidayCalIds]));
+      setSelectedCalIds((prev) => {
+        if (prev.length === 0) return effectiveIds;
+        const missingHolidayIds = holidayCalIds.filter((id) => !prev.includes(id));
+        if (missingHolidayIds.length === 0) return prev;
+        return Array.from(new Set([...prev, ...missingHolidayIds]));
+      });
 
       const timeMin = dateRange.start.toISOString();
       const timeMax = dateRange.end.toISOString();
@@ -739,7 +843,38 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return hideWeekends ? all.filter((d) => !isWeekend(d)) : all;
   }, [effectiveViewMode, cursorDate, hideWeekends]);
 
+  const holidayCalendarIdSet = useMemo(
+    () => new Set(calendars.filter(isHolidayCalendar).map((c) => c.id)),
+    [calendars]
+  );
+
+  const resolveDisplayEventColor = useCallback(
+    (ev: WorkspaceEvent) => {
+      if (isHolidayEvent(ev, holidayCalendarIdSet)) {
+        return HOLIDAY_GRAY_HEX;
+      }
+      return resolveEventAccentColor(ev, localColorOverrides);
+    },
+    [holidayCalendarIdSet, localColorOverrides]
+  );
+
+  const getHolidayEventsForDay = useCallback(
+    (day: Date): WorkspaceEvent[] => {
+      const allDayHolidays = getAllDayEventsForDay(events, day).filter((ev) =>
+        isHolidayEvent(ev, holidayCalendarIdSet)
+      );
+      const timedHolidays = events.filter(
+        (ev) =>
+          isHolidayEvent(ev, holidayCalendarIdSet) &&
+          Boolean(getTimedEventSegmentForDay(ev, day))
+      );
+      return [...allDayHolidays, ...timedHolidays];
+    },
+    [events, holidayCalendarIdSet]
+  );
+
   const toggleCalendar = (id: string) => {
+    if (holidayCalendarIdSet.has(id)) return; // Holidays layer is always active
     setSelectedCalIds((prev) =>
       prev.includes(id) ? (prev.length > 1 ? prev.filter((x) => x !== id) : prev) : [...prev, id]
     );
@@ -1407,25 +1542,46 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             </h3>
             <div className="mt-3 space-y-1.5">
               {calendars.map((cal) => {
-                const checked = selectedCalIds.includes(cal.id);
+                const isHolidayCal = isHolidayCalendar(cal);
+                const checked = isHolidayCal || selectedCalIds.includes(cal.id);
+                const swatchColor = isHolidayCal
+                  ? HOLIDAY_GRAY_HEX
+                  : cal.backgroundColor || '#0F6CBD';
                 return (
                   <label
                     key={cal.id}
-                    className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                    title={
+                      isHolidayCal
+                        ? 'Calendario Festività sempre attivo (grigio)'
+                        : undefined
+                    }
+                    className={`flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs ${
+                      isHolidayCal
+                        ? 'cursor-default bg-slate-100/90 text-slate-700 dark:bg-slate-800/80 dark:text-slate-200'
+                        : 'cursor-pointer text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={isHolidayCal}
                       onChange={() => toggleCalendar(cal.id)}
-                      className="h-3.5 w-3.5 rounded accent-[#0F6CBD]"
+                      className={`h-3.5 w-3.5 rounded ${
+                        isHolidayCal ? 'accent-slate-500 opacity-80' : 'accent-[#0F6CBD]'
+                      }`}
                     />
                     <span
                       className="h-2.5 w-2.5 shrink-0 rounded-sm"
-                      style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
+                      style={{ backgroundColor: swatchColor }}
                     />
-                    <span className="truncate font-medium">
+                    <span className="min-w-0 flex-1 truncate font-medium">
                       {cal.primary ? 'Calendario principale' : cal.summary}
                     </span>
+                    {isHolidayCal && (
+                      <span className="shrink-0 rounded border border-slate-300 bg-slate-200/80 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                        Attivo
+                      </span>
+                    )}
                   </label>
                 );
               })}
@@ -1457,6 +1613,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
               {visibleDays.map((day) => {
                 const dayEvents = getEventsForDay(day);
+                const dayHolidays = getHolidayEventsForDay(day);
+                const isHolidayDay = dayHolidays.length > 0;
                 const isToday = new Date().toDateString() === day.toDateString();
                 const inCurrentMonth = day.getMonth() === cursorDate.getMonth();
                 return (
@@ -1479,10 +1637,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           })}`
                     }
                     className={`group/day flex cursor-pointer flex-col rounded-xl border transition-colors ${
-                      isMobile ? 'min-h-[68px] p-1' : 'min-h-[120px] p-2 hover:border-[#0F6CBD]/60 hover:bg-sky-50/25 dark:hover:border-[#479EF5]/60 dark:hover:bg-slate-800/60'
+                      isMobile ? 'min-h-[68px] p-1' : 'min-h-[120px] p-2 hover:border-[#0F6CBD]/60 dark:hover:border-[#479EF5]/60'
                     } ${
                       isToday
-                        ? 'border-[#0F6CBD] bg-sky-50/40 dark:border-[#479EF5] dark:bg-sky-950/30'
+                        ? isHolidayDay
+                          ? 'border-[#0F6CBD] bg-slate-200/75 dark:border-[#479EF5] dark:bg-slate-700/60'
+                          : 'border-[#0F6CBD] bg-sky-50/40 dark:border-[#479EF5] dark:bg-sky-950/30'
+                        : isHolidayDay
+                        ? 'border-slate-300 bg-slate-200/70 dark:border-slate-600 dark:bg-slate-700/50'
                         : inCurrentMonth
                         ? 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
                         : 'border-slate-200/60 bg-slate-50/60 opacity-65 dark:border-slate-800/60 dark:bg-slate-900/50'
@@ -1499,8 +1661,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         {day.getDate()}
                       </span>
                       <div className="flex items-center gap-1">
+                        {isHolidayDay && !isMobile && (
+                          <span className="rounded bg-slate-300/90 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-700 dark:bg-slate-600 dark:text-slate-100">
+                            Festività
+                          </span>
+                        )}
                         {dayEvents.length > 0 && (
-                          <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                          <span className="font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
                             {dayEvents.length}
                           </span>
                         )}
@@ -1528,7 +1695,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     </div>
                     <div className={isMobile ? 'mt-1 space-y-0.5' : 'mt-1.5 space-y-1'}>
                       {dayEvents.slice(0, isMobile ? 2 : 3).map((ev) => {
-                        const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                        const evColor = resolveDisplayEventColor(ev);
+                        const surface = getEventSurfaceTheme(evColor, true);
                         return (
                           <button
                             key={`${ev.calendarId}-${ev.id}`}
@@ -1537,18 +1705,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                               e.stopPropagation();
                               setSelectedEvent(ev);
                             }}
-                            style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
-                            className={`group/ev flex w-full items-center justify-between gap-1 rounded border border-slate-200 bg-slate-50 text-left text-slate-800 hover:border-[#0F6CBD] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 ${
-                              isMobile ? 'px-1 py-0.5 text-[9px]' : 'px-1.5 py-0.5 text-[11px]'
+                            style={surface.style}
+                            className={`group/ev flex w-full items-center justify-between gap-1 rounded-md border text-left transition-all hover:brightness-[1.03] ${
+                              isMobile ? 'px-1 py-0.5 text-[9px] font-semibold' : 'px-1.5 py-0.5 text-[11px] font-semibold'
                             }`}
                           >
-                            <span className="flex min-w-0 items-center gap-1">
-                              <span
-                                className="h-2 w-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: evColor }}
-                              />
-                              <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
-                            </span>
+                            <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
                             <span className="flex shrink-0 items-center gap-0.5">
                               <span
                                 role="button"
@@ -1558,7 +1720,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   openEditEventModal(ev);
                                 }}
                                 title="Modifica evento"
-                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                                className={`hidden shrink-0 rounded p-0.5 group-hover/ev:inline-flex ${surface.iconHoverClass}`}
                               >
                                 <Pencil className="h-2.5 w-2.5" />
                               </span>
@@ -1570,7 +1732,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   setQuickColorTarget(ev);
                                 }}
                                 title="Cambia colore evento"
-                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700 group-hover/ev:inline-flex dark:hover:bg-slate-700 dark:hover:text-white"
+                                className={`hidden shrink-0 rounded p-0.5 group-hover/ev:inline-flex ${surface.iconHoverClass}`}
                               >
                                 <Palette className="h-2.5 w-2.5" />
                               </span>
@@ -1664,31 +1826,37 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 minute: '2-digit',
                               })
                             : 'Tutto il giorno';
-                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                          const evColor = resolveDisplayEventColor(ev);
+                          const surface = getEventSurfaceTheme(evColor);
+                          const isHol = isHolidayEvent(ev, holidayCalendarIdSet);
                           return (
                             <button
                               key={`${ev.calendarId}-${ev.id}`}
                               type="button"
                               onClick={() => setSelectedEvent(ev)}
-                              style={{ borderLeftColor: evColor, borderLeftWidth: '4px' }}
-                              className="group/ev flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-left hover:border-[#0F6CBD] dark:border-slate-800 dark:bg-slate-950/60"
+                              style={surface.style}
+                              className="group/ev flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-all hover:brightness-[1.03]"
                             >
                               <div className="flex min-w-0 items-center gap-3">
                                 <span
-                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                  style={{ backgroundColor: evColor }}
-                                />
-                                <span className="w-20 shrink-0 font-mono text-xs font-medium text-slate-500 tabular-nums">
+                                  className="w-20 shrink-0 font-mono text-xs font-semibold tabular-nums"
+                                  style={{ color: surface.mutedTextColor }}
+                                >
                                   {startStr}
                                 </span>
-                                <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                <span className="truncate text-xs font-semibold">
                                   {ev.summary || '(Senza titolo)'}
                                 </span>
+                                {isHol && (
+                                  <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${surface.subtleBadgeClass}`}>
+                                    Festività
+                                  </span>
+                                )}
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5">
                                 {ev.hangoutLink && (
-                                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
-                                    <Video className="h-3.5 w-3.5" /> Meet
+                                  <span className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${surface.subtleBadgeClass}`}>
+                                    <Video className="h-3 w-3" /> Meet
                                   </span>
                                 )}
                                 <span
@@ -1699,7 +1867,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                     openEditEventModal(ev);
                                   }}
                                   title="Modifica evento"
-                                  className="rounded p-1 text-slate-400 opacity-70 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-800"
+                                  className={`rounded p-1 opacity-80 group-hover/ev:opacity-100 ${surface.iconHoverClass}`}
                                 >
                                   <Pencil className="h-3.5 w-3.5" />
                                 </span>
@@ -1711,7 +1879,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                     setQuickColorTarget(ev);
                                   }}
                                   title="Cambia colore evento"
-                                  className="rounded p-1 text-slate-400 opacity-70 hover:bg-white hover:text-[#0F6CBD] group-hover/ev:opacity-100 dark:hover:bg-slate-800"
+                                  className={`rounded p-1 opacity-80 group-hover/ev:opacity-100 ${surface.iconHoverClass}`}
                                 >
                                   <Palette className="h-3.5 w-3.5" />
                                 </span>
@@ -1763,6 +1931,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   {visibleDays.map((day) => {
                     const dayYmd = toLocalYmd(day);
                     const isToday = toLocalYmd(nowClock) === dayYmd;
+                    const dayHolidays = getHolidayEventsForDay(day);
+                    const isHolidayDay = dayHolidays.length > 0;
                     const isDropDay = draggedEvent && dropPreview?.dayYmd === dayYmd;
                     return (
                       <div
@@ -1770,23 +1940,34 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         className={`flex items-center justify-between gap-1.5 border-r border-slate-200 px-2.5 py-2 last:border-r-0 dark:border-slate-800 ${
                           isDropDay
                             ? 'bg-sky-100/80 dark:bg-sky-900/40'
+                            : isHolidayDay
+                            ? 'bg-slate-200/75 dark:bg-slate-700/60'
                             : isToday
                             ? 'bg-sky-50/70 dark:bg-sky-950/35'
                             : ''
                         }`}
                       >
                         <div className="min-w-0">
-                          <p
-                            className={`text-[10px] font-semibold uppercase tracking-wide ${
-                              isToday
-                                ? 'text-[#0F6CBD] dark:text-[#479EF5]'
-                                : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {day.toLocaleDateString('it-IT', {
-                              weekday: effectiveViewMode === 'day' ? 'long' : 'short',
-                            })}
-                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <p
+                              className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                isToday
+                                  ? 'text-[#0F6CBD] dark:text-[#479EF5]'
+                                  : isHolidayDay
+                                  ? 'text-slate-700 dark:text-slate-200'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {day.toLocaleDateString('it-IT', {
+                                weekday: effectiveViewMode === 'day' ? 'long' : 'short',
+                              })}
+                            </p>
+                            {isHolidayDay && (
+                              <span className="truncate rounded bg-slate-500 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white dark:bg-slate-400 dark:text-slate-950">
+                                Festività
+                              </span>
+                            )}
+                          </div>
                           <p
                             className={`mt-0.5 inline-flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-sm font-bold tabular-nums ${
                               isToday
@@ -1858,7 +2039,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       >
                         {allDayEvents.map((ev) => {
                           const evKey = getEventKey(ev);
-                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                          const evColor = resolveDisplayEventColor(ev);
+                          const surface = getEventSurfaceTheme(evColor, true);
                           const isBeingDragged = draggedEvent && getEventKey(draggedEvent.event) === evKey;
                           const isMoving = movingEventKey === evKey;
                           return (
@@ -1872,13 +2054,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 if (Date.now() < suppressClickUntilRef.current) return;
                                 setSelectedEvent(ev);
                               }}
-                              style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
-                              className={`group/ev flex cursor-grab items-center justify-between gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-slate-800 shadow-xs transition-opacity active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 ${
+                              style={surface.style}
+                              className={`group/ev flex cursor-grab items-center justify-between gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold transition-all active:cursor-grabbing ${
                                 isBeingDragged
                                   ? 'opacity-40 ring-1 ring-dashed ring-[#0F6CBD]'
                                   : isMoving
                                   ? 'opacity-65'
-                                  : 'hover:border-[#0F6CBD] dark:hover:border-[#479EF5]'
+                                  : 'hover:brightness-[1.03]'
                               }`}
                             >
                               <span className="truncate">{ev.summary || '(Senza titolo)'}</span>
@@ -1890,7 +2072,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   openEditEventModal(ev);
                                 }}
                                 title="Modifica evento"
-                                className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] group-hover/ev:inline-flex dark:hover:bg-slate-700"
+                                className={`hidden shrink-0 rounded p-0.5 group-hover/ev:inline-flex ${surface.iconHoverClass}`}
                               >
                                 <Pencil className="h-2.5 w-2.5" />
                               </span>
@@ -1912,7 +2094,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       Prima delle 08:00 ({outOfHoursSummary.before.length}):
                     </span>
                     {outOfHoursSummary.before.slice(0, 6).map(({ day, event: ev, startMin, endMin }) => {
-                      const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                      const evColor = resolveDisplayEventColor(ev);
+                      const surface = getEventSurfaceTheme(evColor, true);
                       return (
                         <button
                           key={`pre-${toLocalYmd(day)}-${getEventKey(ev)}`}
@@ -1924,11 +2107,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             if (Date.now() < suppressClickUntilRef.current) return;
                             setSelectedEvent(ev);
                           }}
-                          style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
-                          className="inline-flex max-w-[200px] items-center gap-1 rounded border border-amber-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-800 hover:border-[#0F6CBD] dark:border-amber-800/70 dark:bg-slate-900 dark:text-slate-100"
+                          style={surface.style}
+                          className="inline-flex max-w-[200px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-all hover:brightness-[1.03]"
                           title="Clicca per aprire o trascina nella griglia"
                         >
-                          <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+                          <span
+                            className="shrink-0 font-mono text-[10px] tabular-nums"
+                            style={{ color: surface.mutedTextColor }}
+                          >
                             {day.toLocaleDateString('it-IT', { weekday: 'short' })}{' '}
                             {formatMinutesHHMM(startMin)}–{formatMinutesHHMM(endMin)}
                           </span>
@@ -2022,6 +2208,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         : Math.max(30, draggedEvent.durationMs / 60_000)
                       : 60;
 
+                    const dayHolidays = getHolidayEventsForDay(day);
+                    const holidayBandStart = Math.max(gridStartMin, HOLIDAY_BAND_START_MIN);
+                    const holidayBandEnd = Math.min(gridEndMin, HOLIDAY_BAND_END_MIN);
+                    const showHolidayBand = dayHolidays.length > 0 && holidayBandEnd > holidayBandStart;
+                    const holidayBandTopPx =
+                      ((holidayBandStart - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+                    const holidayBandHeightPx =
+                      ((holidayBandEnd - holidayBandStart) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
+                    const holidayLabel = dayHolidays
+                      .map((h) => h.summary || 'Festività')
+                      .filter(Boolean)
+                      .join(' · ');
+
                     return (
                       <div
                         key={`col-${dayYmd}`}
@@ -2029,13 +2228,26 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           isToday ? 'bg-sky-50/20 dark:bg-sky-950/15' : ''
                         }`}
                       >
+                        {/* Uniform gray holiday campitura 09:00–18:00 strictly below events */}
+                        {showHolidayBand && (
+                          <div
+                            aria-hidden="true"
+                            style={{ top: holidayBandTopPx, height: holidayBandHeightPx }}
+                            className="pointer-events-none absolute left-0 right-0 z-0 border-y border-slate-400/50 bg-slate-300/60 dark:border-slate-500/60 dark:bg-slate-600/45"
+                          >
+                            <div className="truncate px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-700/80 dark:text-slate-100/80">
+                              Festività · {holidayLabel}
+                            </div>
+                          </div>
+                        )}
+
                         {/* 30-minute interactive slot rows */}
                         {gridSlots.map((slotMin) => {
                           const isFullHour = slotMin % 60 === 0;
                           const isDropSlot =
                             previewForDay !== null &&
                             slotMin >= previewForDay &&
-                            slotMin < previewForDay + previewDurationMin;
+                            slotMin < previewDurationMin + previewForDay;
                           return (
                             <div
                               key={`slot-${dayYmd}-${slotMin}`}
@@ -2069,7 +2281,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 void handleDropMoveEvent(dayYmd, targetMin);
                               }}
                               title={`Clicca per creare un evento alle ${formatMinutesHHMM(slotMin)}`}
-                              className={`absolute left-0 right-0 cursor-pointer transition-colors ${
+                              className={`absolute left-0 right-0 z-[1] cursor-pointer transition-colors ${
                                 isFullHour
                                   ? slotMin > gridStartMin
                                     ? 'border-t border-slate-300 dark:border-slate-700'
@@ -2110,10 +2322,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             24,
                             ((visEnd - visStart) / SLOT_MINUTES) * SLOT_HEIGHT_PX - 2
                           );
-                          const previewColor = resolveEventAccentColor(
-                            draggedEvent.event,
-                            localColorOverrides
-                          );
+                          const previewColor = resolveDisplayEventColor(draggedEvent.event);
                           return (
                             <div
                               style={{
@@ -2139,7 +2348,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         {laidOutEvents.map((layout) => {
                           const ev = layout.event;
                           const evKey = getEventKey(ev);
-                          const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                          const evColor = resolveDisplayEventColor(ev);
+                          const surface = getEventSurfaceTheme(evColor);
                           const visStart = Math.max(gridStartMin, layout.actualStartMin);
                           const visEnd = Math.min(gridEndMin, layout.actualEndMin);
                           const topPx = ((visStart - gridStartMin) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
@@ -2203,26 +2413,29 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 setSelectedEvent(ev);
                               }}
                               style={{
+                                ...surface.style,
                                 top: topPx + 1,
                                 height: heightPx,
                                 left: `calc(${leftPct}% + 2px)`,
                                 width: `calc(${widthPct}% - 4px)`,
-                                borderLeftColor: evColor,
-                                borderLeftWidth: '4px',
                               }}
                               title={`${ev.summary || '(Senza titolo)'} (${timeText}) — Trascina per spostare`}
-                              className={`group/ev absolute z-10 flex cursor-grab flex-col overflow-hidden rounded-lg border border-slate-200/90 bg-white/95 px-1.5 py-0.5 text-left shadow-xs transition-all active:cursor-grabbing dark:border-slate-700 dark:bg-slate-800/95 ${
+                              className={`group/ev absolute z-10 flex cursor-grab flex-col overflow-hidden rounded-lg border px-1.5 py-0.5 text-left transition-all active:cursor-grabbing ${
                                 isBeingDragged
                                   ? 'opacity-35 ring-1 ring-dashed ring-[#0F6CBD]'
                                   : isMoving
                                   ? 'opacity-65 ring-1 ring-[#0F6CBD]/50'
-                                  : 'hover:z-20 hover:border-[#0F6CBD] hover:shadow-md dark:hover:border-[#479EF5]'
+                                  : 'hover:z-20 hover:brightness-[1.04]'
                               }`}
                             >
                               <div className="flex items-start justify-between gap-1">
                                 <div className="flex min-w-0 items-center gap-1">
-                                  <GripVertical className="hidden h-2.5 w-2.5 shrink-0 text-slate-300 group-hover/ev:inline dark:text-slate-500" />
-                                  <p className="truncate text-[11px] font-semibold leading-tight text-slate-900 dark:text-slate-100">
+                                  <GripVertical
+                                    className={`hidden h-2.5 w-2.5 shrink-0 group-hover/ev:inline ${
+                                      surface.isLightBg ? 'text-slate-900/55' : 'text-white/75'
+                                    }`}
+                                  />
+                                  <p className="truncate text-[11px] font-bold leading-tight">
                                     {ev.summary || '(Senza titolo)'}
                                   </p>
                                 </div>
@@ -2235,7 +2448,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                       openEditEventModal(ev);
                                     }}
                                     title="Modifica evento"
-                                    className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-700"
+                                    className={`rounded p-0.5 ${surface.iconHoverClass}`}
                                   >
                                     <Pencil className="h-2.5 w-2.5" />
                                   </span>
@@ -2247,21 +2460,26 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                       setQuickColorTarget(ev);
                                     }}
                                     title="Cambia colore"
-                                    className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-700"
+                                    className={`rounded p-0.5 ${surface.iconHoverClass}`}
                                   >
                                     <Palette className="h-2.5 w-2.5" />
                                   </span>
                                 </div>
                               </div>
                               {!isCompact && (
-                                <p className="mt-0.5 truncate font-mono text-[10px] leading-tight text-slate-500 tabular-nums dark:text-slate-400">
+                                <p
+                                  className="mt-0.5 truncate font-mono text-[10px] font-medium leading-tight tabular-nums"
+                                  style={{ color: surface.mutedTextColor }}
+                                >
                                   {startsBeforeWindow ? '↑ ' : ''}
                                   {timeText}
                                   {endsAfterWindow ? ' ↓' : ''}
                                 </p>
                               )}
                               {!isCompact && heightPx >= 62 && ev.hangoutLink && (
-                                <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-medium text-[#0F6CBD] dark:text-[#479EF5]">
+                                <span
+                                  className={`mt-0.5 inline-flex w-fit items-center gap-1 rounded px-1 py-0.5 text-[10px] font-semibold ${surface.subtleBadgeClass}`}
+                                >
                                   <Video className="h-2.5 w-2.5 shrink-0" />
                                   Meet
                                 </span>
@@ -2284,7 +2502,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       Dopo le 18:00 ({outOfHoursSummary.after.length}):
                     </span>
                     {outOfHoursSummary.after.slice(0, 6).map(({ day, event: ev, startMin, endMin }) => {
-                      const evColor = resolveEventAccentColor(ev, localColorOverrides);
+                      const evColor = resolveDisplayEventColor(ev);
+                      const surface = getEventSurfaceTheme(evColor, true);
                       return (
                         <button
                           key={`post-${toLocalYmd(day)}-${getEventKey(ev)}`}
@@ -2296,11 +2515,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             if (Date.now() < suppressClickUntilRef.current) return;
                             setSelectedEvent(ev);
                           }}
-                          style={{ borderLeftColor: evColor, borderLeftWidth: '3px' }}
-                          className="inline-flex max-w-[200px] items-center gap-1 rounded border border-amber-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-800 hover:border-[#0F6CBD] dark:border-amber-800/70 dark:bg-slate-900 dark:text-slate-100"
+                          style={surface.style}
+                          className="inline-flex max-w-[200px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-all hover:brightness-[1.03]"
                           title="Clicca per aprire o trascina nella griglia"
                         >
-                          <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+                          <span
+                            className="shrink-0 font-mono text-[10px] tabular-nums"
+                            style={{ color: surface.mutedTextColor }}
+                          >
                             {day.toLocaleDateString('it-IT', { weekday: 'short' })}{' '}
                             {formatMinutesHHMM(startMin)}–{formatMinutesHHMM(endMin)}
                           </span>
@@ -2364,25 +2586,41 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             </div>
             <div className="space-y-1.5">
               {calendars.map((cal) => {
-                const checked = selectedCalIds.includes(cal.id);
+                const isHolidayCal = isHolidayCalendar(cal);
+                const checked = isHolidayCal || selectedCalIds.includes(cal.id);
+                const swatchColor = isHolidayCal
+                  ? HOLIDAY_GRAY_HEX
+                  : cal.backgroundColor || '#0F6CBD';
                 return (
                   <label
                     key={cal.id}
-                    className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-100"
+                    className={`flex min-h-[44px] items-center gap-3 rounded-xl border px-3 py-2 text-xs text-slate-800 dark:text-slate-100 ${
+                      isHolidayCal
+                        ? 'cursor-default border-slate-300 bg-slate-100/90 dark:border-slate-700 dark:bg-slate-800/80'
+                        : 'cursor-pointer border-slate-100 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={isHolidayCal}
                       onChange={() => toggleCalendar(cal.id)}
-                      className="h-4 w-4 rounded accent-[#0F6CBD]"
+                      className={`h-4 w-4 rounded ${
+                        isHolidayCal ? 'accent-slate-500 opacity-80' : 'accent-[#0F6CBD]'
+                      }`}
                     />
                     <span
                       className="h-3 w-3 shrink-0 rounded-sm"
-                      style={{ backgroundColor: cal.backgroundColor || '#0F6CBD' }}
+                      style={{ backgroundColor: swatchColor }}
                     />
-                    <span className="truncate font-semibold">
+                    <span className="min-w-0 flex-1 truncate font-semibold">
                       {cal.primary ? 'Calendario principale' : cal.summary}
                     </span>
+                    {isHolidayCal && (
+                      <span className="shrink-0 rounded border border-slate-300 bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                        Sempre attivo
+                      </span>
+                    )}
                   </label>
                 );
               })}
@@ -2402,7 +2640,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
       {/* Selected Event Inspector Modal */}
       {selectedEvent && (() => {
-        const activeColorHex = resolveEventAccentColor(selectedEvent, localColorOverrides);
+        const activeColorHex = resolveDisplayEventColor(selectedEvent);
         return (
           <div
             className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 ${
@@ -2613,7 +2851,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
       {/* Quick 1-Click Color Modal directly from Calendar Cards */}
       {quickColorTarget && (() => {
-        const activeColorHex = resolveEventAccentColor(quickColorTarget, localColorOverrides);
+        const activeColorHex = resolveDisplayEventColor(quickColorTarget);
         return (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-3 sm:p-4"
