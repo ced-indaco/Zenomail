@@ -41,6 +41,7 @@ import {
   HardDriveUpload,
   History,
   Hourglass,
+  Image as ImageIcon,
   Inbox,
   Info,
   Keyboard,
@@ -446,7 +447,7 @@ const GMAIL_CATEGORIES: { id: GmailCategory; label: string }[] = [
   { id: 'forums', label: 'Forum' },
 ];
 
-type SelectedRowStylePreset = 'accent-bar' | 'frame' | 'neutral' | 'subtle';
+type SelectedRowStylePreset = 'accent-bar' | 'frame' | 'neutral' | 'subtle' | 'depth-3d';
 
 const SELECTED_ROW_STYLE_STORAGE_PREFIX = 'zeno_mail_sel_style_v1:';
 
@@ -488,6 +489,14 @@ const SELECTED_ROW_STYLE_OPTIONS: {
     unreadRingClass:
       'border-l-teal-600 ring-1 ring-inset ring-teal-500/65 dark:border-l-teal-400 dark:ring-teal-400/60',
   },
+  {
+    id: 'depth-3d',
+    label: 'Effetto 3D',
+    rowClass:
+      'z-[1] my-0.5 mx-1 rounded-lg border border-slate-300 border-l-4 border-l-[var(--zeno-accent)] bg-gradient-to-b from-white to-slate-100/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_3px_0_rgba(15,23,42,0.22),0_6px_12px_-4px_rgba(15,23,42,0.18)] dark:border-slate-600 dark:border-l-[var(--zeno-accent)] dark:from-slate-800 dark:to-slate-900 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_3px_0_rgba(0,0,0,0.6),0_8px_14px_-6px_rgba(0,0,0,0.55)]',
+    unreadRingClass:
+      'z-[1] my-0.5 mx-1 rounded-lg border border-[color-mix(in_srgb,var(--zeno-accent)_48%,#94a3b8)] border-l-4 border-l-[var(--zeno-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_3px_0_color-mix(in_srgb,var(--zeno-accent)_42%,rgba(15,23,42,0.38)),0_6px_12px_-4px_rgba(15,23,42,0.2)] dark:border-[color-mix(in_srgb,var(--zeno-accent)_55%,#475569)] dark:border-l-[var(--zeno-accent)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_3px_0_rgba(0,0,0,0.65),0_8px_14px_-6px_rgba(0,0,0,0.6)]',
+  },
 ];
 
 // Unread row surface & typography derived from the active theme primary (--zeno-accent).
@@ -498,6 +507,245 @@ const UNREAD_SENDER_COLOR_CLASS =
 const UNREAD_SUBJECT_COLOR_CLASS =
   'text-[color-mix(in_srgb,var(--zeno-accent)_88%,#0f172a)] dark:text-[color-mix(in_srgb,var(--zeno-accent)_82%,#ffffff)]';
 
+type RowAttachmentBadgeKind =
+  | 'pdf'
+  | 'doc'
+  | 'sheet'
+  | 'slide'
+  | 'cad'
+  | 'image'
+  | 'archive'
+  | 'email'
+  | 'text'
+  | 'file';
+
+interface RowAttachmentChip {
+  kind: RowAttachmentBadgeKind;
+  label: string;
+  badgeClass: string;
+  count: number;
+  titles: string[];
+}
+
+interface ThreadAttachmentMeta {
+  filenames: string[];
+  chips: RowAttachmentChip[];
+  totalFiles: number;
+  hiddenCount: number;
+}
+
+const MAX_ROW_ATTACHMENT_CHIPS = 3;
+
+function classifyRowAttachmentKind(
+  filename: string,
+  mimeType?: string
+): { kind: RowAttachmentBadgeKind; label: string; badgeClass: string } {
+  const lowerName = filename.trim().toLowerCase();
+  const lowerMime = (mimeType || '').trim().toLowerCase();
+  const extMatch = lowerName.match(/\.([a-z0-9]{1,8})$/);
+  const ext = extMatch ? extMatch[1] : '';
+
+  if (ext === 'pdf' || lowerMime === 'application/pdf') {
+    return {
+      kind: 'pdf',
+      label: 'PDF',
+      badgeClass:
+        'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/80 dark:bg-rose-950/60 dark:text-rose-300',
+    };
+  }
+  if (
+    ['doc', 'docx', 'odt', 'rtf'].includes(ext) ||
+    lowerMime.includes('wordprocessing') ||
+    lowerMime === 'application/msword'
+  ) {
+    return {
+      kind: 'doc',
+      label: ext === 'doc' ? 'DOC' : 'DOCX',
+      badgeClass:
+        'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-blue-300',
+    };
+  }
+  if (
+    ['xls', 'xlsx', 'csv', 'ods'].includes(ext) ||
+    lowerMime.includes('spreadsheet') ||
+    lowerMime.includes('ms-excel')
+  ) {
+    return {
+      kind: 'sheet',
+      label: ext ? ext.toUpperCase() : 'XLSX',
+      badgeClass:
+        'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300',
+    };
+  }
+  if (
+    ['ppt', 'pptx', 'odp'].includes(ext) ||
+    lowerMime.includes('presentation') ||
+    lowerMime.includes('powerpoint')
+  ) {
+    return {
+      kind: 'slide',
+      label: ext === 'ppt' ? 'PPT' : 'PPTX',
+      badgeClass:
+        'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300',
+    };
+  }
+  if (
+    ['dxf', 'dwg', 'step', 'stp', 'iges', 'igs', 'stl'].includes(ext) ||
+    lowerMime.includes('acad') ||
+    lowerMime.includes('dxf') ||
+    lowerMime.includes('dwg')
+  ) {
+    return {
+      kind: 'cad',
+      label: (ext || 'CAD').toUpperCase(),
+      badgeClass:
+        'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-300',
+    };
+  }
+  if (
+    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'tif', 'tiff', 'heic'].includes(ext) ||
+    lowerMime.startsWith('image/')
+  ) {
+    return {
+      kind: 'image',
+      label: 'IMG',
+      badgeClass:
+        'border-cyan-200 bg-cyan-50 text-cyan-700 dark:border-cyan-800/80 dark:bg-cyan-950/60 dark:text-cyan-300',
+    };
+  }
+  if (
+    ['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext) ||
+    lowerMime.includes('zip') ||
+    lowerMime.includes('compressed') ||
+    lowerMime.includes('x-rar') ||
+    lowerMime.includes('x-7z')
+  ) {
+    return {
+      kind: 'archive',
+      label: (ext || 'ZIP').toUpperCase(),
+      badgeClass:
+        'border-orange-200 bg-orange-50 text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300',
+    };
+  }
+  if (
+    ['eml', 'msg'].includes(ext) ||
+    lowerMime === 'message/rfc822' ||
+    lowerMime.includes('ms-outlook')
+  ) {
+    return {
+      kind: 'email',
+      label: (ext || 'EML').toUpperCase(),
+      badgeClass:
+        'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-800/80 dark:bg-indigo-950/60 dark:text-indigo-300',
+    };
+  }
+  if (['txt', 'md', 'json', 'xml', 'log'].includes(ext) || lowerMime.startsWith('text/')) {
+    return {
+      kind: 'text',
+      label: (ext || 'TXT').toUpperCase().slice(0, 4),
+      badgeClass:
+        'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+    };
+  }
+  return {
+    kind: 'file',
+    label: ext ? ext.toUpperCase().slice(0, 4) : 'FILE',
+    badgeClass:
+      'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+  };
+}
+
+function renderRowAttachmentIcon(kind: RowAttachmentBadgeKind) {
+  switch (kind) {
+    case 'sheet':
+      return <FileSpreadsheet className="h-2.5 w-2.5 shrink-0" />;
+    case 'slide':
+      return <Presentation className="h-2.5 w-2.5 shrink-0" />;
+    case 'cad':
+      return <Wrench className="h-2.5 w-2.5 shrink-0" />;
+    case 'image':
+      return <ImageIcon className="h-2.5 w-2.5 shrink-0" />;
+    case 'archive':
+      return <Archive className="h-2.5 w-2.5 shrink-0" />;
+    case 'email':
+      return <Mail className="h-2.5 w-2.5 shrink-0" />;
+    case 'pdf':
+    case 'doc':
+    case 'text':
+      return <FileText className="h-2.5 w-2.5 shrink-0" />;
+    default:
+      return <Paperclip className="h-2.5 w-2.5 shrink-0" />;
+  }
+}
+
+function extractThreadAttachmentMeta(
+  t: ThreadSummary,
+  cachedFull?: ThreadSummary
+): ThreadAttachmentMeta {
+  const sourceMessages =
+    cachedFull && cachedFull.messages && cachedFull.messages.length > 0
+      ? cachedFull.messages
+      : t.messages && t.messages.length > 0
+      ? t.messages
+      : [t.lastMessage];
+
+  const seenNames = new Set<string>();
+  const filenames: string[] = [];
+  const grouped = new Map<string, RowAttachmentChip>();
+
+  for (const msg of sourceMessages) {
+    const atts = msg?.attachments;
+    if (!atts || atts.length === 0) continue;
+    for (const att of atts) {
+      const cleanName = (att.filename || '').trim();
+      if (!cleanName || att.isInline) continue;
+      if (isAttachmentReferencedInline(att, msg.htmlBody || '')) continue;
+      const key = cleanName.toLowerCase();
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      filenames.push(cleanName);
+
+      const info = classifyRowAttachmentKind(cleanName, att.mimeType);
+      const chipKey = `${info.kind}:${info.label}`;
+      const existing = grouped.get(chipKey);
+      if (existing) {
+        existing.count += 1;
+        existing.titles.push(cleanName);
+      } else {
+        grouped.set(chipKey, {
+          kind: info.kind,
+          label: info.label,
+          badgeClass: info.badgeClass,
+          count: 1,
+          titles: [cleanName],
+        });
+      }
+    }
+  }
+
+  const allChips = Array.from(grouped.values());
+  const chips = allChips.slice(0, MAX_ROW_ATTACHMENT_CHIPS);
+  const shownFiles = chips.reduce((sum, c) => sum + c.count, 0);
+  return {
+    filenames,
+    chips,
+    totalFiles: filenames.length,
+    hiddenCount: Math.max(0, filenames.length - shownFiles),
+  };
+}
+
+function normalizeSearchText(value?: string | null): string {
+  if (!value) return '';
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+const GMAIL_SEARCH_OPERATOR_RE =
+  /(?:^|\s)(?:-|(?:from|to|cc|bcc|subject|has|is|in|label|category|after|before|older_than|newer_than|filename|size|larger|smaller|list|deliveredto):|"|\bOR\b)/i;
+
 function getSelectedRowStyleStorageKey(accountKey?: string): string {
   const clean = (accountKey || 'default').trim().toLowerCase() || 'default';
   return `${SELECTED_ROW_STYLE_STORAGE_PREFIX}${encodeURIComponent(clean)}`;
@@ -507,7 +755,13 @@ function readSelectedRowStylePreset(accountKey?: string): SelectedRowStylePreset
   if (typeof window === 'undefined') return 'accent-bar';
   try {
     const raw = window.localStorage.getItem(getSelectedRowStyleStorageKey(accountKey));
-    if (raw === 'accent-bar' || raw === 'frame' || raw === 'neutral' || raw === 'subtle') {
+    if (
+      raw === 'accent-bar' ||
+      raw === 'frame' ||
+      raw === 'neutral' ||
+      raw === 'subtle' ||
+      raw === 'depth-3d'
+    ) {
       return raw;
     }
   } catch {
@@ -4274,7 +4528,13 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const visibleThreads = useMemo(() => {
-    const filtered = threads.filter((t) => {
+    const trimmedSearch = searchQuery.trim();
+    const useLocalSearch = trimmedSearch.length > 0 && !GMAIL_SEARCH_OPERATOR_RE.test(trimmedSearch);
+    const searchTokens = useLocalSearch
+      ? normalizeSearchText(trimmedSearch).split(/\s+/).filter(Boolean)
+      : [];
+
+    const matchesFolderFilters = (t: ThreadSummary): boolean => {
       if (filterMode === 'unread' && !t.isUnread) return false;
       if (filterMode === 'attachments' && !t.hasAttachments) return false;
       if (filterMode === 'sole_to_me' && !isThreadSoleToMe(t, userEmail)) return false;
@@ -4287,9 +4547,106 @@ export const MailView: React.FC<MailViewProps> = ({
         return false;
       }
       return true;
+    };
+
+    const scoreThreadForLocalSearch = (t: ThreadSummary): number => {
+      if (searchTokens.length === 0) return 0;
+      const cachedFull = threadCacheRef.current.get(itemCacheKey(t.id));
+      const attMeta = extractThreadAttachmentMeta(t, cachedFull);
+      const tagNames = getThreadTagLabels(t).map((lbl) => getTagDisplayName(lbl.name));
+      const projectNames = (projectsByThreadId.get(t.id) || []).map((p) => p.subject);
+      const lc = lifecycleByThreadId.get(t.id);
+      const msgHeaders = (cachedFull?.messages || t.messages || []).map(
+        (m) => `${m.fromName || ''} ${m.fromEmail || ''} ${m.to || ''} ${m.cc || ''} ${m.subject || ''}`
+      );
+      const cachedBody = (cachedFull?.messages || [])
+        .map((m) => (m.textBody || '').slice(0, 4000))
+        .join(' ');
+
+      const primaryHaystack = normalizeSearchText(
+        [
+          t.lastMessage.fromName,
+          t.lastMessage.fromEmail,
+          t.lastMessage.from,
+          t.lastMessage.subject,
+          ...tagNames,
+          ...projectNames,
+          lc?.stageLabel || '',
+          lc?.templateName || '',
+          ...attMeta.filenames,
+        ].join(' ')
+      );
+      const secondaryHaystack = normalizeSearchText(
+        [
+          t.snippet,
+          t.lastMessage.to,
+          t.lastMessage.cc,
+          ...msgHeaders,
+          cachedBody,
+        ].join(' ')
+      );
+      const fullHaystack = `${primaryHaystack} ${secondaryHaystack}`;
+
+      let score = 0;
+      for (const tok of searchTokens) {
+        if (!fullHaystack.includes(tok)) return 0;
+        if (primaryHaystack.includes(tok)) {
+          score += 3;
+        } else {
+          score += 1;
+        }
+      }
+      return score;
+    };
+
+    const mergedById = new Map<string, ThreadSummary>();
+    for (const t of threads) {
+      mergedById.set(t.id, t);
+    }
+
+    if (useLocalSearch && searchTokens.length > 0) {
+      // Supplement with cached unfiltered entries from the same folder/view/category
+      // so accent-insensitive, tag, project, and attachment queries find local hits with zero extra fetches.
+      const unfilteredKey = `${activeFolder}|${mailViewMode}|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|`;
+      const unfilteredCached = folderCacheRef.current.get(unfilteredKey);
+      if (unfilteredCached && unfilteredCached.threads.length > 0) {
+        for (const t of unfilteredCached.threads) {
+          if (!mergedById.has(t.id) && scoreThreadForLocalSearch(t) > 0) {
+            mergedById.set(t.id, t);
+          }
+        }
+      }
+    }
+
+    const filtered = Array.from(mergedById.values()).filter(matchesFolderFilters);
+    if (!useLocalSearch || searchTokens.length === 0) {
+      return [...filtered].sort(compareThreadsNewestFirst);
+    }
+
+    const scored = filtered.map((t) => ({ thread: t, score: scoreThreadForLocalSearch(t) }));
+    const effective = loadingList ? scored.filter((item) => item.score > 0) : scored;
+    effective.sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      return compareThreadsNewestFirst(a.thread, b.thread);
     });
-    return [...filtered].sort(compareThreadsNewestFirst);
-  }, [threads, filterMode, activeFolder, inboxTagFilterId, userEmail, isThreadWaitingForReply]);
+    return effective.map((item) => item.thread);
+  }, [
+    threads,
+    filterMode,
+    activeFolder,
+    inboxTagFilterId,
+    userEmail,
+    isThreadWaitingForReply,
+    searchQuery,
+    loadingList,
+    mailViewMode,
+    mailConversationView,
+    activeGmailCategory,
+    itemCacheKey,
+    getThreadTagLabels,
+    projectsByThreadId,
+    lifecycleByThreadId,
+  ]);
 
   const targetThreadIds = useMemo(() => {
     if (checkedIds.length > 0) return checkedIds;
@@ -13042,6 +13399,15 @@ export const MailView: React.FC<MailViewProps> = ({
                               followUp: followUpByThreadId.get(t.id),
                               lifecycle: lifecycleByThreadId.get(t.id),
                             });
+                            const rowAttMeta =
+                              t.hasAttachments ||
+                              (t.messages?.length || 0) > 0 ||
+                              (t.lastMessage.attachments?.length || 0) > 0
+                                ? extractThreadAttachmentMeta(
+                                    t,
+                                    threadCacheRef.current.get(itemCacheKey(t.id))
+                                  )
+                                : { filenames: [], chips: [], totalFiles: 0, hiddenCount: 0 };
                             return (
                               <>
                                 <UserAvatar
@@ -13065,7 +13431,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                       <p
                                         className={`truncate ${
                                           t.isUnread
-                                            ? `text-[12.67px] font-bold ${UNREAD_SENDER_COLOR_CLASS}`
+                                            ? `text-[12.67px] font-bold uppercase tracking-wide ${UNREAD_SENDER_COLOR_CLASS}`
                                             : isSelected
                                             ? 'text-xs font-semibold text-slate-950 dark:text-white'
                                             : 'text-xs font-medium text-slate-600 dark:text-slate-400'
@@ -13078,14 +13444,14 @@ export const MailView: React.FC<MailViewProps> = ({
                                         )}
                                         {sentRecip ? sentRecip.displayText : last.fromName}
                                         {t.messageCount > 1 && (
-                                          <span className="ml-1.5 font-mono text-[11px] font-semibold text-slate-600 tabular-nums dark:text-slate-300">
+                                          <span className="ml-1.5 font-mono text-[11px] font-semibold normal-case text-slate-600 tabular-nums dark:text-slate-300">
                                             ({t.messageCount})
                                           </span>
                                         )}
                                       </p>
                                     </div>
                                     <div className="flex shrink-0 items-center gap-1.5">
-                                      {t.hasAttachments && (
+                                      {t.hasAttachments && rowAttMeta.chips.length === 0 && (
                                         <Paperclip className="h-3 w-3 text-slate-500 dark:text-slate-300" />
                                       )}
                                       {rowTick && (
@@ -13111,7 +13477,7 @@ export const MailView: React.FC<MailViewProps> = ({
                             <p
                               className={`mt-0.5 truncate leading-snug ${
                                 t.isUnread
-                                  ? `text-[13.33px] font-bold ${UNREAD_SUBJECT_COLOR_CLASS}`
+                                  ? `text-[13.33px] font-bold uppercase tracking-wide ${UNREAD_SUBJECT_COLOR_CLASS}`
                                   : isSelected
                                   ? 'text-xs font-semibold text-slate-950 dark:text-white'
                                   : 'text-xs font-normal text-slate-700 dark:text-slate-300'
@@ -13141,7 +13507,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                 rowTags.length === 0 &&
                                 !rowPec.isPec &&
                                 !rowPec.isForward &&
-                                !rowWaiting
+                                !rowWaiting &&
+                                rowAttMeta.chips.length === 0
                               ) {
                                 return null;
                               }
@@ -13225,6 +13592,34 @@ export const MailView: React.FC<MailViewProps> = ({
                                       {getTagDisplayName(lbl.name)}
                                     </span>
                                   ))}
+                                  {rowAttMeta.chips.length > 0 && (
+                                    <div
+                                      className="ml-auto flex shrink-0 items-center gap-1"
+                                      title={rowAttMeta.filenames.join('\n')}
+                                    >
+                                      {rowAttMeta.chips.map((chip) => (
+                                        <span
+                                          key={`${chip.kind}:${chip.label}`}
+                                          className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight tracking-tight ${chip.badgeClass}`}
+                                          title={chip.titles.join(', ')}
+                                        >
+                                          {renderRowAttachmentIcon(chip.kind)}
+                                          <span>{chip.label}</span>
+                                          {chip.count > 1 && (
+                                            <span className="opacity-75">×{chip.count}</span>
+                                          )}
+                                        </span>
+                                      ))}
+                                      {rowAttMeta.hiddenCount > 0 && (
+                                        <span
+                                          className="inline-flex items-center rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                          title={rowAttMeta.filenames.join('\n')}
+                                        >
+                                          +{rowAttMeta.hiddenCount}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })()}

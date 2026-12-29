@@ -8,12 +8,13 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.5.0',
-  updatedAtIso: '2026-12-28T15:40:00.000Z',
+  version: '2.5.1',
+  updatedAtIso: '2026-12-29T11:51:00.000Z',
   changes: [
-    'Mail: evidenza della riga selezionata ben distinta dalle email non lette, con selettore compatto personalizzabile (Bordo accento, Cornice, Sfondo neutro, Sottile) salvato localmente per account.',
-    'Calendario: risolto l’errore "Required" in modifica/salvataggio evento normalizzando date, orari, calendarId, partecipanti e rimuovendo campi null superflui dal PATCH.',
-    'Progetti: aggiunto caricamento file dal PC locale su Google Drive nella scheda File con opzione esplicita di conversione nei formati Google (Docs, Fogli, Slide), disattivata di default per mantenere il file originale.',
+    'Mail: badge/icone compatte del tipo allegato (PDF, DOCX, XLSX, DXF, IMG, archivi, ecc.) con deduplica e contatore +N sulla riga email, senza chiamate di rete extra.',
+    'Mail: mittente e oggetto delle email nuove/non lette in MAIUSCOLO con tracking leggibile, mantenendo dimensioni, grassetto e colori del tema attivo.',
+    'Mail: aggiunta la 5ª opzione "Effetto 3D" nel selettore Sel: per la riga selezionata (persistita localmente per account e leggibile anche sulle non lette).',
+    'Mail: ricerca locale/istantanea potenziata con normalizzazione minuscole/accenti, token multipli e corrispondenza su mittente, destinatari, oggetto, snippet, nomi allegati, tag e progetti.',
   ],
   credits: 'Applicazione ideata e sviluppata da Francesco Balboni',
 };
