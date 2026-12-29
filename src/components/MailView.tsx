@@ -678,31 +678,75 @@ function renderRowAttachmentIcon(kind: RowAttachmentBadgeKind) {
   }
 }
 
+function findCachedFullThread(
+  cache: Map<string, ThreadSummary>,
+  t: ThreadSummary,
+  cacheKeyFor: (id: string) => string,
+  activeThread: ThreadSummary | null
+): ThreadSummary | undefined {
+  const tid = t.id;
+  const lastId = t.lastMessage?.id;
+  if (
+    activeThread &&
+    (activeThread.id === tid ||
+      (lastId && activeThread.lastMessage?.id === lastId) ||
+      activeThread.messages?.some((m) => m.id === tid || m.threadId === tid))
+  ) {
+    return activeThread;
+  }
+  return (
+    cache.get(cacheKeyFor(tid)) ||
+    cache.get(tid) ||
+    cache.get(`msg:${tid}`) ||
+    (lastId ? cache.get(cacheKeyFor(lastId)) : undefined) ||
+    (lastId ? cache.get(lastId) : undefined) ||
+    (lastId ? cache.get(`msg:${lastId}`) : undefined)
+  );
+}
+
 function extractThreadAttachmentMeta(
   t: ThreadSummary,
   cachedFull?: ThreadSummary
 ): ThreadAttachmentMeta {
-  const sourceMessages =
-    cachedFull && cachedFull.messages && cachedFull.messages.length > 0
-      ? cachedFull.messages
-      : t.messages && t.messages.length > 0
-      ? t.messages
-      : [t.lastMessage];
+  const candidateMessages: ParsedMessage[] = [];
+  const seenMsgIds = new Set<string>();
+  const pushMsg = (msg?: ParsedMessage) => {
+    if (!msg) return;
+    if (msg.id) {
+      if (seenMsgIds.has(msg.id)) return;
+      seenMsgIds.add(msg.id);
+    }
+    candidateMessages.push(msg);
+  };
+  if (cachedFull?.messages) {
+    for (const m of cachedFull.messages) pushMsg(m);
+  }
+  if (t.messages) {
+    for (const m of t.messages) pushMsg(m);
+  }
+  pushMsg(cachedFull?.lastMessage);
+  pushMsg(t.lastMessage);
 
   const seenNames = new Set<string>();
+  const seenAttIds = new Set<string>();
   const filenames: string[] = [];
   const grouped = new Map<string, RowAttachmentChip>();
 
-  for (const msg of sourceMessages) {
+  for (const msg of candidateMessages) {
     const atts = msg?.attachments;
     if (!atts || atts.length === 0) continue;
     for (const att of atts) {
       const cleanName = (att.filename || '').trim();
-      if (!cleanName || att.isInline) continue;
+      if (!cleanName) continue;
+      // Match the reading pane rule: only exclude attachments actually referenced via cid: in htmlBody.
+      // Many clients send PDFs/images/docs with Content-Disposition: inline or Content-ID even when real attachments.
       if (isAttachmentReferencedInline(att, msg.htmlBody || '')) continue;
-      const key = cleanName.toLowerCase();
-      if (seenNames.has(key)) continue;
-      seenNames.add(key);
+      const attKey = att.attachmentId ? `${msg.id || ''}:${att.attachmentId}` : '';
+      if (attKey && seenAttIds.has(attKey)) continue;
+      const nameKey = cleanName.toLowerCase();
+      if (seenNames.has(nameKey)) continue;
+      if (attKey) seenAttIds.add(attKey);
+      seenNames.add(nameKey);
       filenames.push(cleanName);
 
       const info = classifyRowAttachmentKind(cleanName, att.mimeType);
@@ -4536,7 +4580,19 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const matchesFolderFilters = (t: ThreadSummary): boolean => {
       if (filterMode === 'unread' && !t.isUnread) return false;
-      if (filterMode === 'attachments' && !t.hasAttachments) return false;
+      if (filterMode === 'attachments') {
+        const cachedFull = findCachedFullThread(
+          threadCacheRef.current,
+          t,
+          itemCacheKey,
+          activeThread
+        );
+        const hasKnownAtt =
+          t.hasAttachments ||
+          Boolean(cachedFull?.hasAttachments) ||
+          extractThreadAttachmentMeta(t, cachedFull).totalFiles > 0;
+        if (!hasKnownAtt) return false;
+      }
       if (filterMode === 'sole_to_me' && !isThreadSoleToMe(t, userEmail)) return false;
       if (filterMode === 'waiting' && !isThreadWaitingForReply(t)) return false;
       if (
@@ -4551,7 +4607,12 @@ export const MailView: React.FC<MailViewProps> = ({
 
     const scoreThreadForLocalSearch = (t: ThreadSummary): number => {
       if (searchTokens.length === 0) return 0;
-      const cachedFull = threadCacheRef.current.get(itemCacheKey(t.id));
+      const cachedFull = findCachedFullThread(
+        threadCacheRef.current,
+        t,
+        itemCacheKey,
+        activeThread
+      );
       const attMeta = extractThreadAttachmentMeta(t, cachedFull);
       const tagNames = getThreadTagLabels(t).map((lbl) => getTagDisplayName(lbl.name));
       const projectNames = (projectsByThreadId.get(t.id) || []).map((p) => p.subject);
@@ -4646,6 +4707,7 @@ export const MailView: React.FC<MailViewProps> = ({
     getThreadTagLabels,
     projectsByThreadId,
     lifecycleByThreadId,
+    activeThread,
   ]);
 
   const targetThreadIds = useMemo(() => {
@@ -13399,15 +13461,23 @@ export const MailView: React.FC<MailViewProps> = ({
                               followUp: followUpByThreadId.get(t.id),
                               lifecycle: lifecycleByThreadId.get(t.id),
                             });
+                            const cachedFullRow = findCachedFullThread(
+                              threadCacheRef.current,
+                              t,
+                              itemCacheKey,
+                              activeThread
+                            );
                             const rowAttMeta =
+                              cachedFullRow ||
                               t.hasAttachments ||
                               (t.messages?.length || 0) > 0 ||
-                              (t.lastMessage.attachments?.length || 0) > 0
-                                ? extractThreadAttachmentMeta(
-                                    t,
-                                    threadCacheRef.current.get(itemCacheKey(t.id))
-                                  )
+                              (t.lastMessage?.attachments?.length || 0) > 0
+                                ? extractThreadAttachmentMeta(t, cachedFullRow)
                                 : { filenames: [], chips: [], totalFiles: 0, hiddenCount: 0 };
+                            const rowHasAnyAttachments =
+                              t.hasAttachments ||
+                              Boolean(cachedFullRow?.hasAttachments) ||
+                              rowAttMeta.totalFiles > 0;
                             return (
                               <>
                                 <UserAvatar
@@ -13451,8 +13521,22 @@ export const MailView: React.FC<MailViewProps> = ({
                                       </p>
                                     </div>
                                     <div className="flex shrink-0 items-center gap-1.5">
-                                      {t.hasAttachments && rowAttMeta.chips.length === 0 && (
-                                        <Paperclip className="h-3 w-3 text-slate-500 dark:text-slate-300" />
+                                      {rowHasAnyAttachments && rowAttMeta.chips.length === 0 && (
+                                        <span
+                                          className="inline-flex items-center gap-0.5 text-slate-500 dark:text-slate-300"
+                                          title={
+                                            rowAttMeta.totalFiles > 0
+                                              ? `${rowAttMeta.totalFiles} allegat${rowAttMeta.totalFiles === 1 ? 'o' : 'i'}`
+                                              : 'Contiene allegati'
+                                          }
+                                        >
+                                          <Paperclip className="h-3 w-3 shrink-0" />
+                                          {rowAttMeta.totalFiles > 0 && (
+                                            <span className="font-mono text-[10px] font-semibold tabular-nums">
+                                              {rowAttMeta.totalFiles}
+                                            </span>
+                                          )}
+                                        </span>
                                       )}
                                       {rowTick && (
                                         <MessageStatusTicks
@@ -13508,7 +13592,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                 !rowPec.isPec &&
                                 !rowPec.isForward &&
                                 !rowWaiting &&
-                                rowAttMeta.chips.length === 0
+                                !rowHasAnyAttachments
                               ) {
                                 return null;
                               }
@@ -13592,30 +13676,54 @@ export const MailView: React.FC<MailViewProps> = ({
                                       {getTagDisplayName(lbl.name)}
                                     </span>
                                   ))}
-                                  {rowAttMeta.chips.length > 0 && (
+                                  {(rowAttMeta.chips.length > 0 || rowHasAnyAttachments) && (
                                     <div
-                                      className="ml-auto flex shrink-0 items-center gap-1"
-                                      title={rowAttMeta.filenames.join('\n')}
+                                      className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1"
+                                      title={
+                                        rowAttMeta.filenames.length > 0
+                                          ? rowAttMeta.filenames.join('\n')
+                                          : 'Contiene allegati'
+                                      }
                                     >
-                                      {rowAttMeta.chips.map((chip) => (
-                                        <span
-                                          key={`${chip.kind}:${chip.label}`}
-                                          className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight tracking-tight ${chip.badgeClass}`}
-                                          title={chip.titles.join(', ')}
-                                        >
-                                          {renderRowAttachmentIcon(chip.kind)}
-                                          <span>{chip.label}</span>
-                                          {chip.count > 1 && (
-                                            <span className="opacity-75">×{chip.count}</span>
+                                      {rowAttMeta.chips.length > 0 ? (
+                                        <>
+                                          {rowAttMeta.chips.map((chip) => (
+                                            <span
+                                              key={`${chip.kind}:${chip.label}`}
+                                              className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight tracking-tight ${chip.badgeClass}`}
+                                              title={chip.titles.join(', ')}
+                                            >
+                                              {renderRowAttachmentIcon(chip.kind)}
+                                              <span>{chip.label}</span>
+                                              {chip.count > 1 && (
+                                                <span className="opacity-75">×{chip.count}</span>
+                                              )}
+                                            </span>
+                                          ))}
+                                          {rowAttMeta.hiddenCount > 0 && (
+                                            <span
+                                              className="inline-flex items-center rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                              title={rowAttMeta.filenames.join('\n')}
+                                            >
+                                              +{rowAttMeta.hiddenCount}
+                                            </span>
                                           )}
-                                        </span>
-                                      ))}
-                                      {rowAttMeta.hiddenCount > 0 && (
+                                        </>
+                                      ) : (
                                         <span
-                                          className="inline-flex items-center rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                                          title={rowAttMeta.filenames.join('\n')}
+                                          className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                          title={
+                                            rowAttMeta.totalFiles > 0
+                                              ? `${rowAttMeta.totalFiles} allegat${rowAttMeta.totalFiles === 1 ? 'o' : 'i'}`
+                                              : 'Contiene allegati'
+                                          }
                                         >
-                                          +{rowAttMeta.hiddenCount}
+                                          <Paperclip className="h-2.5 w-2.5 shrink-0" />
+                                          <span>
+                                            {rowAttMeta.totalFiles > 0
+                                              ? rowAttMeta.totalFiles
+                                              : 'Allegati'}
+                                          </span>
                                         </span>
                                       )}
                                     </div>
