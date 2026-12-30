@@ -494,6 +494,14 @@ function isHolidayCalendar(cal?: WorkspaceCalendar | null): boolean {
   );
 }
 
+function isWritableCalendar(cal?: WorkspaceCalendar | null): boolean {
+  if (!cal) return false;
+  if (isHolidayCalendar(cal)) return false;
+  const role = (cal.accessRole || '').toLowerCase();
+  if (!role) return true;
+  return role === 'owner' || role === 'writer';
+}
+
 function isHolidayEvent(ev: WorkspaceEvent, holidayCalIds: Set<string>): boolean {
   if (ev.calendarId && holidayCalIds.has(ev.calendarId)) return true;
   const calIdLower = (ev.calendarId || '').toLowerCase();
@@ -773,6 +781,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return toLocalDateInput(d);
   });
   const [addMeetLink, setAddMeetLink] = useState(true);
+  const [newEventCalendarId, setNewEventCalendarId] = useState<string>('');
   const [newEventColor, setNewEventColor] = useState<CalendarEventColorOption | null>(null);
   const [newEventAvailability, setNewEventAvailability] = useState<EventAvailability>('busy');
   const [newEventVisibility, setNewEventVisibility] = useState<EventVisibility>('private');
@@ -1183,6 +1192,58 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     void loadCalendarData(false);
   }, [loadCalendarData, refreshTrigger]);
 
+  const holidayCalendarIdSet = useMemo(
+    () => new Set(calendars.filter(isHolidayCalendar).map((c) => c.id)),
+    [calendars]
+  );
+
+  const createCalendarOptions = useMemo(() => {
+    return calendars
+      .filter((c) => !isHolidayCalendar(c))
+      .sort((a, b) => {
+        if (a.primary && !b.primary) return -1;
+        if (!a.primary && b.primary) return 1;
+        const aWritable = isWritableCalendar(a);
+        const bWritable = isWritableCalendar(b);
+        if (aWritable && !bWritable) return -1;
+        if (!aWritable && bWritable) return 1;
+        return (a.summary || a.id).localeCompare(b.summary || b.id, 'it');
+      });
+  }, [calendars]);
+
+  const resolveDefaultCreateCalendarId = useCallback(
+    (preferredId?: string): string => {
+      const writable = createCalendarOptions.filter(isWritableCalendar);
+      if (preferredId && writable.some((c) => c.id === preferredId)) {
+        return preferredId;
+      }
+      const firstSelectedWritable = selectedCalIds.find((id) =>
+        writable.some((c) => c.id === id)
+      );
+      if (firstSelectedWritable) return firstSelectedWritable;
+      const primaryWritable = writable.find((c) => c.primary)?.id;
+      if (primaryWritable) return primaryWritable;
+      if (writable.length > 0) return writable[0].id;
+      return calendars.find((c) => c.primary)?.id || 'primary';
+    },
+    [createCalendarOptions, selectedCalIds, calendars]
+  );
+
+  const effectiveCreateCalendarId = useMemo(() => {
+    if (
+      newEventCalendarId &&
+      createCalendarOptions.some((c) => c.id === newEventCalendarId)
+    ) {
+      return newEventCalendarId;
+    }
+    return resolveDefaultCreateCalendarId();
+  }, [newEventCalendarId, createCalendarOptions, resolveDefaultCreateCalendarId]);
+
+  const selectedCreateCalendar = useMemo(
+    () => calendars.find((c) => c.id === effectiveCreateCalendarId) || null,
+    [calendars, effectiveCreateCalendarId]
+  );
+
   useEffect(() => {
     if (initialDraftEvent) {
       setEditingEvent(null);
@@ -1201,10 +1262,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       if (initialDraftEvent.endDateTime) {
         setEndDt(initialDraftEvent.endDateTime.slice(0, 16));
       }
+      setNewEventCalendarId(resolveDefaultCreateCalendarId());
       setShowNewModal(true);
       onClearInitialDraftEvent();
     }
-  }, [initialDraftEvent, onClearInitialDraftEvent]);
+  }, [initialDraftEvent, onClearInitialDraftEvent, resolveDefaultCreateCalendarId]);
 
   const visibleDays = useMemo(() => {
     if (effectiveViewMode === 'day') {
@@ -1228,11 +1290,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     const all = Array.from({ length: 14 }, (_, i) => addDays(startOfDay(cursorDate), i));
     return hideWeekends ? all.filter((d) => !isWeekend(d)) : all;
   }, [effectiveViewMode, cursorDate, hideWeekends]);
-
-  const holidayCalendarIdSet = useMemo(
-    () => new Set(calendars.filter(isHolidayCalendar).map((c) => c.id)),
-    [calendars]
-  );
 
   const resolveDisplayEventColor = useCallback(
     (ev: WorkspaceEvent) => {
@@ -1348,7 +1405,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return `${fmt.format(start)} – ${fmt.format(end)} ${end.getFullYear()}`;
   }, [effectiveViewMode, cursorDate, visibleDays, isMobile]);
 
-  const openNewEventModal = (targetDay?: Date, startMinutes?: number) => {
+  const openNewEventModal = (
+    targetDay?: Date,
+    startMinutes?: number,
+    preferredCalendarId?: string
+  ) => {
     const now = new Date();
     const startDefault = targetDay ? new Date(targetDay) : new Date();
     const isSameAsToday = startDefault.toDateString() === now.toDateString();
@@ -1381,6 +1442,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     setStartDt(toLocalDateInput(startDefault));
     setEndDt(toLocalDateInput(endDefault));
     setAddMeetLink(true);
+    setNewEventCalendarId(resolveDefaultCreateCalendarId(preferredCalendarId));
     setNewEventColor(null);
     setNewEventAvailability('busy');
     setNewEventVisibility('private');
@@ -1493,7 +1555,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         });
         onNotify('Evento aggiornato in Google Calendar.', 'success');
       } else {
-        const targetCal = calendars.find((c) => c.primary)?.id || 'primary';
+        const targetCal = effectiveCreateCalendarId || calendars.find((c) => c.primary)?.id || 'primary';
+        const targetCalObj = calendars.find((c) => c.id === targetCal) || null;
+        if (targetCalObj && !isWritableCalendar(targetCalObj)) {
+          onNotify(
+            `Il calendario "${targetCalObj.summary || targetCal}" è di sola lettura e non consente la creazione di eventi.`,
+            'error'
+          );
+          return;
+        }
         const created = await createEvent(token, targetCal, {
           summary: summary.trim() || 'Nuova riunione',
           location: location.trim(),
@@ -1511,7 +1581,18 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             visibility: newEventVisibility,
           });
         }
-        onNotify('Evento creato in Google Calendar.', 'success');
+        if (targetCalObj && !selectedCalIds.includes(targetCal)) {
+          const nextIds = Array.from(new Set([...selectedCalIds, targetCal, ...holidayCalendarIdSet]));
+          setSelectedCalIds(nextIds);
+          writePersistedCalendarState(activeAccountKeyRef.current, { selectedCalIds: nextIds });
+          emitCalendarSelectionSync(activeAccountKeyRef.current, nextIds);
+        }
+        onNotify(
+          targetCalObj && !targetCalObj.primary && targetCalObj.summary
+            ? `Evento creato in "${targetCalObj.summary}".`
+            : 'Evento creato in Google Calendar.',
+          'success'
+        );
       }
       setShowNewModal(false);
       setEditingEvent(null);
@@ -1521,6 +1602,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setAttendeeEmails([]);
       setAttendeeInput('');
       setAttendeeDropdownOpen(false);
+      setNewEventCalendarId('');
       setNewEventColor(null);
       setNewEventAvailability('busy');
       setNewEventVisibility('private');
@@ -1529,7 +1611,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       if (err instanceof WorkspaceAuthError) {
         onAuthExpired();
       } else {
-        onNotify(err instanceof Error ? err.message : 'Operazione calendario fallita.', 'error');
+        const rawMsg = err instanceof Error ? err.message : '';
+        const isReadOnlyError =
+          /\b403\b|forbidden|readonly|read-only|writer|requiredAccessLevel|permission|insufficient/i.test(
+            rawMsg
+          );
+        onNotify(
+          isReadOnlyError
+            ? 'Impossibile creare l’evento: il calendario selezionato potrebbe essere di sola lettura o senza permessi di scrittura.'
+            : rawMsg || 'Operazione calendario fallita.',
+          'error'
+        );
       }
     } finally {
       setMutating(false);
@@ -3463,6 +3555,47 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
+
+              {!editingEvent && createCalendarOptions.length >= 2 && (
+                <div>
+                  <label
+                    htmlFor="zeno-event-target-calendar"
+                    className="block text-xs font-semibold text-slate-600 dark:text-slate-300"
+                  >
+                    Calendario di destinazione
+                  </label>
+                  <div className="relative mt-1 flex items-center">
+                    <span
+                      className="pointer-events-none absolute left-3 h-2.5 w-2.5 rounded-full ring-1 ring-black/10 dark:ring-white/20"
+                      style={{
+                        backgroundColor: selectedCreateCalendar?.backgroundColor || '#0F6CBD',
+                      }}
+                      aria-hidden="true"
+                    />
+                    <select
+                      id="zeno-event-target-calendar"
+                      value={effectiveCreateCalendarId}
+                      onChange={(e) => setNewEventCalendarId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs font-medium text-slate-900 focus:border-[#0F6CBD] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      {createCalendarOptions.map((cal) => {
+                        const writable = isWritableCalendar(cal);
+                        const suffix = [
+                          cal.primary ? 'Principale' : '',
+                          !writable ? 'sola lettura' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+                        return (
+                          <option key={cal.id} value={cal.id} disabled={!writable}>
+                            {(cal.summary || cal.id) + (suffix ? ` (${suffix})` : '')}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-950/40">
                 <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
