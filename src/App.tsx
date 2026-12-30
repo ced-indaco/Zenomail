@@ -3191,7 +3191,7 @@ export default function App() {
                 item.id === 'mail'
                   ? unreadCount
                   : item.id === 'chat'
-                  ? chatUnreadCount
+                  ? Math.max(chatUnreadCount, detachedChatUnread)
                   : item.id === 'threads'
                   ? openThreadsCount
                   : item.id === 'lifecycle'
@@ -3326,7 +3326,9 @@ export default function App() {
                       : undefined
                   }
                   title={
-                    isDropModule
+                    item.id === 'chat' && badgeCount > 0
+                      ? `${item.title} (${badgeCount} nuov${badgeCount === 1 ? 'o messaggio' : 'i messaggi'})`
+                      : isDropModule
                       ? `${item.title} (puoi anche trascinare un’email qui sopra)`
                       : item.title
                   }
@@ -3335,15 +3337,30 @@ export default function App() {
                       ? 'bg-sky-100 font-semibold text-[#0F6CBD] ring-2 ring-[#0F6CBD] dark:bg-sky-900/60 dark:text-[#479EF5] dark:ring-[#479EF5]'
                       : active
                       ? 'border-l-2 border-[#0F6CBD] bg-white font-semibold text-[#0F6CBD] shadow-sm dark:border-[#479EF5] dark:bg-slate-800 dark:text-[#479EF5]'
+                      : item.id === 'chat' && badgeCount > 0
+                      ? 'font-semibold text-slate-900 hover:bg-white/70 dark:text-white dark:hover:bg-slate-800'
                       : 'font-medium text-slate-700 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
                   }`}
                 >
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {item.id === 'chat' && badgeCount > 0 && (
+                      <span
+                        className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-red-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="truncate">{item.label}</span>
+                  </span>
                   {badgeCount > 0 && (
                     <span
+                      aria-label={
+                        item.id === 'chat'
+                          ? `${badgeCount} nuovi messaggi Chat`
+                          : `${badgeCount} non letti`
+                      }
                       className={`ml-1.5 inline-flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[11px] font-bold leading-none text-white tabular-nums shadow-xs ${
                         item.id === 'chat'
-                          ? 'bg-red-600'
+                          ? 'bg-red-600 ring-1 ring-white/40 shadow-sm'
                           : item.id === 'support'
                           ? 'bg-amber-600'
                           : 'bg-[#0F6CBD] dark:bg-[#2563EB]'
@@ -4323,7 +4340,7 @@ export default function App() {
             {[
               { id: 'mail' as ActiveModule, label: 'Posta', icon: Mail, badge: unreadCount },
               { id: 'calendar' as ActiveModule, label: 'Calendar', icon: CalendarDays, badge: 0 },
-              { id: 'chat' as ActiveModule, label: 'Chat', icon: MessageSquare, badge: chatUnreadCount },
+              { id: 'chat' as ActiveModule, label: 'Chat', icon: MessageSquare, badge: Math.max(chatUnreadCount, detachedChatUnread) },
               { id: 'tasks' as ActiveModule, label: 'Attività', icon: CheckSquare, badge: 0 },
             ].map((tab) => {
               const Icon = tab.icon;

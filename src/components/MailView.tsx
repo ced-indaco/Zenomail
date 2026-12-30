@@ -1108,6 +1108,7 @@ export const MailView: React.FC<MailViewProps> = ({
   const gmailCategoryPrefetchInFlightRef = useRef<Set<string>>(new Set());
   const gmailCategoryPrefetchLastTsRef = useRef<Map<string, number>>(new Map());
   const [gmailCategoryUnreadTick, setGmailCategoryUnreadTick] = useState(0);
+  const [threadCacheMetaTick, setThreadCacheMetaTick] = useState(0);
   const [selectedRowStyle, setSelectedRowStyle] = useState<SelectedRowStylePreset>(() =>
     readSelectedRowStylePreset(userEmail)
   );
@@ -2352,6 +2353,9 @@ export const MailView: React.FC<MailViewProps> = ({
           const inDb = await getCachedThread(userEmail || 'default', itemId);
           if (isCachedThreadFresh(inDb, summaryHint)) {
             threadCacheRef.current.set(cKey, inDb);
+            if (inDb.hasAttachments || extractThreadAttachmentMeta(inDb).totalFiles > 0) {
+              setThreadCacheMetaTick((n) => n + 1);
+            }
             return;
           }
         }
@@ -2360,6 +2364,9 @@ export const MailView: React.FC<MailViewProps> = ({
           : await getSingleMessageAsThread(token, itemId);
         if (full && full.messages.length > 0) {
           threadCacheRef.current.set(cKey, full);
+          if (full.hasAttachments || extractThreadAttachmentMeta(full).totalFiles > 0) {
+            setThreadCacheMetaTick((n) => n + 1);
+          }
           if (mailConversationView) {
             void setCachedThread(userEmail || 'default', full);
           }
@@ -2372,6 +2379,35 @@ export const MailView: React.FC<MailViewProps> = ({
     },
     [token, userEmail, mailConversationView, itemCacheKey]
   );
+
+  // Passive local IndexedDB-only hydration for visible rows (zero network requests)
+  // so previously cached threads display attachment type badges before the user clicks them.
+  useEffect(() => {
+    if (!mailConversationView || threads.length === 0) return;
+    let cancelled = false;
+    const missing = threads.filter((t) => !threadCacheRef.current.has(itemCacheKey(t.id)));
+    if (missing.length === 0) return;
+    void (async () => {
+      let hydratedAnyWithAttachments = false;
+      const accountKey = userEmail || 'default';
+      for (const t of missing) {
+        if (cancelled) return;
+        const cached = await getCachedThread(accountKey, t.id);
+        if (cancelled || !cached || !cached.messages || cached.messages.length === 0) continue;
+        if (!isCachedThreadFresh(cached, t)) continue;
+        threadCacheRef.current.set(itemCacheKey(t.id), cached);
+        if (cached.hasAttachments || extractThreadAttachmentMeta(cached).totalFiles > 0) {
+          hydratedAnyWithAttachments = true;
+        }
+      }
+      if (!cancelled && hydratedAnyWithAttachments) {
+        setThreadCacheMetaTick((n) => n + 1);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [threads, mailConversationView, userEmail, itemCacheKey]);
 
   const loadFolderThreads = useCallback(
     async (pageToken?: string, forceNetwork = false) => {
@@ -4708,6 +4744,7 @@ export const MailView: React.FC<MailViewProps> = ({
     projectsByThreadId,
     lifecycleByThreadId,
     activeThread,
+    threadCacheMetaTick,
   ]);
 
   const targetThreadIds = useMemo(() => {
@@ -13503,7 +13540,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                           t.isUnread
                                             ? `text-[12.67px] font-bold uppercase tracking-wide ${UNREAD_SENDER_COLOR_CLASS}`
                                             : isSelected
-                                            ? 'text-xs font-semibold text-slate-950 dark:text-white'
+                                            ? 'text-xs font-normal text-slate-900 dark:text-slate-100'
                                             : 'text-xs font-medium text-slate-600 dark:text-slate-400'
                                         }`}
                                       >
@@ -13563,7 +13600,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                 t.isUnread
                                   ? `text-[13.33px] font-bold uppercase tracking-wide ${UNREAD_SUBJECT_COLOR_CLASS}`
                                   : isSelected
-                                  ? 'text-xs font-semibold text-slate-950 dark:text-white'
+                                  ? 'text-xs font-normal text-slate-900 dark:text-slate-100'
                                   : 'text-xs font-normal text-slate-700 dark:text-slate-300'
                               }`}
                             >
