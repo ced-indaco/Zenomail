@@ -28,11 +28,19 @@ import {
   X,
 } from 'lucide-react';
 import { type EmailAttachment, type ParsedMessage, type ThreadSummary } from '../lib/gmailApi';
-import { type ZenoEmailLifecycle } from '../lib/lifecycleService';
+import { getCachedThread } from '../lib/mailCache';
+import {
+  caseMatchesThreadId,
+  type ZenoEmailLifecycle,
+} from '../lib/lifecycleService';
 import { type FollowUpItem } from '../lib/followUpService';
 import { type WorkspaceContact } from '../lib/workspaceApis';
 import { type ZenoPresenceStatus } from '../lib/presenceService';
 import { type ZenoCollabDraft } from '../lib/liveEmailService';
+import {
+  extractWorkspaceDocLinksFromMessage,
+  WORKSPACE_EMBED_META,
+} from '../lib/workspaceLinks';
 import {
   buildMeaningfulPeoplePreview,
   buildPeopleConversationGroups,
@@ -43,15 +51,21 @@ import {
   formatPeopleDayDivider,
   formatPeopleTimestamp,
   type PeopleConversationGroup,
+  type PeopleDerivedInsightItem,
   type PeopleFilterTab,
+  type PeopleSharedFile,
   type PeopleSortMode,
   type PeopleTimelineMessage,
 } from '../lib/peopleView';
 import { UserAvatar } from './UserAvatar';
 import {
   computeEmailMessageTickState,
+  computeThreadRowTickState,
   MessageStatusTicks,
+  type MessageTickResult,
 } from './MessageStatusTicks';
+
+type PeopleUiFilterTab = 'all' | PeopleFilterTab;
 
 export interface PeopleReplyRequest {
   mode: 'reply' | 'replyAll';
@@ -124,6 +138,654 @@ function formatStageDotColor(color?: string): string {
   }
 }
 
+const MIME_EXT_MAP: Array<[RegExp, string]> = [
+  [/application\/pdf/i, 'pdf'],
+  [/wordprocessingml\.document/i, 'docx'],
+  [/application\/msword/i, 'doc'],
+  [/spreadsheetml\.sheet/i, 'xlsx'],
+  [/application\/vnd\.ms-excel/i, 'xls'],
+  [/presentationml\.presentation/i, 'pptx'],
+  [/application\/vnd\.ms-powerpoint/i, 'ppt'],
+  [/text\/csv|application\/csv/i, 'csv'],
+  [/opendocument\.text/i, 'odt'],
+  [/opendocument\.spreadsheet/i, 'ods'],
+  [/opendocument\.presentation/i, 'odp'],
+  [/image\/png/i, 'png'],
+  [/image\/jpe?g/i, 'jpg'],
+  [/image\/webp/i, 'webp'],
+  [/image\/gif/i, 'gif'],
+  [/image\/bmp/i, 'bmp'],
+  [/image\/svg\+xml/i, 'svg'],
+  [/image\/tiff/i, 'tif'],
+  [/image\/heic/i, 'heic'],
+  [/application\/zip|x-zip-compressed/i, 'zip'],
+  [/x-rar|vnd\.rar/i, 'rar'],
+  [/x-7z-compressed/i, '7z'],
+  [/application\/gzip|x-gzip/i, 'gz'],
+  [/dxf/i, 'dxf'],
+  [/dwg/i, 'dwg'],
+  [/message\/rfc822/i, 'eml'],
+  [/vnd\.ms-outlook/i, 'msg'],
+  [/text\/calendar/i, 'ics'],
+  [/application\/json/i, 'json'],
+  [/application\/xml|text\/xml/i, 'xml'],
+  [/text\/plain/i, 'txt'],
+  [/text\/rtf|application\/rtf/i, 'rtf'],
+];
+
+function inferExtensionFromMime(mimeType?: string): string {
+  const mime = (mimeType || '').trim();
+  if (!mime) return '';
+  for (const [pattern, ext] of MIME_EXT_MAP) {
+    if (pattern.test(mime)) return ext;
+  }
+  return '';
+}
+
+function normalizeDisplayFilename(rawName?: string, mimeType?: string): string {
+  const base = (rawName || '').trim() || 'Allegato';
+  const hasExt = /\.[a-z0-9]{2,6}$/i.test(base);
+  if (hasExt) return base;
+  const inferred = inferExtensionFromMime(mimeType);
+  return inferred ? `${base}.${inferred}` : base;
+}
+
+function formatPeopleBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isAttachmentInlineReferenced(att: EmailAttachment, htmlBody?: string): boolean {
+  if (!htmlBody) return false;
+  const htmlLower = htmlBody.toLowerCase();
+  const cid = (att.contentId || '').replace(/^<|>$/g, '').trim().toLowerCase();
+  if (cid && htmlLower.includes(`cid:${cid}`)) return true;
+  const loc = (att.contentLocation || '').trim().toLowerCase();
+  if (loc && htmlLower.includes(loc)) return true;
+  return false;
+}
+
+function isRealSharedAttachment(att: EmailAttachment, htmlBody?: string): boolean {
+  if (!att) return false;
+  const mime = (att.mimeType || '').toLowerCase();
+  const name = (att.filename || '').trim().toLowerCase();
+  if (isAttachmentInlineReferenced(att, htmlBody)) return false;
+  if (att.isInline) {
+    const isTinyInlineImage =
+      mime.startsWith('image/') && att.size > 0 && att.size < 4096;
+    const isGenericSigImage =
+      mime.startsWith('image/') &&
+      /^(?:image\d{3}|logo|icon|banner|signature|footer)\b/.test(name);
+    if (isTinyInlineImage || isGenericSigImage) return false;
+  }
+  return Boolean(att.filename?.trim() || att.attachmentId?.trim() || inferExtensionFromMime(mime));
+}
+
+function extractNestedPayloadAttachments(msg: ParsedMessage): EmailAttachment[] {
+  const out: EmailAttachment[] = [];
+  const rawPayload = (msg as unknown as { payload?: unknown }).payload;
+  if (!rawPayload || typeof rawPayload !== 'object') return out;
+
+  const visit = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 8) return;
+    const part = node as {
+      partId?: string;
+      filename?: string;
+      mimeType?: string;
+      body?: { attachmentId?: string; size?: number };
+      headers?: Array<{ name?: string; value?: string }>;
+      parts?: unknown[];
+    };
+    const mime = (part.mimeType || '').trim();
+    const fname = (part.filename || '').trim();
+    const attId = (part.body?.attachmentId || '').trim();
+    const isMultipart = /^multipart\//i.test(mime);
+    const dispHeader =
+      part.headers?.find((h) => h.name?.toLowerCase() === 'content-disposition')?.value || '';
+    const isDispAttachment = /attachment/i.test(dispHeader);
+    if (!isMultipart && (fname || (attId && !/^text\/(plain|html)$/i.test(mime)) || isDispAttachment)) {
+      const cidHeader =
+        part.headers?.find((h) => h.name?.toLowerCase() === 'content-id')?.value || undefined;
+      const locHeader =
+        part.headers?.find((h) => h.name?.toLowerCase() === 'content-location')?.value || undefined;
+      out.push({
+        attachmentId: attId || `part-${part.partId || out.length + 1}`,
+        filename: normalizeDisplayFilename(fname || `allegato-${out.length + 1}`, mime),
+        mimeType: mime || 'application/octet-stream',
+        size: Number(part.body?.size || 0),
+        partId: part.partId,
+        contentId: cidHeader,
+        contentLocation: locHeader,
+        isInline: /inline/i.test(dispHeader) && !isDispAttachment,
+      });
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) visit(child, depth + 1);
+    }
+  };
+
+  visit(rawPayload, 0);
+  return out;
+}
+
+function collectRichMessagesForGroup(
+  group: PeopleConversationGroup | null,
+  cachedThreadsById: Record<string, ThreadSummary>
+): { messages: ParsedMessage[]; messageMetaById: Map<string, { timestampMs: number; threadId: string; isOutgoing: boolean; senderName: string }> } {
+  const byId = new Map<string, ParsedMessage>();
+  const messageMetaById = new Map<
+    string,
+    { timestampMs: number; threadId: string; isOutgoing: boolean; senderName: string }
+  >();
+  if (!group) return { messages: [], messageMetaById };
+
+  const mergeMsg = (msg: ParsedMessage | undefined | null, fallbackThreadId: string) => {
+    if (!msg?.id) return;
+    const existing = byId.get(msg.id);
+    if (!existing) {
+      byId.set(msg.id, msg);
+      return;
+    }
+    const existingScore =
+      (existing.textBody?.length || 0) +
+      (existing.htmlBody?.length || 0) +
+      (existing.attachments?.length || 0) * 500 +
+      (existing.icsParts?.length || 0) * 300;
+    const nextScore =
+      (msg.textBody?.length || 0) +
+      (msg.htmlBody?.length || 0) +
+      (msg.attachments?.length || 0) * 500 +
+      (msg.icsParts?.length || 0) * 300;
+    if (nextScore > existingScore) {
+      byId.set(msg.id, {
+        ...existing,
+        ...msg,
+        textBody: msg.textBody || existing.textBody,
+        htmlBody: msg.htmlBody || existing.htmlBody,
+        snippet: msg.snippet || existing.snippet,
+        attachments:
+          (msg.attachments?.length || 0) >= (existing.attachments?.length || 0)
+            ? msg.attachments
+            : existing.attachments,
+        icsParts:
+          (msg.icsParts?.length || 0) >= (existing.icsParts?.length || 0)
+            ? msg.icsParts
+            : existing.icsParts,
+      });
+    } else if (
+      (msg.attachments?.length || 0) > 0 &&
+      (existing.attachments?.length || 0) === 0
+    ) {
+      byId.set(msg.id, { ...existing, attachments: msg.attachments });
+    }
+    if (!existing.threadId && fallbackThreadId) {
+      byId.set(msg.id, { ...byId.get(msg.id)!, threadId: fallbackThreadId });
+    }
+  };
+
+  for (const tm of group.messages) {
+    messageMetaById.set(tm.id, {
+      timestampMs: tm.timestampMs,
+      threadId: tm.threadId,
+      isOutgoing: tm.isOutgoing,
+      senderName: tm.senderName,
+    });
+    mergeMsg(tm.message, tm.threadId);
+  }
+
+  const allThreads: ThreadSummary[] = [];
+  for (const st of group.sourceThreads) {
+    allThreads.push(st);
+    const cached = cachedThreadsById[st.id];
+    if (cached) allThreads.push(cached);
+  }
+  for (const tid of group.threadIds) {
+    const cached = cachedThreadsById[tid];
+    if (cached && !allThreads.includes(cached)) allThreads.push(cached);
+  }
+
+  for (const th of allThreads) {
+    if (Array.isArray(th.messages)) {
+      for (const m of th.messages) mergeMsg(m, th.id);
+    }
+    if (th.lastMessage) mergeMsg(th.lastMessage, th.id);
+  }
+
+  const messages = Array.from(byId.values()).sort(
+    (a, b) => (a.internalDate || 0) - (b.internalDate || 0)
+  );
+  return { messages, messageMetaById };
+}
+
+function extractResilientSharedFiles(
+  group: PeopleConversationGroup | null,
+  cachedThreadsById: Record<string, ThreadSummary>
+): { files: PeopleSharedFile[]; hasUnresolvedAttachmentHint: boolean } {
+  if (!group) return { files: [], hasUnresolvedAttachmentHint: false };
+
+  const baseFiles = extractPeopleSharedFiles(group);
+  const { messages, messageMetaById } = collectRichMessagesForGroup(group, cachedThreadsById);
+
+  const items: PeopleSharedFile[] = [];
+  const seenIds = new Set<string>();
+  const seenFileSigs = new Set<string>();
+  const seenUrls = new Set<string>();
+
+  const pushAttachment = (
+    msgId: string,
+    threadId: string,
+    timestampMs: number,
+    att: EmailAttachment,
+    htmlBody?: string
+  ) => {
+    if (!isRealSharedAttachment(att, htmlBody)) return;
+    const displayName = normalizeDisplayFilename(att.filename, att.mimeType);
+    const nameKey = displayName.trim().toLowerCase();
+    const attIdKey = att.attachmentId ? `${msgId}:${att.attachmentId}` : '';
+    const fileSig = `${nameKey}|${att.size || 0}`;
+    if (attIdKey && seenIds.has(attIdKey)) return;
+    if (seenFileSigs.has(fileSig) && (att.size > 0 || nameKey !== 'allegato')) return;
+    if (attIdKey) seenIds.add(attIdKey);
+    seenFileSigs.add(fileSig);
+
+    const extLabel = inferExtensionFromMime(att.mimeType).toUpperCase();
+    const sizeStr = formatPeopleBytes(att.size);
+    const subtitle = [extLabel, sizeStr].filter(Boolean).join(' · ') || att.mimeType || 'File';
+
+    items.push({
+      key: `att:${msgId}:${att.attachmentId || displayName}:${att.size || 0}`,
+      source: 'attachment',
+      name: displayName,
+      subtitle,
+      timestampMs,
+      messageId: msgId,
+      threadId,
+      attachment: { ...att, filename: displayName },
+    });
+  };
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    const meta = messageMetaById.get(msg.id);
+    const threadId = msg.threadId || meta?.threadId || group.lastMessage.threadId;
+    const timestampMs = msg.internalDate || meta?.timestampMs || group.lastTimestampMs;
+
+    const msgAttachments: EmailAttachment[] = [
+      ...(Array.isArray(msg.attachments) ? msg.attachments : []),
+      ...extractNestedPayloadAttachments(msg),
+    ];
+    for (const att of msgAttachments) {
+      pushAttachment(msg.id, threadId, timestampMs, att, msg.htmlBody);
+    }
+
+    const wsLinks = extractWorkspaceDocLinksFromMessage(msg.htmlBody, msg.textBody);
+    for (const link of wsLinks) {
+      const urlKey = (link.originalUrl || link.key || '').trim().toLowerCase();
+      if (!urlKey || seenUrls.has(urlKey)) continue;
+      seenUrls.add(urlKey);
+      items.push({
+        key: `ws:${link.key}`,
+        source: 'workspace',
+        name: link.label || WORKSPACE_EMBED_META[link.kind].name,
+        subtitle: WORKSPACE_EMBED_META[link.kind].name,
+        timestampMs,
+        messageId: msg.id,
+        threadId,
+        workspaceLink: link,
+      });
+    }
+  }
+
+  for (const bf of baseFiles) {
+    if (bf.source === 'workspace' && bf.workspaceLink) {
+      const urlKey = (bf.workspaceLink.originalUrl || bf.key).trim().toLowerCase();
+      if (!seenUrls.has(urlKey)) {
+        seenUrls.add(urlKey);
+        items.push(bf);
+      }
+    } else if (bf.attachment) {
+      pushAttachment(bf.messageId, bf.threadId, bf.timestampMs, bf.attachment);
+    }
+  }
+
+  const sorted = items.sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0)).slice(0, 24);
+  const hasUnresolvedAttachmentHint =
+    sorted.length === 0 &&
+    group.sourceThreads.some(
+      (th) => Boolean(th.hasAttachments) || Boolean(cachedThreadsById[th.id]?.hasAttachments)
+    );
+
+  return { files: sorted, hasUnresolvedAttachmentHint };
+}
+
+function normalizeMessageTextForInsights(msg: ParsedMessage): string {
+  const parts: string[] = [];
+  if (msg.textBody?.trim()) {
+    parts.push(msg.textBody);
+  }
+  if (msg.htmlBody?.trim()) {
+    const stripped = msg.htmlBody
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
+    if (!msg.textBody?.trim() || stripped.trim().length > msg.textBody.trim().length * 1.15) {
+      parts.push(stripped);
+    }
+  }
+  if (parts.length === 0 && msg.snippet?.trim()) {
+    parts.push(msg.snippet);
+  }
+  if (parts.length === 0 && msg.subject?.trim()) {
+    parts.push(msg.subject);
+  }
+  return parts
+    .join('\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const RESILIENT_AGREEMENT_RE =
+  /\b(confermo|confermato|confermiamo|resta confermato|accordo|d'accordo|d'intesa|accordato|approvato|approviamo|preventivo approvato|ok per|va bene per|perfetto per|provvedo|provvediamo|provvederemo|ci occupiamo|mi impegno|ci impegniamo|ti invio|le invio|ti mando|ti trasmetto|in allegato|allego|invier[oò]|inviamo entro|mando entro|garantiamo|procediamo|procedo con|ricevuto e confermato|pagamento concordato|fattura emessa|confirmed|agreed|approved|will send|we commit)\b/i;
+
+const RESILIENT_DEADLINE_RE =
+  /\b(entro il|entro la|entro domani|entro oggi|entro luned[iì]|entro marted[iì]|entro mercoled[iì]|entro gioved[iì]|entro venerd[iì]|entro fine settimana|entro fine mese|entro fine anno|scadenza|scade il|scade domani|previst[ao] per|consegna prevista|termine ultimo|proroga|non oltre il|prima del|da inviare entro|due by|deadline)\b/i;
+
+const RESILIENT_APPOINTMENT_RE =
+  /\b(riunione|appuntamento|incontro|videocall|videochiamata|chiamata|call|meet\.google\.com|google meet|zoom|teams|sentiamoci|ci sentiamo|ci vediamo|fissiamo|fissato per|in presenza|sopralluogo|visita|webinar|calendar|meeting|ore\s+\d{1,2}[:.]\d{2})\b/i;
+
+const RESILIENT_DATE_HINT_RE =
+  /\b(\d{1,2}[\/.-]\d{1,2}(?:[\/.-]\d{2,4})?|\d{1,2}\s+(?:gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*|\d{1,2}[:.]\d{2})\b/i;
+
+function parseIcsAppointments(msg: ParsedMessage, sourceLabel: string, fallbackThreadId: string): PeopleDerivedInsightItem[] {
+  const out: PeopleDerivedInsightItem[] = [];
+  if (!Array.isArray(msg.icsParts) || msg.icsParts.length === 0) return out;
+  msg.icsParts.forEach((rawIcs, idx) => {
+    if (!rawIcs) return;
+    const summary = rawIcs.match(/^SUMMARY(?:;[^:]*)?:(.+)$/im)?.[1]?.trim();
+    const dtStartRaw = rawIcs.match(/^DTSTART(?:;[^:]*)?:(.+)$/im)?.[1]?.trim();
+    if (!summary && !dtStartRaw) return;
+    let dateHint: string | undefined;
+    if (dtStartRaw) {
+      const m = dtStartRaw.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?/);
+      if (m) {
+        dateHint = m[4]
+          ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}`
+          : `${m[3]}/${m[2]}/${m[1]}`;
+      }
+    }
+    out.push({
+      id: `ics-${msg.id}-${idx}`,
+      category: 'appointment',
+      text: summary || 'Invito calendario (.ics)',
+      dateHint,
+      threadId: msg.threadId || fallbackThreadId,
+      timestampMs: msg.internalDate || 0,
+      sourceLabel: `Invito .ics · ${sourceLabel}`,
+    });
+  });
+  return out;
+}
+
+function extractResilientContextInsights(params: {
+  group: PeopleConversationGroup | null;
+  cachedThreadsById: Record<string, ThreadSummary>;
+  userEmail: string;
+  contacts: WorkspaceContact[];
+  followUps: FollowUpItem[];
+}) {
+  const { group, cachedThreadsById, userEmail, contacts, followUps } = params;
+  const base = derivePeopleContextInsights({ group, userEmail, contacts, followUps });
+  if (!group) return base;
+
+  const agreements = [...base.agreements];
+  const deadlines = [...base.deadlines];
+  const appointments = [...base.appointments];
+  const seen = new Set<string>();
+
+  for (const list of [agreements, deadlines, appointments]) {
+    for (const item of list) {
+      seen.add(`${item.category}:${item.text.toLowerCase().replace(/\s+/g, ' ').slice(0, 72)}`);
+    }
+  }
+
+  const pushUnique = (target: PeopleDerivedInsightItem[], item: PeopleDerivedInsightItem, limit = 8) => {
+    const key = `${item.category}:${item.text.toLowerCase().replace(/\s+/g, ' ').slice(0, 72)}`;
+    if (seen.has(key) || target.length >= limit) return;
+    seen.add(key);
+    target.push(item);
+  };
+
+  const { messages, messageMetaById } = collectRichMessagesForGroup(group, cachedThreadsById);
+  const selfNorm = (userEmail || '').trim().toLowerCase();
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    const meta = messageMetaById.get(msg.id);
+    const threadId = msg.threadId || meta?.threadId || group.lastMessage.threadId;
+    const isOutgoing =
+      meta?.isOutgoing ??
+      Boolean(
+        (selfNorm && (msg.fromEmail || '').trim().toLowerCase() === selfNorm) ||
+          msg.labelIds?.includes('SENT')
+      );
+    const sourceLabel = isOutgoing
+      ? 'Tu'
+      : meta?.senderName?.split(' ')[0] || msg.fromName?.split(' ')[0] || 'Email';
+
+    for (const icsItem of parseIcsAppointments(msg, sourceLabel, threadId)) {
+      pushUnique(appointments, icsItem, 8);
+    }
+
+    const fullText = normalizeMessageTextForInsights(msg);
+    if (!fullText) continue;
+
+    const sentences = fullText
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.replace(/^>+\s*/, '').replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length >= 14 && s.length <= 260);
+
+    for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+      const sentence = sentences[sIdx];
+      const dateHint = sentence.match(RESILIENT_DATE_HINT_RE)?.[1];
+      if (RESILIENT_APPOINTMENT_RE.test(sentence)) {
+        pushUnique(
+          appointments,
+          {
+            id: `res-app-${msg.id}-${sIdx}`,
+            category: 'appointment',
+            text: sentence,
+            dateHint,
+            threadId,
+            timestampMs: msg.internalDate || meta?.timestampMs || 0,
+            sourceLabel,
+          },
+          8
+        );
+      }
+      if (RESILIENT_DEADLINE_RE.test(sentence)) {
+        pushUnique(
+          deadlines,
+          {
+            id: `res-due-${msg.id}-${sIdx}`,
+            category: 'deadline',
+            text: sentence,
+            dateHint,
+            threadId,
+            timestampMs: msg.internalDate || meta?.timestampMs || 0,
+            sourceLabel,
+          },
+          8
+        );
+      }
+      if (RESILIENT_AGREEMENT_RE.test(sentence)) {
+        pushUnique(
+          agreements,
+          {
+            id: `res-agr-${msg.id}-${sIdx}`,
+            category: 'agreement',
+            text: sentence,
+            dateHint,
+            threadId,
+            timestampMs: msg.internalDate || meta?.timestampMs || 0,
+            sourceLabel,
+          },
+          8
+        );
+      }
+    }
+  }
+
+  return {
+    agreements: agreements.slice(0, 8),
+    deadlines: deadlines.slice(0, 8),
+    appointments: appointments.slice(0, 8),
+    cachedRecap: base.cachedRecap,
+  };
+}
+
+const READ_TICK_CLASS = 'text-[#0284C7]! dark:text-[#38BDF8]!';
+
+function resolvePeopleOutboundTick(params: {
+  timelineMsg: PeopleTimelineMessage;
+  group: PeopleConversationGroup;
+  cachedThreadsById: Record<string, ThreadSummary>;
+  userEmail: string;
+  followUps: FollowUpItem[];
+}): MessageTickResult | null {
+  const { timelineMsg, group, cachedThreadsById, userEmail, followUps } = params;
+  if (!timelineMsg.isOutgoing) return null;
+
+  const threadId = timelineMsg.threadId;
+  const selfNorm = (userEmail || '').trim().toLowerCase();
+
+  // Merge available local messages for this thread (timeline + sourceThreads + passive IndexedDB cache)
+  const msgById = new Map<string, ParsedMessage>();
+  const upsertMsg = (msg: ParsedMessage | undefined | null, fallbackTs = 0) => {
+    if (!msg?.id) return;
+    const normalized: ParsedMessage =
+      msg.internalDate > 0 || fallbackTs <= 0
+        ? msg
+        : { ...msg, internalDate: fallbackTs };
+    const existing = msgById.get(normalized.id);
+    if (!existing) {
+      msgById.set(normalized.id, normalized);
+      return;
+    }
+    const existingScore =
+      (existing.internalDate > 0 ? 1 : 0) +
+      (existing.labelIds?.length || 0) +
+      (existing.snippet?.length || 0) +
+      (existing.subject?.length || 0);
+    const nextScore =
+      (normalized.internalDate > 0 ? 1 : 0) +
+      (normalized.labelIds?.length || 0) +
+      (normalized.snippet?.length || 0) +
+      (normalized.subject?.length || 0);
+    if (nextScore >= existingScore) {
+      msgById.set(normalized.id, {
+        ...existing,
+        ...normalized,
+        internalDate: Math.max(existing.internalDate || 0, normalized.internalDate || 0),
+        subject: normalized.subject || existing.subject,
+        snippet: normalized.snippet || existing.snippet,
+        labelIds:
+          (normalized.labelIds?.length || 0) >= (existing.labelIds?.length || 0)
+            ? normalized.labelIds
+            : existing.labelIds,
+      });
+    }
+  };
+
+  for (const item of group.messages) {
+    if (item.threadId === threadId) {
+      upsertMsg(item.message, item.timestampMs);
+    }
+  }
+  const sourceThread = group.sourceThreads.find((t) => t.id === threadId);
+  const cachedThread = cachedThreadsById[threadId];
+  for (const th of [sourceThread, cachedThread]) {
+    if (!th) continue;
+    if (Array.isArray(th.messages)) {
+      for (const m of th.messages) upsertMsg(m);
+    }
+    if (th.lastMessage) upsertMsg(th.lastMessage);
+  }
+  upsertMsg(timelineMsg.message, timelineMsg.timestampMs);
+
+  const threadMessages = Array.from(msgById.values()).sort(
+    (a, b) => (a.internalDate || 0) - (b.internalDate || 0)
+  );
+  const targetMsg = msgById.get(timelineMsg.id) || {
+    ...timelineMsg.message,
+    internalDate: timelineMsg.message.internalDate || timelineMsg.timestampMs || 0,
+  };
+
+  const outbounds = threadMessages.filter((m) => {
+    const labels = m.labelIds || [];
+    if (m.isDraft || labels.includes('DRAFT')) return false;
+    const fromNorm = (m.fromEmail || '').trim().toLowerCase();
+    return labels.includes('SENT') || (Boolean(selfNorm) && fromNorm === selfNorm);
+  });
+  const latestOutbound = outbounds[outbounds.length - 1];
+  const isLatestOutboundInThread =
+    !latestOutbound || latestOutbound.id === targetMsg.id;
+
+  const followUp =
+    followUps.find((f) => f.threadId === threadId && f.status === 'replied') ||
+    followUps.find((f) => f.threadId === threadId) ||
+    null;
+  const lifecycle =
+    group.linkedLifecycles.find(
+      (lc) => caseMatchesThreadId(lc, threadId) && lc.replyStatus === 'replied'
+    ) ||
+    group.linkedLifecycles.find((lc) => caseMatchesThreadId(lc, threadId)) ||
+    null;
+
+  const primaryTick = computeEmailMessageTickState({
+    msg: targetMsg,
+    threadMessages,
+    userEmail,
+    followUp,
+    lifecycle,
+    isLatestOutboundInThread,
+  });
+
+  if (primaryTick && (primaryTick.state === 'read' || primaryTick.state === 'failed')) {
+    return primaryTick;
+  }
+
+  // Also check thread-level local summary signals (e.g., messageToList order) for the latest sent message
+  if (isLatestOutboundInThread) {
+    for (const th of [cachedThread, sourceThread]) {
+      if (!th) continue;
+      const rowTick = computeThreadRowTickState({
+        thread: th,
+        activeFolder: 'SENT',
+        userEmail,
+        followUp,
+        lifecycle,
+      });
+      if (rowTick && (rowTick.state === 'read' || rowTick.state === 'failed')) {
+        return rowTick;
+      }
+    }
+  }
+
+  return primaryTick;
+}
+
 export const PeopleView: React.FC<PeopleViewProps> = ({
   isMobile = false,
   threads,
@@ -143,7 +805,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   onSetThreadsReadState,
   onOpenThreadInStandardView,
 }) => {
-  const [filterTab, setFilterTab] = useState<PeopleFilterTab>('people');
+  const [filterTab, setFilterTab] = useState<PeopleUiFilterTab>('all');
   const [sortMode, setSortMode] = useState<PeopleSortMode>('recent');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
@@ -168,6 +830,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     displayName: string;
     addedEmails: string[];
   } | null>(null);
+  const [cachedThreadsById, setCachedThreadsById] = useState<Record<string, ThreadSummary>>({});
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -190,6 +853,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
   const tabCounts = useMemo(
     () => ({
+      all: allGroups.length,
       people: allGroups.filter((g) => g.kind === 'person').length,
       groups: allGroups.filter((g) => g.kind === 'group').length,
       projects: allGroups.filter((g) => g.linkedLifecycles.length > 0).length,
@@ -197,10 +861,21 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     [allGroups]
   );
 
-  const visibleGroups = useMemo(
-    () => filterAndSortPeopleGroups(allGroups, filterTab, sortMode, searchQuery),
-    [allGroups, filterTab, sortMode, searchQuery]
-  );
+  const visibleGroups = useMemo(() => {
+    if (filterTab === 'all') {
+      const q = searchQuery.trim().toLowerCase();
+      const filtered = q
+        ? allGroups.filter((g) => g.searchText.includes(q))
+        : allGroups;
+      if (sortMode === 'alpha') {
+        return [...filtered].sort((a, b) =>
+          a.displayName.localeCompare(b.displayName, 'it', { sensitivity: 'base' })
+        );
+      }
+      return [...filtered].sort((a, b) => (b.lastTimestampMs || 0) - (a.lastTimestampMs || 0));
+    }
+    return filterAndSortPeopleGroups(allGroups, filterTab, sortMode, searchQuery);
+  }, [allGroups, filterTab, sortMode, searchQuery]);
 
   // Keep selected group valid when switching filters or reloading threads in memory
   useEffect(() => {
@@ -285,20 +960,62 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     return () => window.cancelAnimationFrame(raf);
   }, [selectedGroup?.groupKey]);
 
-  const sharedFiles = useMemo(
-    () => extractPeopleSharedFiles(selectedGroup),
+  const selectedThreadIdsKey = useMemo(
+    () => (selectedGroup ? [...selectedGroup.threadIds].sort().join('|') : ''),
     [selectedGroup]
   );
 
+  // Passive read-only IndexedDB lookup for full cached messages/attachments of the selected conversation (zero network calls)
+  useEffect(() => {
+    if (!selectedGroup || !userEmail || selectedGroup.threadIds.length === 0) return;
+    let active = true;
+    const missingIds = selectedGroup.threadIds.filter((tid) => !cachedThreadsById[tid]);
+    if (missingIds.length === 0) return;
+
+    void Promise.all(
+      missingIds.map(async (tid) => {
+        const cached = await getCachedThread(userEmail, tid).catch(() => null);
+        return [tid, cached] as const;
+      })
+    ).then((entries) => {
+      if (!active) return;
+      const found = entries.filter((e): e is readonly [string, ThreadSummary] => Boolean(e[1]));
+      if (found.length === 0) return;
+      setCachedThreadsById((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [tid, thread] of found) {
+          if (!next[tid]) {
+            next[tid] = thread;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedThreadIdsKey, selectedGroup, userEmail, cachedThreadsById]);
+
+  const sharedFilesResult = useMemo(
+    () => extractResilientSharedFiles(selectedGroup, cachedThreadsById),
+    [selectedGroup, cachedThreadsById]
+  );
+  const sharedFiles = sharedFilesResult.files;
+  const hasUnresolvedAttachmentHint = sharedFilesResult.hasUnresolvedAttachmentHint;
+
   const insights = useMemo(
     () =>
-      derivePeopleContextInsights({
+      extractResilientContextInsights({
         group: selectedGroup,
+        cachedThreadsById,
         userEmail,
         contacts,
         followUps,
       }),
-    [selectedGroup, userEmail, contacts, followUps]
+    [selectedGroup, cachedThreadsById, userEmail, contacts, followUps]
   );
 
   const activeReplyTargetMsg: PeopleTimelineMessage | null = useMemo(() => {
@@ -584,14 +1301,14 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const showTimelineCol = !isMobile || mobilePane === 'timeline';
   const showContextCol = isMobile ? mobilePane === 'context' : contextPanelOpen && !textFocusMode;
 
-  const renderFilterTab = (id: PeopleFilterTab, label: string, count: number) => {
+  const renderFilterTab = (id: PeopleUiFilterTab, label: string, count: number) => {
     const active = filterTab === id;
     return (
       <button
         key={id}
         type="button"
         onClick={() => setFilterTab(id)}
-        className={`flex min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+        className={`flex min-w-0 flex-1 items-center justify-center gap-0.5 whitespace-nowrap rounded-md px-1.5 py-1.5 text-[10.5px] font-semibold transition-colors ${
           active
             ? 'bg-white text-[#0F6CBD] shadow-xs dark:bg-slate-900 dark:text-[#479EF5]'
             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -664,7 +1381,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       className="flex min-h-0 flex-1 overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1120]"
       data-zeno-people-view="true"
     >
-      {/* Column 1: Conversation List (Persone | Gruppi | Progetti) */}
+      {/* Column 1: Conversation List (Tutte | Persone | Gruppi | Progetti) */}
       {showListCol && (
         <aside
           className={`flex h-full min-h-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
@@ -672,12 +1389,13 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           }`}
         >
           <div className="shrink-0 space-y-2 border-b border-slate-200 p-2.5 dark:border-slate-800">
-            {/* 3-State Quick Filter */}
+            {/* 4-State Quick Filter */}
             <div
               className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800"
               role="tablist"
               aria-label="Filtra conversazioni People View"
             >
+              {renderFilterTab('all', 'Tutte', tabCounts.all)}
               {renderFilterTab('people', 'Persone', tabCounts.people)}
               {renderFilterTab('groups', 'Gruppi', tabCounts.groups)}
               {renderFilterTab('projects', 'Progetti', tabCounts.projects)}
@@ -777,6 +1495,8 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     <FolderKanban className="h-5 w-5" />
                   ) : filterTab === 'groups' ? (
                     <Users className="h-5 w-5" />
+                  ) : filterTab === 'all' ? (
+                    <MessageSquare className="h-5 w-5" />
                   ) : (
                     <User className="h-5 w-5" />
                   )}
@@ -789,7 +1509,9 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     ? 'Nessuna email caricata è collegata a un progetto o lifecycle attivo.'
                     : filterTab === 'groups'
                       ? 'Non ci sono conversazioni multi-partecipante nei thread già caricati.'
-                      : 'Prova a cambiare filtro o a caricare altri messaggi nella vista principale.'}
+                      : filterTab === 'all'
+                        ? 'Nessuna conversazione nei thread già caricati.'
+                        : 'Prova a cambiare filtro o a caricare altri messaggi nella vista principale.'}
                 </p>
               </div>
             ) : (
@@ -854,16 +1576,38 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
                       <div className="mt-0.5 flex items-center justify-between gap-2">
                         <p
-                          className={`truncate text-[11px] ${
+                          className={`flex min-w-0 items-center gap-1 truncate text-[11px] ${
                             effectiveUnread > 0
                               ? 'font-medium text-slate-700 dark:text-slate-200'
                               : 'text-slate-500 dark:text-slate-400'
                           }`}
                         >
-                          {group.lastMessage.isOutgoing && (
-                            <span className="mr-1 text-slate-400">Tu:</span>
-                          )}
-                          {group.lastMessage.previewText}
+                          {group.lastMessage.isOutgoing && (() => {
+                            const rowTick = resolvePeopleOutboundTick({
+                              timelineMsg: group.lastMessage,
+                              group,
+                              cachedThreadsById,
+                              userEmail,
+                              followUps,
+                            });
+                            return (
+                              <>
+                                {rowTick && (
+                                  <MessageStatusTicks
+                                    state={rowTick.state}
+                                    tooltip={rowTick.tooltip}
+                                    className={
+                                      rowTick.state === 'read'
+                                        ? `${READ_TICK_CLASS} [&>svg]:h-3 [&>svg]:w-3`
+                                        : '[&>svg]:h-3 [&>svg]:w-3'
+                                    }
+                                  />
+                                )}
+                                <span className="shrink-0 text-slate-400">Tu:</span>
+                              </>
+                            );
+                          })()}
+                          <span className="truncate">{group.lastMessage.previewText}</span>
                         </p>
                         {effectiveUnread > 0 && (
                           <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD] px-1 font-mono text-[10px] font-bold text-white tabular-nums dark:bg-[#479EF5] dark:text-slate-950">
@@ -1281,17 +2025,20 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                                 <span className="font-mono tabular-nums">{timeStr}</span>
                                 {m.isOutgoing &&
                                   (() => {
-                                    const tick = computeEmailMessageTickState({
-                                      msg: m.message,
-                                      threadMessages: selectedGroup.messages
-                                        .filter((item) => item.threadId === m.threadId)
-                                        .map((item) => item.message),
+                                    const tick = resolvePeopleOutboundTick({
+                                      timelineMsg: m,
+                                      group: selectedGroup,
+                                      cachedThreadsById,
                                       userEmail,
+                                      followUps,
                                     });
                                     return tick ? (
                                       <MessageStatusTicks
                                         state={tick.state}
                                         tooltip={tick.tooltip}
+                                        className={
+                                          tick.state === 'read' ? READ_TICK_CLASS : ''
+                                        }
                                       />
                                     ) : null;
                                   })()}
@@ -1726,7 +2473,9 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                   </div>
                   {sharedFiles.length === 0 ? (
                     <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                      Nessun allegato o link Drive rilevato nei messaggi caricati.
+                      {hasUnresolvedAttachmentHint
+                        ? 'Allegati presenti nel thread, ma non ancora presenti in cache locale: apri la conversazione nella vista standard per caricarne i dettagli.'
+                        : 'Nessun file rilevato nella cache locale.'}
                     </p>
                   ) : (
                     <ul className="space-y-1">
