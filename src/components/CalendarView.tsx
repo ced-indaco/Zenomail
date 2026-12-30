@@ -191,6 +191,7 @@ const HOLIDAY_GRAY_HEX = '#64748B';
 const SLOT_MINUTES = 30;
 const SLOT_HEIGHT_PX = 28; // 56px per hour
 const CALENDAR_STATE_STORAGE_PREFIX = 'zeno_cal_state_v1:';
+const CALENDAR_SELECTION_SYNC_EVENT = 'zeno:calendar-selection-changed';
 const VALID_VIEW_MODES: CalendarViewMode[] = ['day', 'workweek', 'week', 'month', 'agenda'];
 const VALID_MOBILE_VIEW_MODES: ('agenda' | 'day' | 'month')[] = ['agenda', 'day', 'month'];
 
@@ -457,6 +458,21 @@ function writePersistedCalendarState(
     localStorage.setItem(getCalendarStateStorageKey(accountKey), JSON.stringify(next));
   } catch {
     // ignore storage quota/privacy errors
+  }
+}
+
+function emitCalendarSelectionSync(accountKey: string, selectedCalIds: string[]): void {
+  try {
+    window.dispatchEvent(
+      new CustomEvent(CALENDAR_SELECTION_SYNC_EVENT, {
+        detail: {
+          storageKey: getCalendarStateStorageKey(accountKey),
+          selectedCalIds,
+        },
+      })
+    );
+  } catch {
+    // ignore environments without CustomEvent support
   }
 }
 
@@ -1136,6 +1152,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       const effectiveIds = Array.from(new Set([...baseIds, ...holidayCalIds]));
       if (isFirstHydration) {
         writePersistedCalendarState(accountKey, { selectedCalIds: effectiveIds });
+        emitCalendarSelectionSync(accountKey, effectiveIds);
         const nextSig = `${accountKey}|${timeMin}|${timeMax}|${[...effectiveIds].sort().join(',')}`;
         if (!haveSameIdSet(selectedCalIds, effectiveIds)) {
           lastHydratedFetchSigRef.current = nextSig;
@@ -1242,18 +1259,60 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     [events, holidayCalendarIdSet]
   );
 
+  useEffect(() => {
+    const applySyncedIds = (incomingIds: unknown) => {
+      if (!Array.isArray(incomingIds)) return;
+      const validIds =
+        calendars.length > 0
+          ? incomingIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && calendars.some((c) => c.id === id)
+            )
+          : incomingIds.filter((id): id is string => typeof id === 'string');
+      const nextIds = Array.from(new Set([...validIds, ...holidayCalendarIdSet]));
+      if (nextIds.length === 0) return;
+      setSelectedCalIds((prev) => (haveSameIdSet(prev, nextIds) ? prev : nextIds));
+    };
+
+    const handleCustomSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ storageKey?: string; selectedCalIds?: unknown }>).detail;
+      if (!detail) return;
+      if (detail.storageKey !== getCalendarStateStorageKey(activeAccountKeyRef.current)) return;
+      applySyncedIds(detail.selectedCalIds);
+    };
+
+    const handleStorageSync = (ev: StorageEvent) => {
+      if (ev.key !== getCalendarStateStorageKey(activeAccountKeyRef.current) || !ev.newValue) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(ev.newValue) as PersistedCalendarState;
+        applySyncedIds(parsed?.selectedCalIds);
+      } catch {
+        // ignore malformed storage entry
+      }
+    };
+
+    window.addEventListener(CALENDAR_SELECTION_SYNC_EVENT, handleCustomSync);
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener(CALENDAR_SELECTION_SYNC_EVENT, handleCustomSync);
+      window.removeEventListener('storage', handleStorageSync);
+    };
+  }, [calendars, holidayCalendarIdSet]);
+
   const toggleCalendar = (id: string) => {
     if (holidayCalendarIdSet.has(id)) return; // Holidays layer is always active
-    setSelectedCalIds((prev) => {
-      const toggled = prev.includes(id)
-        ? prev.length > 1
-          ? prev.filter((x) => x !== id)
-          : prev
-        : [...prev, id];
-      const next = Array.from(new Set([...toggled, ...holidayCalendarIdSet]));
-      writePersistedCalendarState(activeAccountKeyRef.current, { selectedCalIds: next });
-      return next;
-    });
+    const toggled = selectedCalIds.includes(id)
+      ? selectedCalIds.length > 1
+        ? selectedCalIds.filter((x) => x !== id)
+        : selectedCalIds
+      : [...selectedCalIds, id];
+    const next = Array.from(new Set([...toggled, ...holidayCalendarIdSet]));
+    if (haveSameIdSet(selectedCalIds, next)) return;
+    setSelectedCalIds(next);
+    writePersistedCalendarState(activeAccountKeyRef.current, { selectedCalIds: next });
+    emitCalendarSelectionSync(activeAccountKeyRef.current, next);
   };
 
   const navigateStep = (direction: -1 | 1) => {

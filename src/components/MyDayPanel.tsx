@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CalendarPlus,
   CheckCircle2,
   Circle,
   ExternalLink,
+  Filter,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Video,
@@ -20,6 +22,7 @@ import {
   listTasks,
   resolveEventAccentColor,
   updateTask,
+  WorkspaceCalendar,
   WorkspaceEvent,
   WorkspaceTask,
 } from '../lib/workspaceApis';
@@ -60,6 +63,73 @@ function formatEventTimeRange(ev: WorkspaceEvent): string {
   return `${startStr} – ${endStr}`;
 }
 
+const CALENDAR_STATE_STORAGE_PREFIX = 'zeno_cal_state_v1:';
+const CALENDAR_SELECTION_SYNC_EVENT = 'zeno:calendar-selection-changed';
+
+function getCalendarStateStorageKey(accountKey: string): string {
+  const safe = (accountKey || 'default').trim().toLowerCase() || 'default';
+  return `${CALENDAR_STATE_STORAGE_PREFIX}${encodeURIComponent(safe)}`;
+}
+
+function getCalendarAccountKey(calList: WorkspaceCalendar[]): string {
+  const primary = calList.find((c) => c.primary)?.id?.trim().toLowerCase();
+  if (primary) return primary;
+  return 'default';
+}
+
+function isHolidayCalendar(cal?: WorkspaceCalendar | null): boolean {
+  if (!cal) return false;
+  const id = (cal.id || '').toLowerCase();
+  const summary = (cal.summary || '').toLowerCase();
+  return (
+    id.includes('#holiday@') ||
+    id.includes('holiday@group.v.calendar.google.com') ||
+    /\bfestivit[aà]\b|\bholiday(?:s)?\b|\bgiorni festivi\b|\bfeste\b/i.test(summary)
+  );
+}
+
+function haveSameIdSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every((id) => setA.has(id));
+}
+
+function readPersistedSelectedCalIds(accountKey: string): string[] | null {
+  try {
+    const raw = localStorage.getItem(getCalendarStateStorageKey(accountKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { selectedCalIds?: unknown };
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.selectedCalIds)) {
+      return null;
+    }
+    return parsed.selectedCalIds.filter((id): id is string => typeof id === 'string');
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedSelectedCalIds(accountKey: string, selectedCalIds: string[]): void {
+  const storageKey = getCalendarStateStorageKey(accountKey);
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const existing = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const safeExisting = existing && typeof existing === 'object' ? existing : {};
+    localStorage.setItem(storageKey, JSON.stringify({ ...safeExisting, selectedCalIds }));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+  try {
+    window.dispatchEvent(
+      new CustomEvent(CALENDAR_SELECTION_SYNC_EVENT, {
+        detail: { storageKey, selectedCalIds },
+      })
+    );
+  } catch {
+    // ignore environments without CustomEvent support
+  }
+}
+
 export const MyDayPanel: React.FC<MyDayPanelProps> = ({
   token,
   isMobile = false,
@@ -71,7 +141,10 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
   onAuthExpired,
   onNotify,
 }) => {
-  const [events, setEvents] = useState<WorkspaceEvent[]>([]);
+  const [calendars, setCalendars] = useState<WorkspaceCalendar[]>([]);
+  const [selectedCalIds, setSelectedCalIds] = useState<string[]>([]);
+  const [eventsByCalId, setEventsByCalId] = useState<Record<string, WorkspaceEvent[]>>({});
+  const [showCalFilter, setShowCalFilter] = useState(false);
   const [tasks, setTasks] = useState<WorkspaceTask[]>([]);
   const [defaultTaskListId, setDefaultTaskListId] = useState<string>('@default');
   const [loading, setLoading] = useState(true);
@@ -83,18 +156,63 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
 
   const [dragTarget, setDragTarget] = useState<'calendar' | 'tasks' | null>(null);
 
+  const activeAccountKeyRef = useRef<string>('default');
+  const loadedCalIdsRef = useRef<Set<string>>(new Set());
+  const loadingCalIdsRef = useRef<Set<string>>(new Set());
+
+  const holidayCalendarIdSet = useMemo(
+    () => new Set(calendars.filter(isHolidayCalendar).map((c) => c.id)),
+    [calendars]
+  );
+
+  const fetchTodayEventsForCalendars = useCallback(
+    async (calList: WorkspaceCalendar[], targetIds: string[]) => {
+      if (targetIds.length === 0) return;
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      const end = new Date();
+      end.setHours(23, 59, 59, 999);
+      const timeMin = start.toISOString();
+      const timeMax = end.toISOString();
+
+      targetIds.forEach((id) => loadingCalIdsRef.current.add(id));
+      try {
+        const results = await Promise.all(
+          targetIds.map(async (id) => {
+            const cal = calList.find((c) => c.id === id);
+            const evs = await listEvents(
+              token,
+              id,
+              timeMin,
+              timeMax,
+              cal?.backgroundColor
+            ).catch(() => [] as WorkspaceEvent[]);
+            return [id, evs] as const;
+          })
+        );
+
+        setEventsByCalId((prev) => {
+          const next = { ...prev };
+          for (const [id, evs] of results) {
+            next[id] = evs;
+            loadedCalIdsRef.current.add(id);
+          }
+          return next;
+        });
+      } finally {
+        targetIds.forEach((id) => loadingCalIdsRef.current.delete(id));
+      }
+    },
+    [token]
+  );
+
   const loadMyDay = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       else setRefreshing(true);
 
       try {
-        const start = new Date();
-        start.setHours(0, 0, 0, 0);
-        const end = new Date();
-        end.setHours(23, 59, 59, 999);
-
-        const [calendars, taskLists] = await Promise.all([
+        const [rawCalendars, taskLists] = await Promise.all([
           listCalendars(token).catch(() => [
             {
               id: 'primary',
@@ -106,32 +224,43 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
           listTaskLists(token).catch(() => []),
         ]);
 
-        const sortedCals = [...calendars].sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
-        const calIds =
-          sortedCals.length > 0
-            ? sortedCals.slice(0, 4)
-            : [{ id: 'primary', summary: 'Principale', backgroundColor: '#0F6CBD' }];
+        const calList: WorkspaceCalendar[] =
+          rawCalendars.length > 0
+            ? rawCalendars
+            : [
+                {
+                  id: 'primary',
+                  summary: 'Principale',
+                  primary: true,
+                  backgroundColor: '#0F6CBD',
+                },
+              ];
+        setCalendars(calList);
 
-        const eventArrays = await Promise.all(
-          calIds.map((cal) =>
-            listEvents(
-              token,
-              cal.id,
-              start.toISOString(),
-              end.toISOString(),
-              cal.backgroundColor
-            ).catch(() => [] as WorkspaceEvent[])
-          )
-        );
+        const accountKey = getCalendarAccountKey(calList);
+        activeAccountKeyRef.current = accountKey;
 
-        const dedupedEvents = Array.from(
-          new Map(eventArrays.flat().map((ev) => [ev.id, ev])).values()
-        ).sort((a, b) => {
-          const ta = a.start?.dateTime ? new Date(a.start.dateTime).getTime() : 0;
-          const tb = b.start?.dateTime ? new Date(b.start.dateTime).getTime() : 0;
-          return ta - tb;
-        });
-        setEvents(dedupedEvents);
+        const holidayCalIds = calList.filter(isHolidayCalendar).map((c) => c.id);
+        const validCalIdSet = new Set(calList.map((c) => c.id));
+        const defaultOwnerIds = calList
+          .filter((c) => c.primary || c.accessRole === 'owner')
+          .map((c) => c.id);
+        const fallbackBaseIds =
+          defaultOwnerIds.length > 0 ? defaultOwnerIds : calList.slice(0, 1).map((c) => c.id);
+
+        const persistedIds = readPersistedSelectedCalIds(accountKey);
+        const savedValidIds = Array.isArray(persistedIds)
+          ? persistedIds.filter((id) => validCalIdSet.has(id))
+          : [];
+        const baseIds = savedValidIds.length > 0 ? savedValidIds : fallbackBaseIds;
+        const effectiveIds = Array.from(new Set([...baseIds, ...holidayCalIds]));
+
+        if (!Array.isArray(persistedIds) || savedValidIds.length === 0) {
+          writePersistedSelectedCalIds(accountKey, effectiveIds);
+        }
+        setSelectedCalIds((prev) => (haveSameIdSet(prev, effectiveIds) ? prev : effectiveIds));
+
+        await fetchTodayEventsForCalendars(calList, effectiveIds);
 
         const targetListId = taskLists[0]?.id || '@default';
         setDefaultTaskListId(targetListId);
@@ -148,12 +277,104 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
         setRefreshing(false);
       }
     },
-    [token, onAuthExpired, onNotify]
+    [token, fetchTodayEventsForCalendars, onAuthExpired, onNotify]
   );
 
   useEffect(() => {
     void loadMyDay(false);
   }, [loadMyDay]);
+
+  useEffect(() => {
+    const applySyncedIds = (incomingIds: unknown) => {
+      if (!Array.isArray(incomingIds)) return;
+      const validIds =
+        calendars.length > 0
+          ? incomingIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && calendars.some((c) => c.id === id)
+            )
+          : incomingIds.filter((id): id is string => typeof id === 'string');
+      const nextIds = Array.from(new Set([...validIds, ...holidayCalendarIdSet]));
+      if (nextIds.length === 0) return;
+      setSelectedCalIds((prev) => (haveSameIdSet(prev, nextIds) ? prev : nextIds));
+    };
+
+    const handleCustomSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ storageKey?: string; selectedCalIds?: unknown }>).detail;
+      if (!detail) return;
+      if (detail.storageKey !== getCalendarStateStorageKey(activeAccountKeyRef.current)) return;
+      applySyncedIds(detail.selectedCalIds);
+    };
+
+    const handleStorageSync = (ev: StorageEvent) => {
+      if (ev.key !== getCalendarStateStorageKey(activeAccountKeyRef.current) || !ev.newValue) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(ev.newValue) as { selectedCalIds?: unknown };
+        applySyncedIds(parsed?.selectedCalIds);
+      } catch {
+        // ignore malformed storage entry
+      }
+    };
+
+    window.addEventListener(CALENDAR_SELECTION_SYNC_EVENT, handleCustomSync);
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener(CALENDAR_SELECTION_SYNC_EVENT, handleCustomSync);
+      window.removeEventListener('storage', handleStorageSync);
+    };
+  }, [calendars, holidayCalendarIdSet]);
+
+  useEffect(() => {
+    if (calendars.length === 0 || selectedCalIds.length === 0) return;
+    const missingIds = selectedCalIds.filter(
+      (id) => !loadedCalIdsRef.current.has(id) && !loadingCalIdsRef.current.has(id)
+    );
+    if (missingIds.length === 0) return;
+    void fetchTodayEventsForCalendars(calendars, missingIds);
+  }, [calendars, selectedCalIds, fetchTodayEventsForCalendars]);
+
+  const toggleCalendar = (id: string) => {
+    if (holidayCalendarIdSet.has(id)) return;
+    const toggled = selectedCalIds.includes(id)
+      ? selectedCalIds.length > 1
+        ? selectedCalIds.filter((x) => x !== id)
+        : selectedCalIds
+      : [...selectedCalIds, id];
+    const next = Array.from(new Set([...toggled, ...holidayCalendarIdSet]));
+    if (haveSameIdSet(selectedCalIds, next)) return;
+    setSelectedCalIds(next);
+    writePersistedSelectedCalIds(activeAccountKeyRef.current, next);
+  };
+
+  const events = useMemo(() => {
+    const enabledSet = new Set(selectedCalIds);
+    const combined: WorkspaceEvent[] = [];
+    for (const calId of enabledSet) {
+      const list = eventsByCalId[calId];
+      if (list && list.length > 0) combined.push(...list);
+    }
+    return Array.from(
+      new Map(combined.map((ev) => [`${ev.calendarId || 'primary'}:${ev.id}`, ev])).values()
+    ).sort((a, b) => {
+      const ta = a.start?.dateTime ? new Date(a.start.dateTime).getTime() : 0;
+      const tb = b.start?.dateTime ? new Date(b.start.dateTime).getTime() : 0;
+      return ta - tb;
+    });
+  }, [eventsByCalId, selectedCalIds]);
+
+  const sortedCalendars = useMemo(() => {
+    return [...calendars].sort((a, b) => {
+      if (a.primary && !b.primary) return -1;
+      if (!a.primary && b.primary) return 1;
+      const aHol = isHolidayCalendar(a);
+      const bHol = isHolidayCalendar(b);
+      if (aHol && !bHol) return 1;
+      if (!aHol && bHol) return -1;
+      return (a.summary || '').localeCompare(b.summary || '', 'it');
+    });
+  }, [calendars]);
 
   const todayKey = useMemo(() => getTodayDateKey(), []);
 
@@ -344,16 +565,72 @@ export const MyDayPanel: React.FC<MyDayPanelProps> = ({
                 </span>
                 <ExternalLink className="h-2.5 w-2.5 opacity-60" />
               </button>
-              <button
-                type="button"
-                onClick={() => onScheduleFromEmail('', '', '')}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-sky-950/40"
-                title="Nuovo evento / riunione Meet"
-              >
-                <CalendarPlus className="h-3 w-3" />
-                Nuovo
-              </button>
+              <div className="flex items-center gap-1">
+                {sortedCalendars.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCalFilter((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                      showCalFilter
+                        ? 'bg-sky-50 text-[#0F6CBD] dark:bg-sky-950/50 dark:text-[#479EF5]'
+                        : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                    }`}
+                    title="Filtra calendari visibili (sincronizzato con Calendar)"
+                    aria-expanded={showCalFilter}
+                  >
+                    <Filter className="h-3 w-3" />
+                    <span className="font-mono text-[10px] tabular-nums">
+                      {selectedCalIds.length}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onScheduleFromEmail('', '', '')}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5] dark:hover:bg-sky-950/40"
+                  title="Nuovo evento / riunione Meet"
+                >
+                  <CalendarPlus className="h-3 w-3" />
+                  Nuovo
+                </button>
+              </div>
             </div>
+
+            {showCalFilter && sortedCalendars.length > 0 && (
+              <div className="mb-2.5 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/80 p-2 dark:border-slate-800 dark:bg-slate-950/60">
+                {sortedCalendars.map((cal) => {
+                  const isHol = isHolidayCalendar(cal);
+                  const checked = isHol || selectedCalIds.includes(cal.id);
+                  const dotColor = isHol ? '#64748B' : cal.backgroundColor || '#0F6CBD';
+                  return (
+                    <label
+                      key={cal.id}
+                      className={`flex items-center gap-2 rounded px-1.5 py-1 text-[11px] ${
+                        isHol
+                          ? 'cursor-default text-slate-500 dark:text-slate-400'
+                          : 'cursor-pointer text-slate-700 hover:bg-white dark:text-slate-200 dark:hover:bg-slate-900'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={isHol}
+                        onChange={() => toggleCalendar(cal.id)}
+                        className="h-3 w-3 rounded border-slate-300 text-[#0F6CBD] focus:ring-[#0F6CBD] disabled:opacity-60"
+                      />
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                      <span className="min-w-0 flex-1 truncate">{cal.summary || cal.id}</span>
+                      {isHol && (
+                        <Lock className="h-2.5 w-2.5 shrink-0 opacity-60" aria-label="Sempre attivo" />
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
 
             {dragTarget === 'calendar' && (
               <div className="mb-2 rounded-lg border border-dashed border-[#0F6CBD] bg-white/90 px-2.5 py-2 text-center text-[11px] font-semibold text-[#0F6CBD] dark:border-[#479EF5] dark:bg-slate-900 dark:text-[#479EF5]">
