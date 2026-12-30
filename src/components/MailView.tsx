@@ -21,14 +21,20 @@ import {
   Copy,
   Database,
   Download,
+  DraftingCompass,
   ExternalLink,
   Eye,
   EyeOff,
+  File as FileIcon,
+  FileArchive,
+  FileCode,
   FileDown,
   FileEdit,
+  FileImage,
   FileSpreadsheet,
   FileStack,
   FileText,
+  FileType,
   Filter,
   Folder,
   FolderInput,
@@ -41,7 +47,6 @@ import {
   HardDriveUpload,
   History,
   Hourglass,
-  Image as ImageIcon,
   Inbox,
   Info,
   Keyboard,
@@ -82,6 +87,7 @@ import {
   Sparkles,
   Star,
   StickyNote,
+  Table as TableIcon,
   Tag,
   Trash2,
   Upload,
@@ -511,8 +517,11 @@ type RowAttachmentBadgeKind =
   | 'pdf'
   | 'doc'
   | 'sheet'
+  | 'csv'
   | 'slide'
   | 'cad'
+  | 'png'
+  | 'jpg'
   | 'image'
   | 'archive'
   | 'email'
@@ -550,31 +559,40 @@ function classifyRowAttachmentKind(
       kind: 'pdf',
       label: 'PDF',
       badgeClass:
-        'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/80 dark:bg-rose-950/60 dark:text-rose-300',
+        'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800/80 dark:bg-rose-950/60 dark:text-rose-300',
     };
   }
   if (
     ['doc', 'docx', 'odt', 'rtf'].includes(ext) ||
     lowerMime.includes('wordprocessing') ||
-    lowerMime === 'application/msword'
+    lowerMime === 'application/msword' ||
+    lowerMime === 'application/rtf'
   ) {
     return {
       kind: 'doc',
-      label: ext === 'doc' ? 'DOC' : 'DOCX',
+      label: ext && ['doc', 'docx', 'odt', 'rtf'].includes(ext) ? ext.toUpperCase() : 'DOCX',
       badgeClass:
-        'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-blue-300',
+        'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-blue-300',
+    };
+  }
+  if (ext === 'csv' || lowerMime === 'text/csv' || lowerMime === 'application/csv') {
+    return {
+      kind: 'csv',
+      label: 'CSV',
+      badgeClass:
+        'border-teal-300 bg-teal-50 text-teal-800 dark:border-teal-800/80 dark:bg-teal-950/60 dark:text-teal-300',
     };
   }
   if (
-    ['xls', 'xlsx', 'csv', 'ods'].includes(ext) ||
+    ['xls', 'xlsx', 'ods'].includes(ext) ||
     lowerMime.includes('spreadsheet') ||
     lowerMime.includes('ms-excel')
   ) {
     return {
       kind: 'sheet',
-      label: ext ? ext.toUpperCase() : 'XLSX',
+      label: ext && ['xls', 'xlsx', 'ods'].includes(ext) ? ext.toUpperCase() : 'XLSX',
       badgeClass:
-        'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300',
+        'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300',
     };
   }
   if (
@@ -584,9 +602,9 @@ function classifyRowAttachmentKind(
   ) {
     return {
       kind: 'slide',
-      label: ext === 'ppt' ? 'PPT' : 'PPTX',
+      label: ext && ['ppt', 'pptx', 'odp'].includes(ext) ? ext.toUpperCase() : 'PPTX',
       badgeClass:
-        'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300',
+        'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300',
     };
   }
   if (
@@ -597,20 +615,42 @@ function classifyRowAttachmentKind(
   ) {
     return {
       kind: 'cad',
-      label: (ext || 'CAD').toUpperCase(),
+      label: (ext || 'CAD').toUpperCase().slice(0, 4),
       badgeClass:
-        'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-300',
+        'border-violet-300 bg-violet-50 text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-300',
+    };
+  }
+  if (ext === 'png' || lowerMime === 'image/png') {
+    return {
+      kind: 'png',
+      label: 'PNG',
+      badgeClass:
+        'border-cyan-300 bg-cyan-50 text-cyan-800 dark:border-cyan-800/80 dark:bg-cyan-950/60 dark:text-cyan-300',
+    };
+  }
+  if (ext === 'jpg' || ext === 'jpeg' || lowerMime === 'image/jpeg' || lowerMime === 'image/jpg') {
+    return {
+      kind: 'jpg',
+      label: 'JPG',
+      badgeClass:
+        'border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-800/80 dark:bg-sky-950/60 dark:text-sky-300',
     };
   }
   if (
-    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'tif', 'tiff', 'heic'].includes(ext) ||
+    ['gif', 'webp', 'bmp', 'svg', 'tif', 'tiff', 'heic'].includes(ext) ||
     lowerMime.startsWith('image/')
   ) {
+    const imgLabel =
+      ext && ['gif', 'webp', 'bmp', 'svg', 'tif', 'tiff', 'heic'].includes(ext)
+        ? ext === 'tiff'
+          ? 'TIF'
+          : ext.toUpperCase()
+        : 'IMG';
     return {
       kind: 'image',
-      label: 'IMG',
+      label: imgLabel,
       badgeClass:
-        'border-cyan-200 bg-cyan-50 text-cyan-700 dark:border-cyan-800/80 dark:bg-cyan-950/60 dark:text-cyan-300',
+        'border-fuchsia-300 bg-fuchsia-50 text-fuchsia-800 dark:border-fuchsia-800/80 dark:bg-fuchsia-950/60 dark:text-fuchsia-300',
     };
   }
   if (
@@ -622,9 +662,9 @@ function classifyRowAttachmentKind(
   ) {
     return {
       kind: 'archive',
-      label: (ext || 'ZIP').toUpperCase(),
+      label: (ext || 'ZIP').toUpperCase().slice(0, 4),
       badgeClass:
-        'border-orange-200 bg-orange-50 text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300',
+        'border-orange-300 bg-orange-50 text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300',
     };
   }
   if (
@@ -634,9 +674,9 @@ function classifyRowAttachmentKind(
   ) {
     return {
       kind: 'email',
-      label: (ext || 'EML').toUpperCase(),
+      label: (ext || 'EML').toUpperCase().slice(0, 4),
       badgeClass:
-        'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-800/80 dark:bg-indigo-950/60 dark:text-indigo-300',
+        'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-800/80 dark:bg-indigo-950/60 dark:text-indigo-300',
     };
   }
   if (['txt', 'md', 'json', 'xml', 'log'].includes(ext) || lowerMime.startsWith('text/')) {
@@ -644,37 +684,43 @@ function classifyRowAttachmentKind(
       kind: 'text',
       label: (ext || 'TXT').toUpperCase().slice(0, 4),
       badgeClass:
-        'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+        'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200',
     };
   }
   return {
     kind: 'file',
     label: ext ? ext.toUpperCase().slice(0, 4) : 'FILE',
     badgeClass:
-      'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200',
   };
 }
 
 function renderRowAttachmentIcon(kind: RowAttachmentBadgeKind) {
   switch (kind) {
+    case 'pdf':
+      return <FileText className="h-2.5 w-2.5 shrink-0" />;
+    case 'doc':
+      return <FileType className="h-2.5 w-2.5 shrink-0" />;
     case 'sheet':
       return <FileSpreadsheet className="h-2.5 w-2.5 shrink-0" />;
+    case 'csv':
+      return <TableIcon className="h-2.5 w-2.5 shrink-0" />;
     case 'slide':
       return <Presentation className="h-2.5 w-2.5 shrink-0" />;
     case 'cad':
-      return <Wrench className="h-2.5 w-2.5 shrink-0" />;
+      return <DraftingCompass className="h-2.5 w-2.5 shrink-0" />;
+    case 'png':
+    case 'jpg':
     case 'image':
-      return <ImageIcon className="h-2.5 w-2.5 shrink-0" />;
+      return <FileImage className="h-2.5 w-2.5 shrink-0" />;
     case 'archive':
-      return <Archive className="h-2.5 w-2.5 shrink-0" />;
+      return <FileArchive className="h-2.5 w-2.5 shrink-0" />;
     case 'email':
       return <Mail className="h-2.5 w-2.5 shrink-0" />;
-    case 'pdf':
-    case 'doc':
     case 'text':
-      return <FileText className="h-2.5 w-2.5 shrink-0" />;
+      return <FileCode className="h-2.5 w-2.5 shrink-0" />;
     default:
-      return <Paperclip className="h-2.5 w-2.5 shrink-0" />;
+      return <FileIcon className="h-2.5 w-2.5 shrink-0" />;
   }
 }
 
@@ -13715,7 +13761,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                   ))}
                                   {(rowAttMeta.chips.length > 0 || rowHasAnyAttachments) && (
                                     <div
-                                      className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1"
+                                      className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1"
                                       title={
                                         rowAttMeta.filenames.length > 0
                                           ? rowAttMeta.filenames.join('\n')
@@ -13728,7 +13774,7 @@ export const MailView: React.FC<MailViewProps> = ({
                                             <span
                                               key={`${chip.kind}:${chip.label}`}
                                               className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight tracking-tight ${chip.badgeClass}`}
-                                              title={chip.titles.join(', ')}
+                                              title={`${chip.label} · ${chip.titles.join(', ')}`}
                                             >
                                               {renderRowAttachmentIcon(chip.kind)}
                                               <span>{chip.label}</span>
@@ -13739,8 +13785,8 @@ export const MailView: React.FC<MailViewProps> = ({
                                           ))}
                                           {rowAttMeta.hiddenCount > 0 && (
                                             <span
-                                              className="inline-flex items-center rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                                              title={rowAttMeta.filenames.join('\n')}
+                                              className="inline-flex items-center rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                                              title={`Altri ${rowAttMeta.hiddenCount} allegat${rowAttMeta.hiddenCount === 1 ? 'o' : 'i'}\n${rowAttMeta.filenames.join('\n')}`}
                                             >
                                               +{rowAttMeta.hiddenCount}
                                             </span>
@@ -13748,7 +13794,12 @@ export const MailView: React.FC<MailViewProps> = ({
                                         </>
                                       ) : (
                                         <span
-                                          className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                          className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-slate-100 px-1 py-0.25 font-mono text-[9.5px] font-bold leading-tight text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                                          aria-label={
+                                            rowAttMeta.totalFiles > 0
+                                              ? `${rowAttMeta.totalFiles} allegat${rowAttMeta.totalFiles === 1 ? 'o' : 'i'}`
+                                              : 'Contiene allegati'
+                                          }
                                           title={
                                             rowAttMeta.totalFiles > 0
                                               ? `${rowAttMeta.totalFiles} allegat${rowAttMeta.totalFiles === 1 ? 'o' : 'i'}`
@@ -13756,11 +13807,11 @@ export const MailView: React.FC<MailViewProps> = ({
                                           }
                                         >
                                           <Paperclip className="h-2.5 w-2.5 shrink-0" />
-                                          <span>
-                                            {rowAttMeta.totalFiles > 0
-                                              ? rowAttMeta.totalFiles
-                                              : 'Allegati'}
-                                          </span>
+                                          {rowAttMeta.totalFiles > 0 && (
+                                            <span className="tabular-nums">
+                                              {rowAttMeta.totalFiles}
+                                            </span>
+                                          )}
                                         </span>
                                       )}
                                     </div>
