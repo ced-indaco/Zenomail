@@ -29,8 +29,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { type EmailAttachment, type ParsedMessage, type ThreadSummary } from '../lib/gmailApi';
-import { getCachedThread } from '../lib/mailCache';
+import {
+  getThread,
+  type EmailAttachment,
+  type ParsedMessage,
+  type ThreadSummary,
+} from '../lib/gmailApi';
+import { getCachedThread, setCachedThread } from '../lib/mailCache';
+import { getAccessToken } from '../lib/workspaceAuth';
 import {
   caseMatchesThreadId,
   subscribeProjectItems,
@@ -68,6 +74,8 @@ import { UserAvatar } from './UserAvatar';
 import {
   computeEmailMessageTickState,
   computeThreadRowTickState,
+  isDsnBounceSender,
+  isReadReceiptMessageSummary,
   MessageStatusTicks,
   type MessageTickResult,
 } from './MessageStatusTicks';
@@ -259,6 +267,155 @@ function countThreadAttachments(th?: ThreadSummary | null): number {
   }
   total += Array.isArray(th.lastMessage?.attachments) ? th.lastMessage.attachments.length : 0;
   return total;
+}
+
+const PEOPLE_HYDRATED_ATT_ATTEMPTS = new Set<string>();
+
+function threadHasRichAttachments(th?: ThreadSummary | null): boolean {
+  if (!th) return false;
+  if (countThreadAttachments(th) > 0) return true;
+  if (Array.isArray(th.messages) && th.messages.length > 0) return true;
+  return false;
+}
+
+/**
+ * Fallback read-only scan across both `threads` and `folders` stores in `zeno_mail_cache_v2`
+ * matching by normalized threadId, messageId, or message.threadId (zero network calls).
+ */
+async function findThreadInLocalMailCache(
+  accountKey: string,
+  targetId: string
+): Promise<ThreadSummary | null> {
+  if (typeof indexedDB === 'undefined' || !targetId) return null;
+  const normTarget = normalizePeopleThreadId(targetId);
+  if (!normTarget) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('zeno_mail_cache_v2', 1);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        const finish = (result: ThreadSummary | null) => {
+          try {
+            db.close();
+          } catch {
+            // ignore close errors
+          }
+          resolve(result);
+        };
+
+        const storeNames = Array.from(db.objectStoreNames).filter(
+          (name) => name === 'threads' || name === 'folders'
+        );
+        if (storeNames.length === 0) {
+          finish(null);
+          return;
+        }
+
+        const matchesThread = (th?: ThreadSummary | null): boolean => {
+          if (!th) return false;
+          if (normalizePeopleThreadId(th.id) === normTarget) return true;
+          if (normalizePeopleThreadId(th.lastMessage?.id) === normTarget) return true;
+          if (normalizePeopleThreadId(th.lastMessage?.threadId) === normTarget) return true;
+          if (
+            Array.isArray(th.messages) &&
+            th.messages.some(
+              (m) =>
+                normalizePeopleThreadId(m?.id) === normTarget ||
+                normalizePeopleThreadId(m?.threadId) === normTarget
+            )
+          ) {
+            return true;
+          }
+          return false;
+        };
+
+        const scoreThread = (th?: ThreadSummary | null): number => {
+          if (!th) return -1;
+          return (
+            (th.messages?.length || 0) * 100 +
+            countThreadAttachments(th) * 10 +
+            (th.hasAttachments ? 1 : 0)
+          );
+        };
+
+        let best: ThreadSummary | null = null;
+        let bestScore = -1;
+        const consider = (th?: ThreadSummary | null) => {
+          if (!th || !matchesThread(th)) return;
+          const sc = scoreThread(th);
+          if (sc > bestScore) {
+            best = th;
+            bestScore = sc;
+          }
+        };
+
+        const tx = db.transaction(storeNames, 'readonly');
+        tx.onerror = () => finish(best);
+        tx.onabort = () => finish(best);
+
+        let pending = storeNames.length;
+        const doneOne = () => {
+          pending -= 1;
+          if (pending <= 0) finish(best);
+        };
+
+        if (storeNames.includes('threads')) {
+          const getAllReq = tx.objectStore('threads').getAll();
+          getAllReq.onerror = doneOne;
+          getAllReq.onsuccess = () => {
+            const entries = (getAllReq.result || []) as Array<{
+              userEmail?: string;
+              thread?: ThreadSummary;
+            }>;
+            for (const entry of entries) {
+              const entryEmail = (entry?.userEmail || '').trim().toLowerCase();
+              if (
+                accountKey &&
+                entryEmail &&
+                entryEmail !== accountKey &&
+                entryEmail !== 'default'
+              ) {
+                continue;
+              }
+              consider(entry?.thread);
+            }
+            doneOne();
+          };
+        }
+
+        if (storeNames.includes('folders')) {
+          const getAllReq = tx.objectStore('folders').getAll();
+          getAllReq.onerror = doneOne;
+          getAllReq.onsuccess = () => {
+            const entries = (getAllReq.result || []) as Array<{
+              userEmail?: string;
+              threads?: ThreadSummary[];
+            }>;
+            for (const entry of entries) {
+              const entryEmail = (entry?.userEmail || '').trim().toLowerCase();
+              if (
+                accountKey &&
+                entryEmail &&
+                entryEmail !== accountKey &&
+                entryEmail !== 'default'
+              ) {
+                continue;
+              }
+              if (Array.isArray(entry?.threads)) {
+                for (const th of entry.threads) consider(th);
+              }
+            }
+            doneOne();
+          };
+        }
+      };
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 function isAttachmentInlineReferenced(att: EmailAttachment, htmlBody?: string): boolean {
@@ -778,7 +935,28 @@ function extractResilientContextInsights(params: {
   };
 }
 
-const READ_TICK_CLASS = 'text-[#0284C7]! dark:text-[#38BDF8]!';
+const READ_TICK_CLASS = 'text-[#0284C7]! dark:text-[#38BDF8]! [&>svg]:stroke-current';
+
+function hasRecipientReplyInMessageToList(
+  th: ThreadSummary | undefined | null,
+  selfEmail: string
+): boolean {
+  const toList = th?.messageToList;
+  if (!Array.isArray(toList) || toList.length <= 1) return false;
+  const selfNorm = (selfEmail || '').trim().toLowerCase();
+  if (!selfNorm) return false;
+  let seenOutbound = false;
+  for (const entry of toList) {
+    const entryEmail = (entry?.fromEmail || '').trim().toLowerCase();
+    if (!entryEmail) continue;
+    if (entryEmail === selfNorm) {
+      seenOutbound = true;
+    } else if (seenOutbound && !isDsnBounceSender(entryEmail)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function resolvePeopleOutboundTick(params: {
   timelineMsg: PeopleTimelineMessage;
@@ -790,7 +968,8 @@ function resolvePeopleOutboundTick(params: {
   const { timelineMsg, group, cachedThreadsById, userEmail, followUps } = params;
   if (!timelineMsg.isOutgoing) return null;
 
-  const threadId = timelineMsg.threadId;
+  const rawThreadId = timelineMsg.threadId;
+  const normThreadId = normalizePeopleThreadId(rawThreadId);
   const selfNorm = (userEmail || '').trim().toLowerCase();
 
   // Merge available local messages for this thread (timeline + sourceThreads + passive IndexedDB cache)
@@ -832,12 +1011,18 @@ function resolvePeopleOutboundTick(params: {
   };
 
   for (const item of group.messages) {
-    if (item.threadId === threadId) {
+    if (normalizePeopleThreadId(item.threadId) === normThreadId) {
       upsertMsg(item.message, item.timestampMs);
     }
   }
-  const sourceThread = group.sourceThreads.find((t) => t.id === threadId);
-  const cachedThread = cachedThreadsById[threadId];
+  const sourceThread = group.sourceThreads.find(
+    (t) =>
+      normalizePeopleThreadId(t.id) === normThreadId ||
+      normalizePeopleThreadId(t.lastMessage?.threadId) === normThreadId
+  );
+  const cachedThread =
+    findCachedThreadForId(cachedThreadsById, normThreadId) ||
+    findCachedThreadForId(cachedThreadsById, sourceThread?.id);
   for (const th of [sourceThread, cachedThread]) {
     if (!th) continue;
     if (Array.isArray(th.messages)) {
@@ -866,14 +1051,21 @@ function resolvePeopleOutboundTick(params: {
     !latestOutbound || latestOutbound.id === targetMsg.id;
 
   const followUp =
-    followUps.find((f) => f.threadId === threadId && f.status === 'replied') ||
-    followUps.find((f) => f.threadId === threadId) ||
+    followUps.find(
+      (f) =>
+        normalizePeopleThreadId(f.threadId) === normThreadId && f.status === 'replied'
+    ) ||
+    followUps.find((f) => normalizePeopleThreadId(f.threadId) === normThreadId) ||
     null;
   const lifecycle =
     group.linkedLifecycles.find(
-      (lc) => caseMatchesThreadId(lc, threadId) && lc.replyStatus === 'replied'
+      (lc) =>
+        (caseMatchesThreadId(lc, normThreadId) || caseMatchesThreadId(lc, rawThreadId)) &&
+        lc.replyStatus === 'replied'
     ) ||
-    group.linkedLifecycles.find((lc) => caseMatchesThreadId(lc, threadId)) ||
+    group.linkedLifecycles.find(
+      (lc) => caseMatchesThreadId(lc, normThreadId) || caseMatchesThreadId(lc, rawThreadId)
+    ) ||
     null;
 
   const primaryTick = computeEmailMessageTickState({
@@ -889,7 +1081,7 @@ function resolvePeopleOutboundTick(params: {
     return primaryTick;
   }
 
-  // Also check thread-level local summary signals (e.g., messageToList order) for the latest sent message
+  // Additional local thread-level read confirmations (consistent with MailView / MessageStatusTicks)
   if (isLatestOutboundInThread) {
     for (const th of [cachedThread, sourceThread]) {
       if (!th) continue;
@@ -903,6 +1095,38 @@ function resolvePeopleOutboundTick(params: {
       if (rowTick && (rowTick.state === 'read' || rowTick.state === 'failed')) {
         return rowTick;
       }
+      // Also check messageToList directly even when `messages` has partial hydrated items
+      if (hasRecipientReplyInMessageToList(th, userEmail)) {
+        return {
+          state: 'read',
+          tooltip: 'Consegnata e letta dal destinatario (risposta rilevata nel thread)',
+        };
+      }
+      if (
+        isReadReceiptMessageSummary(
+          th.lastMessage?.subject || '',
+          th.snippet || th.lastMessage?.snippet || ''
+        )
+      ) {
+        return {
+          state: 'read',
+          tooltip: 'Conferma di lettura rilevata nel thread',
+        };
+      }
+    }
+
+    // Check if any message in the same thread carries a read receipt (MDN)
+    if (
+      threadMessages.some(
+        (m) =>
+          m.id !== targetMsg.id &&
+          isReadReceiptMessageSummary(m.subject || '', m.snippet || '')
+      )
+    ) {
+      return {
+        state: 'read',
+        tooltip: 'Conferma di lettura (MDN) rilevata nel thread',
+      };
     }
   }
 
@@ -1545,28 +1769,17 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     [selectedGroup]
   );
 
-  // Passive read-only IndexedDB lookup for full cached messages/attachments of the selected conversation (zero network calls)
+  // Read-only IndexedDB lookup (threads + folders stores) followed by targeted single-thread
+  // on-demand hydration ONLY for unresolved `hasAttachments: true` threads of the active conversation.
   useEffect(() => {
     if (!selectedGroup) return;
     const allIds = collectGroupThreadIds(selectedGroup);
     if (allIds.length === 0) return;
     const accountKey = (userEmail || 'default').trim().toLowerCase();
     let active = true;
-    const missingIds = allIds.filter((tid) => !findCachedThreadForId(cachedThreadsById, tid));
-    if (missingIds.length === 0) return;
 
-    void Promise.all(
-      missingIds.map(async (tid) => {
-        let cached = await getCachedThread(accountKey, tid).catch(() => null);
-        if (!cached && accountKey !== 'default') {
-          cached = await getCachedThread('default', tid).catch(() => null);
-        }
-        return [tid, cached] as const;
-      })
-    ).then((entries) => {
-      if (!active) return;
-      const found = entries.filter((e): e is readonly [string, ThreadSummary] => Boolean(e[1]));
-      if (found.length === 0) return;
+    const mergeFoundThreads = (entries: Array<readonly [string, ThreadSummary]>) => {
+      if (!active || entries.length === 0) return;
       setCachedThreadsById((prev) => {
         const next = { ...prev };
         let changed = false;
@@ -1587,16 +1800,118 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             changed = true;
           }
         };
-        for (const [tid, thread] of found) {
+        for (const [tid, thread] of entries) {
           mergeKey(tid, thread);
           if (thread.id && thread.id !== tid) mergeKey(thread.id, thread);
         }
         return changed ? next : prev;
       });
-    });
+    };
+
+    const runHydration = async () => {
+      const idsToCheck = allIds.filter((tid) => {
+        const existing = findCachedThreadForId(cachedThreadsById, tid);
+        return !existing || !threadHasRichAttachments(existing);
+      });
+      if (idsToCheck.length === 0) return;
+
+      const localEntries = await Promise.all(
+        idsToCheck.map(async (tid) => {
+          let cached = await getCachedThread(accountKey, tid).catch(() => null);
+          if (!cached && accountKey !== 'default') {
+            cached = await getCachedThread('default', tid).catch(() => null);
+          }
+          if (!cached || !threadHasRichAttachments(cached)) {
+            const scanned = await findThreadInLocalMailCache(accountKey, tid).catch(() => null);
+            if (
+              scanned &&
+              (!cached ||
+                (scanned.messages?.length || 0) > (cached.messages?.length || 0) ||
+                countThreadAttachments(scanned) > countThreadAttachments(cached))
+            ) {
+              cached = scanned;
+            }
+          }
+          return [tid, cached] as const;
+        })
+      );
+      if (!active) return;
+
+      const foundLocal = localEntries.filter(
+        (e): e is readonly [string, ThreadSummary] => Boolean(e[1])
+      );
+      mergeFoundThreads(foundLocal);
+
+      const localById = new Map<string, ThreadSummary>(foundLocal);
+      const sourceById = new Map<string, ThreadSummary>();
+      for (const st of selectedGroup.sourceThreads) {
+        const normSt = normalizePeopleThreadId(st.id);
+        if (normSt) sourceById.set(normSt, st);
+      }
+
+      // Targeted on-demand fetch ONLY for threads of THIS selected conversation that flag
+      // `hasAttachments: true` yet still lack hydrated `messages`/attachment metadata locally (max 4).
+      const unresolvedAttIds = allIds
+        .filter((tid) => {
+          const st = sourceById.get(tid);
+          const local = localById.get(tid) || findCachedThreadForId(cachedThreadsById, tid);
+          const flagsAttachments = Boolean(st?.hasAttachments) || Boolean(local?.hasAttachments);
+          if (!flagsAttachments) return false;
+          const hasDetails =
+            countThreadAttachments(st) > 0 ||
+            countThreadAttachments(local) > 0 ||
+            (local?.messages?.length || 0) > 0 ||
+            (st?.messages?.length || 0) > 0;
+          if (hasDetails) return false;
+          const attemptKey = `${accountKey}::${tid}`;
+          return !PEOPLE_HYDRATED_ATT_ATTEMPTS.has(attemptKey);
+        })
+        .slice(0, 4);
+
+      if (unresolvedAttIds.length === 0) return;
+
+      const token = await getAccessToken().catch(() => null);
+      if (!active || !token) return;
+
+      for (const tid of unresolvedAttIds) {
+        PEOPLE_HYDRATED_ATT_ATTEMPTS.add(`${accountKey}::${tid}`);
+      }
+
+      const fetchedEntries = await Promise.all(
+        unresolvedAttIds.map(async (tid) => {
+          try {
+            const full = await getThread(token, tid);
+            if (full && Array.isArray(full.messages) && full.messages.length > 0) {
+              void setCachedThread(accountKey, full).catch(() => {});
+              return [tid, full] as const;
+            }
+          } catch {
+            // Silent single-thread hydration failure: keep safe unresolved fallback message
+          }
+          return [tid, null] as const;
+        })
+      );
+      if (!active) return;
+
+      const validFetched = fetchedEntries.filter(
+        (e): e is readonly [string, ThreadSummary] => Boolean(e[1])
+      );
+      mergeFoundThreads(validFetched);
+    };
+
+    void runHydration();
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void runHydration();
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
       active = false;
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [selectedThreadIdsKey, selectedGroup, userEmail, cachedThreadsById]);
 
