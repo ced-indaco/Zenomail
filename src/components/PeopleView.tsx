@@ -204,30 +204,99 @@ function formatPeopleBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function normalizePeopleThreadId(rawId?: string | null): string {
+  const trimmed = (rawId || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('thread:')) return trimmed.slice('thread:'.length).trim();
+  if (trimmed.startsWith('msg:')) return trimmed.slice('msg:'.length).trim();
+  return trimmed;
+}
+
+function findCachedThreadForId(
+  cachedThreadsById: Record<string, ThreadSummary>,
+  rawId?: string | null
+): ThreadSummary | undefined {
+  const trimmed = (rawId || '').trim();
+  if (!trimmed) return undefined;
+  const norm = normalizePeopleThreadId(trimmed);
+  return (
+    cachedThreadsById[norm] ||
+    cachedThreadsById[trimmed] ||
+    cachedThreadsById[`thread:${norm}`] ||
+    cachedThreadsById[`msg:${norm}`]
+  );
+}
+
+function collectGroupThreadIds(group: PeopleConversationGroup | null): string[] {
+  if (!group) return [];
+  const seen = new Set<string>();
+  const add = (raw?: string | null) => {
+    const norm = normalizePeopleThreadId(raw);
+    if (norm) seen.add(norm);
+  };
+  for (const tid of group.threadIds || []) add(tid);
+  for (const st of group.sourceThreads || []) {
+    add(st.id);
+    add(st.lastMessage?.threadId);
+    if (Array.isArray(st.messages)) {
+      for (const m of st.messages) add(m?.threadId);
+    }
+  }
+  for (const tm of group.messages || []) {
+    add(tm.threadId);
+    add(tm.message?.threadId);
+  }
+  return Array.from(seen);
+}
+
+function countThreadAttachments(th?: ThreadSummary | null): number {
+  if (!th) return 0;
+  let total = 0;
+  if (Array.isArray(th.messages)) {
+    for (const m of th.messages) {
+      total += Array.isArray(m?.attachments) ? m.attachments.length : 0;
+    }
+  }
+  total += Array.isArray(th.lastMessage?.attachments) ? th.lastMessage.attachments.length : 0;
+  return total;
+}
+
 function isAttachmentInlineReferenced(att: EmailAttachment, htmlBody?: string): boolean {
   if (!htmlBody) return false;
+  const mime = (att.mimeType || '').toLowerCase();
+  const isImage = mime.startsWith('image/');
   const htmlLower = htmlBody.toLowerCase();
   const cid = (att.contentId || '').replace(/^<|>$/g, '').trim().toLowerCase();
-  if (cid && htmlLower.includes(`cid:${cid}`)) return true;
-  const loc = (att.contentLocation || '').trim().toLowerCase();
-  if (loc && htmlLower.includes(loc)) return true;
+  if (cid && htmlLower.includes(`cid:${cid}`)) {
+    // Only treat cid: matches as inline embedded assets for image parts (never hide PDF/DOC/XLS/ZIP etc.)
+    if (isImage || !mime || mime === 'application/octet-stream') return true;
+  }
+  if (isImage) {
+    const loc = (att.contentLocation || '').trim().toLowerCase();
+    if (loc) {
+      const escaped = loc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const srcAttrRe = new RegExp(`\\bsrc\\s*=\\s*["'][^"']*${escaped}[^"']*["']`, 'i');
+      if (srcAttrRe.test(htmlBody)) return true;
+    }
+  }
   return false;
 }
 
 function isRealSharedAttachment(att: EmailAttachment, htmlBody?: string): boolean {
   if (!att) return false;
   const mime = (att.mimeType || '').toLowerCase();
-  const name = (att.filename || '').trim().toLowerCase();
+  const isImage = mime.startsWith('image/');
   if (isAttachmentInlineReferenced(att, htmlBody)) return false;
-  if (att.isInline) {
-    const isTinyInlineImage =
-      mime.startsWith('image/') && att.size > 0 && att.size < 4096;
-    const isGenericSigImage =
-      mime.startsWith('image/') &&
-      /^(?:image\d{3}|logo|icon|banner|signature|footer)\b/.test(name);
-    if (isTinyInlineImage || isGenericSigImage) return false;
+  // Never filter out non-image documents (PDF, DOC, XLS, ZIP, CAD, CSV, TXT, EML, ICS, etc.)
+  if (isImage && att.isInline && att.size > 0 && att.size < 4096) {
+    return false;
   }
-  return Boolean(att.filename?.trim() || att.attachmentId?.trim() || inferExtensionFromMime(mime));
+  return Boolean(
+    att.filename?.trim() ||
+      att.attachmentId?.trim() ||
+      inferExtensionFromMime(mime) ||
+      (att.size && att.size > 0)
+  );
 }
 
 function extractNestedPayloadAttachments(msg: ParsedMessage): EmailAttachment[] {
@@ -343,14 +412,19 @@ function collectRichMessagesForGroup(
   }
 
   const allThreads: ThreadSummary[] = [];
+  const pushedThreads = new Set<ThreadSummary>();
+  const pushThread = (th?: ThreadSummary) => {
+    if (!th || pushedThreads.has(th)) return;
+    pushedThreads.add(th);
+    allThreads.push(th);
+  };
   for (const st of group.sourceThreads) {
-    allThreads.push(st);
-    const cached = cachedThreadsById[st.id];
-    if (cached) allThreads.push(cached);
+    pushThread(st);
+    pushThread(findCachedThreadForId(cachedThreadsById, st.id));
+    pushThread(findCachedThreadForId(cachedThreadsById, st.lastMessage?.threadId));
   }
-  for (const tid of group.threadIds) {
-    const cached = cachedThreadsById[tid];
-    if (cached && !allThreads.includes(cached)) allThreads.push(cached);
+  for (const tid of collectGroupThreadIds(group)) {
+    pushThread(findCachedThreadForId(cachedThreadsById, tid));
   }
 
   for (const th of allThreads) {
@@ -447,6 +521,16 @@ function extractResilientSharedFiles(
     }
   }
 
+  // Also scan attachments directly exposed on PeopleTimelineMessage entries
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    const tm = group.messages[i];
+    if (!Array.isArray(tm.attachments) || tm.attachments.length === 0) continue;
+    const tmHtml = htmlBodyByMsgId.get(tm.id) ?? tm.message?.htmlBody;
+    for (const att of tm.attachments) {
+      pushAttachment(tm.id, tm.threadId, tm.timestampMs, att, tmHtml);
+    }
+  }
+
   for (const bf of baseFiles) {
     if (bf.source === 'workspace' && bf.workspaceLink) {
       const urlKey = (bf.workspaceLink.originalUrl || bf.key).trim().toLowerCase();
@@ -466,11 +550,35 @@ function extractResilientSharedFiles(
   }
 
   const sorted = items.sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0)).slice(0, 24);
-  const hasUnresolvedAttachmentHint =
-    sorted.length === 0 &&
-    group.sourceThreads.some(
-      (th) => Boolean(th.hasAttachments) || Boolean(cachedThreadsById[th.id]?.hasAttachments)
+  const candidateIds = collectGroupThreadIds(group);
+  const hasAnyAttachmentHint =
+    group.sourceThreads.some((th) => {
+      const cached =
+        findCachedThreadForId(cachedThreadsById, th.id) ||
+        findCachedThreadForId(cachedThreadsById, th.lastMessage?.threadId);
+      return (
+        Boolean(th.hasAttachments) ||
+        Boolean(cached?.hasAttachments) ||
+        countThreadAttachments(th) > 0 ||
+        countThreadAttachments(cached) > 0
+      );
+    }) ||
+    candidateIds.some((tid) => {
+      const cached = findCachedThreadForId(cachedThreadsById, tid);
+      return Boolean(cached?.hasAttachments) || countThreadAttachments(cached) > 0;
+    }) ||
+    group.messages.some(
+      (tm) =>
+        (Array.isArray(tm.attachments) && tm.attachments.length > 0) ||
+        (Array.isArray(tm.message?.attachments) && tm.message.attachments.length > 0)
+    ) ||
+    messages.some(
+      (msg) =>
+        (Array.isArray(msg.attachments) && msg.attachments.length > 0) ||
+        extractNestedPayloadAttachments(msg).length > 0
     );
+
+  const hasUnresolvedAttachmentHint = sorted.length === 0 && hasAnyAttachmentHint;
 
   return { files: sorted, hasUnresolvedAttachmentHint };
 }
@@ -1433,20 +1541,26 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   }, [selectedGroup?.groupKey]);
 
   const selectedThreadIdsKey = useMemo(
-    () => (selectedGroup ? [...selectedGroup.threadIds].sort().join('|') : ''),
+    () => (selectedGroup ? collectGroupThreadIds(selectedGroup).sort().join('|') : ''),
     [selectedGroup]
   );
 
   // Passive read-only IndexedDB lookup for full cached messages/attachments of the selected conversation (zero network calls)
   useEffect(() => {
-    if (!selectedGroup || !userEmail || selectedGroup.threadIds.length === 0) return;
+    if (!selectedGroup) return;
+    const allIds = collectGroupThreadIds(selectedGroup);
+    if (allIds.length === 0) return;
+    const accountKey = (userEmail || 'default').trim().toLowerCase();
     let active = true;
-    const missingIds = selectedGroup.threadIds.filter((tid) => !cachedThreadsById[tid]);
+    const missingIds = allIds.filter((tid) => !findCachedThreadForId(cachedThreadsById, tid));
     if (missingIds.length === 0) return;
 
     void Promise.all(
       missingIds.map(async (tid) => {
-        const cached = await getCachedThread(userEmail, tid).catch(() => null);
+        let cached = await getCachedThread(accountKey, tid).catch(() => null);
+        if (!cached && accountKey !== 'default') {
+          cached = await getCachedThread('default', tid).catch(() => null);
+        }
         return [tid, cached] as const;
       })
     ).then((entries) => {
@@ -1456,17 +1570,26 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       setCachedThreadsById((prev) => {
         const next = { ...prev };
         let changed = false;
-        for (const [tid, thread] of found) {
-          const prevThread = next[tid];
+        const mergeKey = (key: string, thread: ThreadSummary) => {
+          const normKey = normalizePeopleThreadId(key);
+          if (!normKey) return;
+          const prevThread = next[normKey];
           const prevRichness =
-            (prevThread?.messages?.length || 0) * 10 +
+            (prevThread?.messages?.length || 0) * 100 +
+            countThreadAttachments(prevThread) * 10 +
             (prevThread?.hasAttachments ? 1 : 0);
           const nextRichness =
-            (thread.messages?.length || 0) * 10 + (thread.hasAttachments ? 1 : 0);
+            (thread.messages?.length || 0) * 100 +
+            countThreadAttachments(thread) * 10 +
+            (thread.hasAttachments ? 1 : 0);
           if (!prevThread || nextRichness > prevRichness) {
-            next[tid] = thread;
+            next[normKey] = thread;
             changed = true;
           }
+        };
+        for (const [tid, thread] of found) {
+          mergeKey(tid, thread);
+          if (thread.id && thread.id !== tid) mergeKey(thread.id, thread);
         }
         return changed ? next : prev;
       });
@@ -1479,7 +1602,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 
   const sharedFilesResult = useMemo(
     () => extractResilientSharedFiles(selectedGroup, cachedThreadsById),
-    [selectedGroup, cachedThreadsById]
+    [selectedGroup, cachedThreadsById, threads]
   );
   const sharedFiles = sharedFilesResult.files;
   const hasUnresolvedAttachmentHint = sharedFilesResult.hasUnresolvedAttachmentHint;
