@@ -8,9 +8,10 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.5.1',
-  updatedAtIso: '2026-12-29T11:51:00.000Z',
+  version: '2.5.2',
+  updatedAtIso: '2026-12-30T09:51:00.000Z',
   changes: [
+    'Calendar / La mia giornata: selezione dei calendari attivi sincronizzata in tempo reale tramite zeno_cal_state_v1:<account>.selectedCalIds, con layer Festività sempre attivo, filtro compatto in Agenda di oggi e fetch incrementale solo dei calendari mancanti.',
     'Mail: badge/icone compatte del tipo allegato (PDF, DOCX, XLSX, DXF, IMG, archivi, ecc.) con deduplica e contatore +N sulla riga email, senza chiamate di rete extra.',
     'Mail: mittente e oggetto delle email nuove/non lette in MAIUSCOLO con tracking leggibile, mantenendo dimensioni, grassetto e colori del tema attivo.',
     'Mail: aggiunta la 5ª opzione "Effetto 3D" nel selettore Sel: per la riga selezionata (persistita localmente per account e leggibile anche sulle non lette).',
