@@ -17,9 +17,11 @@ import {
   Maximize2,
   MessageSquare,
   Paperclip,
+  Pencil,
   Presentation,
   Reply,
   ReplyAll,
+  Save,
   Search,
   Send,
   ShieldCheck,
@@ -31,7 +33,12 @@ import { type EmailAttachment, type ParsedMessage, type ThreadSummary } from '..
 import { getCachedThread } from '../lib/mailCache';
 import {
   caseMatchesThreadId,
+  subscribeProjectItems,
+  updateLifecycleDetails,
+  updateProjectItem,
+  type ProjectItemKind,
   type ZenoEmailLifecycle,
+  type ZenoProjectItem,
 } from '../lib/lifecycleService';
 import { type FollowUpItem } from '../lib/followUpService';
 import { type WorkspaceContact } from '../lib/workspaceApis';
@@ -406,8 +413,10 @@ function extractResilientSharedFiles(
     });
   };
 
+  const htmlBodyByMsgId = new Map<string, string | undefined>();
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
+    htmlBodyByMsgId.set(msg.id, msg.htmlBody);
     const meta = messageMetaById.get(msg.id);
     const threadId = msg.threadId || meta?.threadId || group.lastMessage.threadId;
     const timestampMs = msg.internalDate || meta?.timestampMs || group.lastTimestampMs;
@@ -446,7 +455,13 @@ function extractResilientSharedFiles(
         items.push(bf);
       }
     } else if (bf.attachment) {
-      pushAttachment(bf.messageId, bf.threadId, bf.timestampMs, bf.attachment);
+      pushAttachment(
+        bf.messageId,
+        bf.threadId,
+        bf.timestampMs,
+        bf.attachment,
+        htmlBodyByMsgId.get(bf.messageId)
+      );
     }
   }
 
@@ -786,6 +801,463 @@ function resolvePeopleOutboundTick(params: {
   return primaryTick;
 }
 
+const PROJECT_ITEM_KIND_LABELS: Record<ProjectItemKind, string> = {
+  note: 'Nota',
+  task: 'Attività',
+  drive: 'Drive',
+  attachment: 'Allegato',
+  thread: 'Email',
+  contact: 'Contatto',
+  calendar: 'Evento',
+};
+
+interface InlineLifecycleCardProps {
+  lc: ZenoEmailLifecycle;
+  onOpenLifecycleCase?: (caseId: string) => void;
+}
+
+const InlineLifecycleCard: React.FC<InlineLifecycleCardProps> = ({
+  lc,
+  onOpenLifecycleCase,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+  const [optimistic, setOptimistic] = useState<{
+    subject: string;
+    projectRef: string;
+    suggestedAction: string;
+    notes: string;
+  } | null>(null);
+  const [draftSubject, setDraftSubject] = useState(lc.subject || '');
+  const [draftRef, setDraftRef] = useState(lc.projectRef || '');
+  const [draftAction, setDraftAction] = useState(lc.suggestedAction || '');
+  const [draftNotes, setDraftNotes] = useState(lc.notes || '');
+  const [savingDetails, setSavingDetails] = useState(false);
+  const [detailsStatus, setDetailsStatus] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const [items, setItems] = useState<ZenoProjectItem[]>([]);
+  const [itemsLoading, setItemsLoading] = useState(false);
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [itemDraftTitle, setItemDraftTitle] = useState('');
+  const [itemDraftNotes, setItemDraftNotes] = useState('');
+  const [savingItemId, setSavingItemId] = useState<string | null>(null);
+  const [itemError, setItemError] = useState<string | null>(null);
+
+  const effectiveSubject = optimistic?.subject ?? lc.subject;
+  const effectiveRef = optimistic?.projectRef ?? lc.projectRef;
+  const effectiveAction = optimistic?.suggestedAction ?? lc.suggestedAction;
+  const effectiveNotes = optimistic?.notes ?? lc.notes;
+
+  useEffect(() => {
+    setOptimistic(null);
+    setDraftSubject(lc.subject || '');
+    setDraftRef(lc.projectRef || '');
+    setDraftAction(lc.suggestedAction || '');
+    setDraftNotes(lc.notes || '');
+    setDetailsStatus(null);
+  }, [lc.id, lc.subject, lc.projectRef, lc.suggestedAction, lc.notes]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    setItemsLoading(true);
+    setItemError(null);
+    const unsub = subscribeProjectItems(
+      lc.id,
+      (nextItems) => {
+        if (!active) return;
+        setItems(nextItems);
+        setItemsLoading(false);
+      },
+      () => {
+        if (!active) return;
+        setItemsLoading(false);
+        setItemError('Impossibile leggere le voci salvate di questo record.');
+      },
+      Boolean(lc.isSharedRecord)
+    );
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [expanded, lc.id, lc.isSharedRecord]);
+
+  const isDetailsDirty =
+    draftSubject.trim() !== (effectiveSubject || '').trim() ||
+    draftRef.trim() !== (effectiveRef || '').trim() ||
+    draftAction.trim() !== (effectiveAction || '').trim() ||
+    draftNotes.trim() !== (effectiveNotes || '').trim();
+
+  const handleSaveDetails = async () => {
+    if (lc.isClosed || savingDetails) return;
+    const nextSubject = draftSubject.trim() || effectiveSubject || lc.templateName || 'Progetto';
+    const nextRef = draftRef.trim();
+    const nextAction = draftAction.trim();
+    const nextNotes = draftNotes.trim();
+    setSavingDetails(true);
+    setDetailsStatus(null);
+    try {
+      await updateLifecycleDetails(lc, {
+        subject: nextSubject,
+        projectRef: nextRef,
+        suggestedAction: nextAction,
+        notes: nextNotes,
+      });
+      setOptimistic({
+        subject: nextSubject,
+        projectRef: nextRef,
+        suggestedAction: nextAction,
+        notes: nextNotes,
+      });
+      setDraftSubject(nextSubject);
+      setDraftRef(nextRef);
+      setDraftAction(nextAction);
+      setDraftNotes(nextNotes);
+      setDetailsStatus({ kind: 'ok', text: 'Modifiche salvate.' });
+    } catch (err) {
+      setDetailsStatus({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Errore durante il salvataggio.',
+      });
+    } finally {
+      setSavingDetails(false);
+    }
+  };
+
+  const handleStartEditItem = (item: ZenoProjectItem) => {
+    setEditingItemId(item.id);
+    setItemDraftTitle(item.title || '');
+    setItemDraftNotes(item.notes || '');
+    setItemError(null);
+  };
+
+  const handleSaveItem = async (item: ZenoProjectItem) => {
+    if (lc.isClosed || savingItemId) return;
+    const nextTitle = itemDraftTitle.trim() || item.title;
+    const nextNotes = itemDraftNotes.trim();
+    setSavingItemId(item.id);
+    setItemError(null);
+    try {
+      await updateProjectItem(lc, item, {
+        title: nextTitle,
+        notes: nextNotes,
+      });
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? { ...entry, title: nextTitle, notes: nextNotes, updatedAtMs: Date.now() }
+            : entry
+        )
+      );
+      setEditingItemId(null);
+    } catch (err) {
+      setItemError(
+        err instanceof Error ? err.message : 'Errore durante il salvataggio della voce.'
+      );
+    } finally {
+      setSavingItemId(null);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border border-slate-200/80 bg-slate-50 dark:border-slate-700/70 dark:bg-slate-800/60">
+      <div className="flex items-start justify-between gap-2 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="min-w-0 flex-1 text-left"
+          title={
+            expanded
+              ? 'Comprimi modifica progetto / lifecycle'
+              : 'Espandi per modificare descrizione e voci salvate'
+          }
+        >
+          <p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+            {effectiveRef || effectiveSubject || lc.templateName}
+          </p>
+          <p className="mt-0.5 flex items-center gap-1.5 truncate text-[10px] text-slate-500 dark:text-slate-400">
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${formatStageDotColor(lc.stageColor)}`}
+            />
+            <span>{lc.stageLabel || 'Attivo'}</span>
+            {lc.isClosed && <span>· Chiuso</span>}
+          </p>
+          {!expanded && effectiveNotes && (
+            <p className="mt-1 line-clamp-2 text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+              {effectiveNotes}
+            </p>
+          )}
+        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-[#0F6CBD] dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+            aria-label={expanded ? 'Chiudi modifica' : 'Modifica descrizione e voci'}
+            title={expanded ? 'Chiudi modifica' : 'Modifica descrizione e voci'}
+          >
+            {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <Pencil className="h-3 w-3" />}
+          </button>
+          {onOpenLifecycleCase && (
+            <button
+              type="button"
+              onClick={() => onOpenLifecycleCase(lc.id)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+              aria-label="Apri scheda completa"
+              title="Apri scheda completa"
+            >
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {expanded && (
+        <div className="space-y-2.5 border-t border-slate-200/80 px-2.5 py-2.5 dark:border-slate-700/70">
+          {lc.isClosed && (
+            <p className="rounded-md bg-amber-50 px-2 py-1 text-[10.5px] text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+              Scheda chiusa: riaprila dalla vista completa per abilitare il salvataggio delle
+              modifiche.
+            </p>
+          )}
+
+          <div className="space-y-1.5">
+            <div>
+              <label className="mb-0.5 block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                Titolo
+              </label>
+              <input
+                type="text"
+                maxLength={240}
+                disabled={lc.isClosed || savingDetails}
+                value={draftSubject}
+                onChange={(e) => {
+                  setDraftSubject(e.target.value);
+                  if (detailsStatus) setDetailsStatus(null);
+                }}
+                className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-[#479EF5]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                  Rif. progetto
+                </label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  disabled={lc.isClosed || savingDetails}
+                  value={draftRef}
+                  onChange={(e) => {
+                    setDraftRef(e.target.value);
+                    if (detailsStatus) setDetailsStatus(null);
+                  }}
+                  placeholder="PRJ-2026"
+                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-[#479EF5]"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                  Azione prevista
+                </label>
+                <input
+                  type="text"
+                  maxLength={240}
+                  disabled={lc.isClosed || savingDetails}
+                  value={draftAction}
+                  onChange={(e) => {
+                    setDraftAction(e.target.value);
+                    if (detailsStatus) setDetailsStatus(null);
+                  }}
+                  placeholder="Prossimo passo..."
+                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-[#479EF5]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-0.5 block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                Descrizione / Note
+              </label>
+              <textarea
+                rows={3}
+                maxLength={4000}
+                disabled={lc.isClosed || savingDetails}
+                value={draftNotes}
+                onChange={(e) => {
+                  setDraftNotes(e.target.value);
+                  if (detailsStatus) setDetailsStatus(null);
+                }}
+                placeholder="Descrizione, accordi e note operative..."
+                className="w-full resize-y rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-[#479EF5]"
+              />
+            </div>
+          </div>
+
+          {detailsStatus && (
+            <p
+              className={`text-[10.5px] font-medium ${
+                detailsStatus.kind === 'ok'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {detailsStatus.text}
+            </p>
+          )}
+
+          {!lc.isClosed && (
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftSubject(effectiveSubject || '');
+                  setDraftRef(effectiveRef || '');
+                  setDraftAction(effectiveAction || '');
+                  setDraftNotes(effectiveNotes || '');
+                  setDetailsStatus(null);
+                  setExpanded(false);
+                }}
+                className="rounded-md px-2 py-1 text-[10.5px] font-semibold text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+              >
+                Chiudi
+              </button>
+              <button
+                type="button"
+                disabled={!isDetailsDirty || savingDetails}
+                onClick={() => void handleSaveDetails()}
+                className="inline-flex items-center gap-1 rounded-md bg-[#0F6CBD] px-2.5 py-1 text-[10.5px] font-semibold text-white transition-colors hover:bg-[#0D5CA3] disabled:opacity-45 dark:bg-[#479EF5] dark:text-slate-950"
+              >
+                {savingDetails ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Save className="h-3 w-3" />
+                )}
+                <span>Salva</span>
+              </button>
+            </div>
+          )}
+
+          {/* Saved entries (voci) inside the Project / Lifecycle */}
+          <div className="space-y-1.5 border-t border-slate-200/70 pt-2 dark:border-slate-700/60">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Voci salvate
+              </span>
+              {items.length > 0 && (
+                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                  {items.length}
+                </span>
+              )}
+            </div>
+
+            {itemsLoading ? (
+              <p className="flex items-center gap-1.5 text-[10.5px] text-slate-400">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>Caricamento voci…</span>
+              </p>
+            ) : items.length === 0 ? (
+              <p className="text-[10.5px] text-slate-400 dark:text-slate-500">
+                Nessuna voce salvata in questo record.
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {items.map((item) => {
+                  const isEditingThis = editingItemId === item.id;
+                  const isSavingThis = savingItemId === item.id;
+                  return (
+                    <li
+                      key={item.id}
+                      className="rounded-md border border-slate-200/70 bg-white px-2 py-1.5 dark:border-slate-700/60 dark:bg-slate-900/70"
+                    >
+                      {isEditingThis ? (
+                        <div className="space-y-1.5">
+                          <input
+                            type="text"
+                            maxLength={240}
+                            disabled={lc.isClosed || isSavingThis}
+                            value={itemDraftTitle}
+                            onChange={(e) => setItemDraftTitle(e.target.value)}
+                            placeholder="Titolo voce"
+                            className="w-full rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <textarea
+                            rows={2}
+                            maxLength={2000}
+                            disabled={lc.isClosed || isSavingThis}
+                            value={itemDraftNotes}
+                            onChange={(e) => setItemDraftNotes(e.target.value)}
+                            placeholder="Descrizione o note della voce..."
+                            className="w-full resize-y rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-900 focus:border-[#0F6CBD] focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingItemId(null)}
+                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                            >
+                              Annulla
+                            </button>
+                            <button
+                              type="button"
+                              disabled={lc.isClosed || isSavingThis}
+                              onClick={() => void handleSaveItem(item)}
+                              className="inline-flex items-center gap-1 rounded bg-[#0F6CBD] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0D5CA3] disabled:opacity-50 dark:bg-[#479EF5] dark:text-slate-950"
+                            >
+                              {isSavingThis && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                              <span>Salva voce</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-[11px] font-medium text-slate-800 dark:text-slate-100">
+                              <span className="mr-1 rounded bg-slate-100 px-1 py-0.5 text-[9px] font-semibold uppercase text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                                {PROJECT_ITEM_KIND_LABELS[item.kind] || item.kind}
+                              </span>
+                              {item.title}
+                            </p>
+                            {item.notes && (
+                              <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-500 dark:text-slate-400">
+                                {item.notes}
+                              </p>
+                            )}
+                          </div>
+                          {!lc.isClosed && (
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditItem(item)}
+                              className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-[#0F6CBD] dark:hover:bg-slate-800 dark:hover:text-[#479EF5]"
+                              aria-label="Modifica voce"
+                              title="Modifica titolo e descrizione voce"
+                            >
+                              <Pencil className="h-2.5 w-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {itemError && (
+              <p className="text-[10.5px] font-medium text-rose-600 dark:text-rose-400">
+                {itemError}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const PeopleView: React.FC<PeopleViewProps> = ({
   isMobile = false,
   threads,
@@ -985,7 +1457,13 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
         const next = { ...prev };
         let changed = false;
         for (const [tid, thread] of found) {
-          if (!next[tid]) {
+          const prevThread = next[tid];
+          const prevRichness =
+            (prevThread?.messages?.length || 0) * 10 +
+            (prevThread?.hasAttachments ? 1 : 0);
+          const nextRichness =
+            (thread.messages?.length || 0) * 10 + (thread.hasAttachments ? 1 : 0);
+          if (!prevThread || nextRichness > prevRichness) {
             next[tid] = thread;
             changed = true;
           }
@@ -2428,31 +2906,11 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     </span>
                     <div className="space-y-1.5">
                       {selectedGroup.linkedLifecycles.map((lc) => (
-                        <button
+                        <InlineLifecycleCard
                           key={lc.id}
-                          type="button"
-                          onClick={() => onOpenLifecycleCase?.(lc.id)}
-                          disabled={!onOpenLifecycleCase}
-                          className="flex w-full items-start justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-2 text-left transition-colors hover:bg-sky-50/70 disabled:cursor-default dark:bg-slate-800/60 dark:hover:bg-sky-950/30"
-                        >
-                          <div className="min-w-0">
-                            <p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
-                              {lc.projectRef || lc.subject || lc.templateName}
-                            </p>
-                            <p className="mt-0.5 flex items-center gap-1.5 truncate text-[10px] text-slate-500 dark:text-slate-400">
-                              <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${formatStageDotColor(
-                                  lc.stageColor
-                                )}`}
-                              />
-                              <span>{lc.stageLabel || 'Attivo'}</span>
-                              {lc.isClosed && <span>· Chiuso</span>}
-                            </p>
-                          </div>
-                          {onOpenLifecycleCase && (
-                            <ExternalLink className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
-                          )}
-                        </button>
+                          lc={lc}
+                          onOpenLifecycleCase={onOpenLifecycleCase}
+                        />
                       ))}
                     </div>
                   </div>
