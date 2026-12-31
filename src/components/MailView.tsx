@@ -2837,6 +2837,7 @@ export const MailView: React.FC<MailViewProps> = ({
       lastSilentSyncAtRef.current = now;
       try {
         let nextHistoryId = startHistoryId;
+        let historyDeltaChanged = Boolean(forceCheck);
         if (startHistoryId && !searchQuery.trim()) {
           const delta = await hasHistoryUpdatesSince(token, startHistoryId);
           if (!delta.changed && !forceCheck) {
@@ -2850,6 +2851,9 @@ export const MailView: React.FC<MailViewProps> = ({
               });
             }
             return;
+          }
+          if (delta.changed) {
+            historyDeltaChanged = true;
           }
           if (delta.latestHistoryId) {
             nextHistoryId = delta.latestHistoryId;
@@ -2973,6 +2977,35 @@ export const MailView: React.FC<MailViewProps> = ({
             if (!nextPageToken && res.nextPageToken) {
               setNextPageToken(res.nextPageToken);
             }
+          }
+
+          // When mailbox history advanced, mark sibling Gmail category caches stale (preserving
+          // their visible threads so badges never flash 0) and clear their 30s prefetch cooldown
+          // so Promozioni/Social/Aggiornamenti/Forum counters refresh within ~1s instead of ~30-180s.
+          const mailboxHistoryAdvanced =
+            historyDeltaChanged ||
+            Boolean(finalHid && startHistoryId && Number(finalHid) > Number(startHistoryId));
+          if (
+            mailboxHistoryAdvanced &&
+            mailViewMode === 'gmail' &&
+            targetFolder === 'INBOX' &&
+            !searchQuery.trim()
+          ) {
+            const convToken = mailConversationView ? 'conv' : 'flat';
+            const unreadSuffix = filterMode === 'unread' ? '|unread' : '';
+            for (const cat of GMAIL_CATEGORIES) {
+              if (cat.id === activeGmailCategory) continue;
+              const siblingKey = `INBOX|gmail|${convToken}|${cat.id}|${unreadSuffix}`;
+              const existing = folderCacheRef.current.get(siblingKey);
+              folderCacheRef.current.set(
+                siblingKey,
+                existing
+                  ? { ...existing, ts: 0 }
+                  : { threads: [], nextPageToken: undefined, historyId: undefined, ts: 0 }
+              );
+              gmailCategoryPrefetchLastTsRef.current.delete(siblingKey);
+            }
+            setGmailCategoryUnreadTick((n) => n + 1);
           }
 
           // Refresh currently open thread / reader modal / detached popup if it received a new message
@@ -3252,7 +3285,7 @@ export const MailView: React.FC<MailViewProps> = ({
   );
 
   const prefetchGmailCategory = useCallback(
-    async (category: GmailCategory) => {
+    async (category: GmailCategory, forceRefresh = false) => {
       if (!token || mailViewMode !== 'gmail' || activeFolder !== 'INBOX' || searchQuery.trim()) {
         return;
       }
@@ -3263,15 +3296,18 @@ export const MailView: React.FC<MailViewProps> = ({
       if (gmailCategoryPrefetchInFlightRef.current.has(catKey)) return;
 
       const mem = folderCacheRef.current.get(catKey);
-      if (mem && Date.now() - mem.ts < 180_000) return;
+      const isInvalidated = Boolean(mem && mem.ts === 0);
+      const shouldForce = forceRefresh || isInvalidated;
+      if (mem && !shouldForce && Date.now() - mem.ts < 180_000) return;
 
       const lastAttempt = gmailCategoryPrefetchLastTsRef.current.get(catKey) || 0;
-      if (Date.now() - lastAttempt < 30_000) return;
+      const cooldownMs = shouldForce ? 2_000 : 30_000;
+      if (Date.now() - lastAttempt < cooldownMs) return;
 
       gmailCategoryPrefetchInFlightRef.current.add(catKey);
       gmailCategoryPrefetchLastTsRef.current.set(catKey, Date.now());
       try {
-        // Hydrate from IndexedDB first to avoid unnecessary API calls
+        // Hydrate from IndexedDB first to avoid unnecessary API calls (skip early return when invalidated/forced)
         if (!mem) {
           const fromDb = await getCachedFolder(userEmail || 'default', catKey);
           if (fromDb && (fromDb.threads.length > 0 || Date.now() - fromDb.ts < 180_000)) {
@@ -3283,7 +3319,7 @@ export const MailView: React.FC<MailViewProps> = ({
             };
             folderCacheRef.current.set(catKey, dbEntry);
             setGmailCategoryUnreadTick((n) => n + 1);
-            if (Date.now() - fromDb.ts < 180_000) return;
+            if (!shouldForce && Date.now() - fromDb.ts < 180_000) return;
           }
         }
 
@@ -3369,7 +3405,7 @@ export const MailView: React.FC<MailViewProps> = ({
                     if (cancelled) break;
                     await prefetchGmailCategory(cat);
                     if (cancelled) break;
-                    await new Promise((resolve) => window.setTimeout(resolve, 250));
+                    await new Promise((resolve) => window.setTimeout(resolve, 80));
                   }
                   if (!cancelled) {
                     const sentKey = `SENT|gmail|${mailConversationView ? 'conv' : 'flat'}|${activeGmailCategory}|`;
@@ -3443,7 +3479,7 @@ export const MailView: React.FC<MailViewProps> = ({
                 }
               })();
             },
-            mailViewMode === 'gmail' ? 700 : 1800
+            mailViewMode === 'gmail' ? 250 : 1800
           )
         : null;
 
@@ -3463,6 +3499,7 @@ export const MailView: React.FC<MailViewProps> = ({
     mailConversationView,
     activeGmailCategory,
     searchQuery,
+    autoMailSyncTick,
     prefetchThread,
     prefetchGmailCategory,
     buildFolderQueryParams,
