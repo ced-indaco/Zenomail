@@ -34,20 +34,40 @@ function hashString(str: string): number {
   return h;
 }
 
+function extractNormalizedEmail(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/<([^>]+)>/);
+  return (match ? match[1] : trimmed).trim().toLowerCase();
+}
+
+function isDefaultGoogleAvatarUrl(url?: string | null): boolean {
+  const clean = (url || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.includes('/a/default-user') ||
+    clean.includes('/aaaaaaaaaaa/') ||
+    clean.includes('s2/profiles/images/silhouette')
+  );
+}
+
 function normalizeAvatarUrl(url?: string | null): string | undefined {
   const trimmed = (url || '').trim();
   if (!trimmed) return undefined;
-  if (trimmed.startsWith('http://')) {
-    return `https://${trimmed.slice('http://'.length)}`;
-  }
-  if (
+  let normalized: string | undefined;
+  if (trimmed.startsWith('//')) {
+    normalized = `https:${trimmed}`;
+  } else if (trimmed.startsWith('http://')) {
+    normalized = `https://${trimmed.slice('http://'.length)}`;
+  } else if (
     trimmed.startsWith('https://') ||
     trimmed.startsWith('data:image/') ||
     trimmed.startsWith('/')
   ) {
-    return trimmed;
+    normalized = trimmed;
   }
-  return undefined;
+  if (!normalized || isDefaultGoogleAvatarUrl(normalized)) return undefined;
+  return normalized;
 }
 
 function getSavedAccountPhotoUrl(targetEmail: string): string | undefined {
@@ -61,7 +81,7 @@ function getSavedAccountPhotoUrl(targetEmail: string): string | undefined {
       (item) =>
         item &&
         typeof item.email === 'string' &&
-        item.email.trim().toLowerCase() === targetEmail &&
+        extractNormalizedEmail(item.email) === targetEmail &&
         typeof item.photoUrl === 'string' &&
         item.photoUrl.trim()
     );
@@ -101,9 +121,9 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   size = 'sm',
   className = '',
 }) => {
-  const targetEmail = (email || '').trim().toLowerCase();
+  const targetEmail = extractNormalizedEmail(email);
   const targetName = (name || '').trim().toLowerCase();
-  const normSelfEmail = (selfEmail || '').trim().toLowerCase();
+  const normSelfEmail = extractNormalizedEmail(selfEmail);
   const isSelf = Boolean(targetEmail && normSelfEmail && targetEmail === normSelfEmail);
 
   const [failedUrls, setFailedUrls] = useState<string[]>([]);
@@ -123,23 +143,21 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       }
     };
 
+    if (contacts && contacts.length > 0 && targetEmail) {
+      for (const c of contacts) {
+        if (c.photoUrl && extractNormalizedEmail(c.email) === targetEmail) {
+          push(c.photoUrl);
+        }
+      }
+    }
     push(photoUrl);
     if (isSelf) {
       push(selfPhotoUrl);
     }
-    if (contacts && contacts.length > 0) {
-      if (targetEmail) {
-        for (const c of contacts) {
-          if (c.photoUrl && c.email.trim().toLowerCase() === targetEmail) {
-            push(c.photoUrl);
-          }
-        }
-      }
-      if (targetName) {
-        for (const c of contacts) {
-          if (c.photoUrl && c.name.trim().toLowerCase() === targetName) {
-            push(c.photoUrl);
-          }
+    if (contacts && contacts.length > 0 && targetName) {
+      for (const c of contacts) {
+        if (c.photoUrl && c.name.trim().toLowerCase() === targetName) {
+          push(c.photoUrl);
         }
       }
     }
@@ -188,6 +206,13 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
           alt={name || email || 'Utente'}
           referrerPolicy="no-referrer"
           decoding="async"
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth === 0) {
+              setFailedUrls((prev) =>
+                prev.includes(resolvedPhoto) ? prev : [...prev, resolvedPhoto]
+              );
+            }
+          }}
           onError={() => {
             setFailedUrls((prev) =>
               prev.includes(resolvedPhoto) ? prev : [...prev, resolvedPhoto]

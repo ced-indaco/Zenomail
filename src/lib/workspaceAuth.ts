@@ -95,6 +95,16 @@ export function loadSavedAccounts(): SavedWorkspaceAccount[] {
   }
 }
 
+function isDefaultGooglePhotoUrl(url?: string | null): boolean {
+  const clean = (url || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.includes('/a/default-user') ||
+    clean.includes('/aaaaaaaaaaa/') ||
+    clean.includes('s2/profiles/images/silhouette')
+  );
+}
+
 export function upsertSavedAccount(account: {
   email: string;
   displayName?: string | null;
@@ -105,11 +115,19 @@ export function upsertSavedAccount(account: {
   const all = loadSavedAccounts();
   const prev = all.find((a) => a.email === email);
   const existing = all.filter((a) => a.email !== email);
+  const incomingPhoto = (account.photoUrl || '').trim();
+  const prevPhoto = (prev?.photoUrl || '').trim();
+  const nextPhoto =
+    incomingPhoto && !isDefaultGooglePhotoUrl(incomingPhoto)
+      ? incomingPhoto
+      : prevPhoto && !isDefaultGooglePhotoUrl(prevPhoto)
+      ? prevPhoto
+      : undefined;
   const next: SavedWorkspaceAccount[] = [
     {
       email,
       displayName: (account.displayName || '').trim() || prev?.displayName || email.split('@')[0],
-      photoUrl: (account.photoUrl || '').trim() || prev?.photoUrl || undefined,
+      photoUrl: nextPhoto,
       lastUsedAt: Date.now(),
     },
     ...existing,

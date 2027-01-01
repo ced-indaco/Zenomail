@@ -213,32 +213,115 @@ import {
   subscribeLocalLaunchFile,
 } from './lib/localLaunchQueue';
 
+function isDefaultGooglePhotoUrl(url?: string | null): boolean {
+  const clean = (url || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.includes('/a/default-user') ||
+    clean.includes('/aaaaaaaaaaa/') ||
+    clean.includes('s2/profiles/images/silhouette')
+  );
+}
+
+function cleanUsablePhotoUrl(url?: string | null): string | undefined {
+  const trimmed = (url || '').trim();
+  if (!trimmed || isDefaultGooglePhotoUrl(trimmed)) return undefined;
+  return trimmed;
+}
+
+async function fetchSelfProfilePhoto(accessToken: string): Promise<{
+  email?: string;
+  name?: string;
+  photoUrl?: string;
+}> {
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  const [meData, userInfoData] = await Promise.all([
+    fetch(
+      'https://people.googleapis.com/v1/people/me?personFields=names,emailAddresses,photos',
+      { headers }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .catch(() => null),
+    fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers })
+      .then((res) => (res.ok ? res.json() : null))
+      .catch(() => null),
+  ]);
+
+  const rawPhotos: {
+    url?: string;
+    default?: boolean;
+    metadata?: { primary?: boolean };
+  }[] = Array.isArray(meData?.photos) ? meData.photos : [];
+  const mePhoto = rawPhotos
+    .filter(
+      (p) =>
+        p &&
+        typeof p.url === 'string' &&
+        !p.default &&
+        Boolean(cleanUsablePhotoUrl(p.url))
+    )
+    .sort(
+      (a, b) =>
+        Number(Boolean(b.metadata?.primary)) - Number(Boolean(a.metadata?.primary))
+    )[0]?.url;
+
+  const userInfoPhoto =
+    typeof userInfoData?.picture === 'string'
+      ? cleanUsablePhotoUrl(userInfoData.picture)
+      : undefined;
+  const email = (
+    (typeof userInfoData?.email === 'string' ? userInfoData.email : '') ||
+    (typeof meData?.emailAddresses?.[0]?.value === 'string'
+      ? meData.emailAddresses[0].value
+      : '')
+  )
+    .trim()
+    .toLowerCase();
+  const name = (
+    (typeof userInfoData?.name === 'string' ? userInfoData.name : '') ||
+    (typeof meData?.names?.[0]?.displayName === 'string'
+      ? meData.names[0].displayName
+      : '')
+  ).trim();
+
+  return {
+    email: email || undefined,
+    name: name || undefined,
+    photoUrl: userInfoPhoto || cleanUsablePhotoUrl(mePhoto),
+  };
+}
+
 function resolveAccountPhotoUrl(
   user: User | null,
   userEmail: string,
   contacts: WorkspaceContact[],
   savedAccounts: SavedWorkspaceAccount[]
 ): string | undefined {
-  const fromUser = (user?.photoURL || '').trim();
-  if (fromUser) return fromUser;
-  const fromProvider = (
-    user?.providerData?.find((p) => p && typeof p.photoURL === 'string' && p.photoURL.trim())
-      ?.photoURL || ''
-  ).trim();
-  if (fromProvider) return fromProvider;
   const normEmail = userEmail.trim().toLowerCase();
   if (normEmail) {
-    const fromContacts = (
+    const fromContacts = cleanUsablePhotoUrl(
       contacts.find(
-        (c) => c.photoUrl && c.email.trim().toLowerCase() === normEmail
-      )?.photoUrl || ''
-    ).trim();
+        (c) =>
+          Boolean(cleanUsablePhotoUrl(c.photoUrl)) &&
+          c.email.trim().toLowerCase() === normEmail
+      )?.photoUrl
+    );
     if (fromContacts) return fromContacts;
-    const fromSaved = (
+  }
+  const fromUser = cleanUsablePhotoUrl(user?.photoURL);
+  if (fromUser) return fromUser;
+  const fromProvider = cleanUsablePhotoUrl(
+    user?.providerData?.find((p) => p && cleanUsablePhotoUrl(p.photoURL))?.photoURL
+  );
+  if (fromProvider) return fromProvider;
+  if (normEmail) {
+    const fromSaved = cleanUsablePhotoUrl(
       savedAccounts.find(
-        (a) => a.photoUrl && a.email.trim().toLowerCase() === normEmail
-      )?.photoUrl || ''
-    ).trim();
+        (a) =>
+          Boolean(cleanUsablePhotoUrl(a.photoUrl)) &&
+          a.email.trim().toLowerCase() === normEmail
+      )?.photoUrl
+    );
     if (fromSaved) return fromSaved;
   }
   return undefined;
@@ -1075,9 +1158,10 @@ export default function App() {
         email,
         displayName: user?.displayName,
         photoUrl:
-          user?.photoURL ||
-          user?.providerData?.find((p) => p?.photoURL)?.photoURL ||
-          undefined,
+          cleanUsablePhotoUrl(user?.photoURL) ||
+          cleanUsablePhotoUrl(
+            user?.providerData?.find((p) => cleanUsablePhotoUrl(p?.photoURL))?.photoURL
+          ),
       })
     );
 
@@ -1115,23 +1199,76 @@ export default function App() {
     if (!token) return;
     setLoadingContacts(true);
     try {
-      const [personal, directory] = await Promise.all([
+      const [personal, directory, selfProfile] = await Promise.all([
         listContacts(token).catch((err) => {
           if (err instanceof WorkspaceAuthError) throw err;
           return [];
         }),
         listDirectoryPeople(token).catch(() => []),
+        fetchSelfProfilePhoto(token),
       ]);
-      const seen = new Set<string>();
-      const merged: WorkspaceContact[] = [];
-      for (const c of [...personal, ...directory]) {
-        const key = (c.email || c.resourceName).toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          merged.push(c);
+      const byKey = new Map<string, WorkspaceContact>();
+      const mergeContact = (c: WorkspaceContact) => {
+        const key = (c.email || c.resourceName).trim().toLowerCase();
+        if (!key) return;
+        const normalizedPhoto = cleanUsablePhotoUrl(c.photoUrl);
+        const existing = byKey.get(key);
+        if (!existing) {
+          byKey.set(key, {
+            ...c,
+            email: c.email.trim(),
+            photoUrl: normalizedPhoto,
+          });
+          return;
         }
+        const existingPhoto = cleanUsablePhotoUrl(existing.photoUrl);
+        byKey.set(key, {
+          ...existing,
+          name: existing.name || c.name,
+          phone: existing.phone || c.phone,
+          organization: existing.organization || c.organization,
+          jobTitle: existing.jobTitle || c.jobTitle,
+          photoUrl: existingPhoto || normalizedPhoto,
+        });
+      };
+
+      for (const c of [...personal, ...directory]) {
+        mergeContact(c);
       }
-      setContacts(merged);
+
+      const activeEmail = (userEmailRef.current || '').trim().toLowerCase();
+      const selfEmail = selfProfile.email || activeEmail;
+      if (
+        selfEmail &&
+        selfProfile.photoUrl &&
+        (!activeEmail || selfEmail === activeEmail)
+      ) {
+        const existingSelf = byKey.get(selfEmail);
+        if (existingSelf) {
+          byKey.set(selfEmail, {
+            ...existingSelf,
+            name: existingSelf.name || selfProfile.name || selfEmail,
+            photoUrl: selfProfile.photoUrl,
+          });
+        } else {
+          byKey.set(selfEmail, {
+            resourceName: 'people/me',
+            name: selfProfile.name || selfEmail,
+            email: selfEmail,
+            photoUrl: selfProfile.photoUrl,
+            source: 'directory',
+          });
+        }
+        setSavedAccounts(
+          upsertSavedAccount({
+            email: selfEmail,
+            displayName: selfProfile.name || undefined,
+            photoUrl: selfProfile.photoUrl,
+          })
+        );
+      }
+
+      setContacts(Array.from(byKey.values()));
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         handleAuthExpired();
@@ -2063,9 +2200,11 @@ export default function App() {
             email: nextUser.email,
             displayName: nextUser.displayName,
             photoUrl:
-              nextUser.photoURL ||
-              nextUser.providerData?.find((p) => p?.photoURL)?.photoURL ||
-              undefined,
+              cleanUsablePhotoUrl(nextUser.photoURL) ||
+              cleanUsablePhotoUrl(
+                nextUser.providerData?.find((p) => cleanUsablePhotoUrl(p?.photoURL))
+                  ?.photoURL
+              ),
           })
         );
       }
