@@ -102,12 +102,14 @@ export function upsertSavedAccount(account: {
 }): SavedWorkspaceAccount[] {
   const email = account.email.trim().toLowerCase();
   if (!email) return loadSavedAccounts();
-  const existing = loadSavedAccounts().filter((a) => a.email !== email);
+  const all = loadSavedAccounts();
+  const prev = all.find((a) => a.email === email);
+  const existing = all.filter((a) => a.email !== email);
   const next: SavedWorkspaceAccount[] = [
     {
       email,
-      displayName: (account.displayName || '').trim() || email.split('@')[0],
-      photoUrl: account.photoUrl || undefined,
+      displayName: (account.displayName || '').trim() || prev?.displayName || email.split('@')[0],
+      photoUrl: (account.photoUrl || '').trim() || prev?.photoUrl || undefined,
       lastUsedAt: Date.now(),
     },
     ...existing,

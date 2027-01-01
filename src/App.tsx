@@ -213,6 +213,37 @@ import {
   subscribeLocalLaunchFile,
 } from './lib/localLaunchQueue';
 
+function resolveAccountPhotoUrl(
+  user: User | null,
+  userEmail: string,
+  contacts: WorkspaceContact[],
+  savedAccounts: SavedWorkspaceAccount[]
+): string | undefined {
+  const fromUser = (user?.photoURL || '').trim();
+  if (fromUser) return fromUser;
+  const fromProvider = (
+    user?.providerData?.find((p) => p && typeof p.photoURL === 'string' && p.photoURL.trim())
+      ?.photoURL || ''
+  ).trim();
+  if (fromProvider) return fromProvider;
+  const normEmail = userEmail.trim().toLowerCase();
+  if (normEmail) {
+    const fromContacts = (
+      contacts.find(
+        (c) => c.photoUrl && c.email.trim().toLowerCase() === normEmail
+      )?.photoUrl || ''
+    ).trim();
+    if (fromContacts) return fromContacts;
+    const fromSaved = (
+      savedAccounts.find(
+        (a) => a.photoUrl && a.email.trim().toLowerCase() === normEmail
+      )?.photoUrl || ''
+    ).trim();
+    if (fromSaved) return fromSaved;
+  }
+  return undefined;
+}
+
 type ActiveModule =
   | 'mail'
   | 'calendar'
@@ -1043,7 +1074,10 @@ export default function App() {
       upsertSavedAccount({
         email,
         displayName: user?.displayName,
-        photoUrl: user?.photoURL,
+        photoUrl:
+          user?.photoURL ||
+          user?.providerData?.find((p) => p?.photoURL)?.photoURL ||
+          undefined,
       })
     );
 
@@ -2028,7 +2062,10 @@ export default function App() {
           upsertSavedAccount({
             email: nextUser.email,
             displayName: nextUser.displayName,
-            photoUrl: nextUser.photoURL,
+            photoUrl:
+              nextUser.photoURL ||
+              nextUser.providerData?.find((p) => p?.photoURL)?.photoURL ||
+              undefined,
           })
         );
       }
@@ -2434,6 +2471,12 @@ export default function App() {
 
   const userName = authUserName;
   const userEmail = authUserEmail;
+  const resolvedSelfPhotoUrl = resolveAccountPhotoUrl(
+    user,
+    userEmail,
+    contacts,
+    savedAccounts
+  );
   const ownPresenceMeta = PRESENCE_META[ownPresenceStatus];
 
   const allNavItems = [...primaryNavItems, ...toolNavItems];
@@ -2949,7 +2992,10 @@ export default function App() {
               <UserAvatar
                 name={userName}
                 email={userEmail}
-                photoUrl={user?.photoURL || undefined}
+                photoUrl={resolvedSelfPhotoUrl}
+                contacts={contacts}
+                selfEmail={userEmail}
+                selfPhotoUrl={resolvedSelfPhotoUrl}
                 presenceStatus={ownPresenceStatus}
                 size="sm"
               />
@@ -2986,17 +3032,15 @@ export default function App() {
                             onClick={() => handleSwitchOrAddAccount(acc.email)}
                             className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
                           >
-                            {acc.photoUrl ? (
-                              <img
-                                src={acc.photoUrl}
-                                alt={acc.displayName}
-                                className="h-6 w-6 shrink-0 rounded-full object-cover"
-                              />
-                            ) : (
-                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-200 text-[10px] font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-200">
-                                {(acc.displayName || acc.email).charAt(0).toUpperCase()}
-                              </span>
-                            )}
+                            <UserAvatar
+                              name={acc.displayName}
+                              email={acc.email}
+                              photoUrl={acc.photoUrl || undefined}
+                              contacts={contacts}
+                              selfEmail={userEmail}
+                              selfPhotoUrl={resolvedSelfPhotoUrl}
+                              size="xs"
+                            />
                             <span className="min-w-0 flex-1">
                               <span className="block truncate font-semibold leading-tight">
                                 {acc.displayName}
@@ -3627,7 +3671,7 @@ export default function App() {
               userName={userName}
               signature={preferences.signature}
               signaturePlacement={preferences.signaturePlacement}
-              selfPhotoUrl={user?.photoURL || null}
+              selfPhotoUrl={resolvedSelfPhotoUrl || null}
               contacts={contacts}
               searchQuery={searchQuery}
               readingPaneLayout={preferences.readingPaneLayout}
@@ -3797,7 +3841,7 @@ export default function App() {
               key={userEmail || 'anon'}
               token={token}
               userEmail={userEmail}
-              selfPhotoUrl={user?.photoURL || null}
+              selfPhotoUrl={resolvedSelfPhotoUrl || null}
               contacts={contacts}
               searchQuery={searchQuery}
               pinnedGroupEmails={preferences.pinnedGroupEmails}
@@ -3963,7 +4007,7 @@ export default function App() {
               contacts={contacts}
               userEmail={userEmail}
               userName={userName}
-              selfPhotoUrl={user?.photoURL || null}
+              selfPhotoUrl={resolvedSelfPhotoUrl || null}
               unreadBySpace={chatUnreadBySpace}
               onSpaceRead={handleChatSpaceRead}
               sidebarWidthPx={preferences.paneWidths.chatSidebarWidthPx}
@@ -4864,7 +4908,7 @@ export default function App() {
           contacts={contacts}
           userEmail={userEmail}
           userName={userName}
-          selfPhotoUrl={user?.photoURL || null}
+          selfPhotoUrl={resolvedSelfPhotoUrl || null}
           presenceByEmail={presenceByEmail}
           minimized={detachedChatMinimized}
           onToggleMinimized={(next) => {

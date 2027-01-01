@@ -2,6 +2,7 @@ import React from 'react';
 import { Calendar, CheckSquare, Mail, MonitorDown, Users, X } from 'lucide-react';
 import { SavedWorkspaceAccount } from '../lib/workspaceAuth';
 import { PWAInstallButton } from './PWAComponents';
+import { UserAvatar } from './UserAvatar';
 
 interface SignInScreenProps {
   onSignIn: () => void;
@@ -156,17 +157,12 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                           onClick={() => handleSelectAccount(acc.email)}
                           className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                         >
-                          {acc.photoUrl ? (
-                            <img
-                              src={acc.photoUrl}
-                              alt={acc.displayName}
-                              className="h-8 w-8 shrink-0 rounded-full object-cover"
-                            />
-                          ) : (
-                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0F6CBD]/15 text-xs font-bold text-[#0F6CBD] dark:bg-[#479EF5]/20 dark:text-[#479EF5]">
-                              {(acc.displayName || acc.email).charAt(0).toUpperCase()}
-                            </span>
-                          )}
+                          <UserAvatar
+                            name={acc.displayName}
+                            email={acc.email}
+                            photoUrl={acc.photoUrl || undefined}
+                            size="md"
+                          />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
                               {acc.displayName}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { WorkspaceContact } from '../lib/workspaceApis';
 
@@ -13,6 +13,8 @@ interface UserAvatarProps {
   size?: 'xs' | 'sm' | 'md' | 'lg';
   className?: string;
 }
+
+const SAVED_ACCOUNTS_KEY = 'zeno_saved_accounts_v1';
 
 const PALETTE = [
   { bg: '#E0F2FE', text: '#0369A1', darkBg: '#0C4A6E', darkText: '#7DD3FC' },
@@ -30,6 +32,43 @@ function hashString(str: string): number {
     h = (h * 31 + str.charCodeAt(i)) >>> 0;
   }
   return h;
+}
+
+function normalizeAvatarUrl(url?: string | null): string | undefined {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('http://')) {
+    return `https://${trimmed.slice('http://'.length)}`;
+  }
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function getSavedAccountPhotoUrl(targetEmail: string): string | undefined {
+  if (!targetEmail) return undefined;
+  try {
+    const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const match = parsed.find(
+      (item) =>
+        item &&
+        typeof item.email === 'string' &&
+        item.email.trim().toLowerCase() === targetEmail &&
+        typeof item.photoUrl === 'string' &&
+        item.photoUrl.trim()
+    );
+    return match ? normalizeAvatarUrl(match.photoUrl) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function getInitials(name?: string, email?: string): string {
@@ -62,26 +101,55 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   size = 'sm',
   className = '',
 }) => {
-  const [imgFailed, setImgFailed] = useState(false);
+  const targetEmail = (email || '').trim().toLowerCase();
+  const targetName = (name || '').trim().toLowerCase();
+  const normSelfEmail = (selfEmail || '').trim().toLowerCase();
+  const isSelf = Boolean(targetEmail && normSelfEmail && targetEmail === normSelfEmail);
 
-  const resolvedPhoto = useMemo(() => {
-    if (photoUrl) return photoUrl;
-    const targetEmail = (email || '').trim().toLowerCase();
-    if (selfEmail && selfPhotoUrl && targetEmail === selfEmail.trim().toLowerCase()) {
-      return selfPhotoUrl;
+  const [failedUrls, setFailedUrls] = useState<string[]>([]);
+
+  useEffect(() => {
+    setFailedUrls([]);
+  }, [targetEmail, targetName]);
+
+  const photoCandidates = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const push = (raw?: string | null) => {
+      const clean = normalizeAvatarUrl(raw);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        list.push(clean);
+      }
+    };
+
+    push(photoUrl);
+    if (isSelf) {
+      push(selfPhotoUrl);
     }
-    if (!contacts || contacts.length === 0) return undefined;
-    if (targetEmail) {
-      const byEmail = contacts.find((c) => c.email.toLowerCase() === targetEmail && c.photoUrl);
-      if (byEmail?.photoUrl) return byEmail.photoUrl;
+    if (contacts && contacts.length > 0) {
+      if (targetEmail) {
+        for (const c of contacts) {
+          if (c.photoUrl && c.email.trim().toLowerCase() === targetEmail) {
+            push(c.photoUrl);
+          }
+        }
+      }
+      if (targetName) {
+        for (const c of contacts) {
+          if (c.photoUrl && c.name.trim().toLowerCase() === targetName) {
+            push(c.photoUrl);
+          }
+        }
+      }
     }
-    const targetName = (name || '').trim().toLowerCase();
-    if (targetName) {
-      const byName = contacts.find((c) => c.name.toLowerCase() === targetName && c.photoUrl);
-      if (byName?.photoUrl) return byName.photoUrl;
+    if (isSelf) {
+      push(getSavedAccountPhotoUrl(targetEmail));
     }
-    return undefined;
-  }, [photoUrl, email, name, contacts, selfEmail, selfPhotoUrl]);
+    return list;
+  }, [photoUrl, isSelf, selfPhotoUrl, contacts, targetEmail, targetName]);
+
+  const resolvedPhoto = photoCandidates.find((u) => !failedUrls.includes(u));
 
   const sizeClass =
     size === 'xs'
@@ -114,12 +182,17 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
 
   return (
     <div className={`relative inline-flex shrink-0 ${className}`} title={titleText}>
-      {resolvedPhoto && !imgFailed ? (
+      {resolvedPhoto ? (
         <img
           src={resolvedPhoto}
           alt={name || email || 'Utente'}
           referrerPolicy="no-referrer"
-          onError={() => setImgFailed(true)}
+          decoding="async"
+          onError={() => {
+            setFailedUrls((prev) =>
+              prev.includes(resolvedPhoto) ? prev : [...prev, resolvedPhoto]
+            );
+          }}
           className={`${sizeClass} shrink-0 rounded-full object-cover ring-1 ring-slate-200/80 dark:ring-slate-700`}
         />
       ) : (
