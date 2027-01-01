@@ -8,9 +8,13 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.5.2',
-  updatedAtIso: '2026-12-30T09:51:00.000Z',
+  version: '2.5.3',
+  updatedAtIso: '2027-01-01T15:44:00.000Z',
   changes: [
+    'PeopleView: idratazione locale resiliente degli allegati in Contesto conversazione (findThreadInLocalMailCache + fetch on-demand limitato sulla conversazione selezionata) e spunte azzurre coerenti sull\'ultimo messaggio inviato.',
+    'MailView: invalidazione immediata delle categorie secondarie su avanzamento historyId per azzerare il ritardo di circa 1 minuto sui contatori non letti.',
+    'Avatar account: risoluzione multi-sorgente con recupero live del profilo (people/me e userinfo), filtro delle sagome predefinite Google e protezione da sovrascrittura in workspaceAuth.ts.',
+    'Composizione email: editor schizzi e annotazioni inline (EmailSketchModal.tsx + ComposeModal.tsx) con supporto penna/gomma/touch/Apple Pencil ed esportazione PNG (con fallback WebP).',
     'Calendar / La mia giornata: selezione dei calendari attivi sincronizzata in tempo reale tramite zeno_cal_state_v1:<account>.selectedCalIds, con layer Festività sempre attivo, filtro compatto in Agenda di oggi e fetch incrementale solo dei calendari mancanti.',
     'Mail: badge/icone compatte del tipo allegato (PDF, DOCX, XLSX, DXF, IMG, archivi, ecc.) con deduplica e contatore +N sulla riga email, senza chiamate di rete extra.',
     'Mail: mittente e oggetto delle email nuove/non lette in MAIUSCOLO con tracking leggibile, mantenendo dimensioni, grassetto e colori del tema attivo.',
