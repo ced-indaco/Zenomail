@@ -23,6 +23,7 @@ import {
   Minus,
   MonitorUp,
   Paperclip,
+  PenTool,
   RotateCcw,
   Save,
   Send,
@@ -57,6 +58,11 @@ import {
   saveFollowUp,
 } from '../lib/followUpService';
 import { askGeminiAssist } from '../lib/geminiClient';
+import {
+  EmailSketchModal,
+  type EmailSketchInsertResult,
+  type SketchImageOption,
+} from './EmailSketchModal';
 import {
   downloadDriveFileAsBlob,
   DriveFile,
@@ -1443,6 +1449,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     performAutoSave,
   ]);
 
+  const [sketchModalState, setSketchModalState] = useState<{
+    open: boolean;
+    mode: 'new' | 'annotate';
+    images: SketchImageOption[];
+    initialImageId: string | null;
+  }>({
+    open: false,
+    mode: 'new',
+    images: [],
+    initialImageId: null,
+  });
+
   if (!open || !initial) return null;
 
   const restoreOrCreateEditorRange = (): {
@@ -2199,6 +2217,120 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     clone.querySelectorAll('[data-zeno-quote="1"], [data-zeno-sig="1"]').forEach((el) => el.remove());
     return (clone.innerText || clone.textContent || '').trim();
   }, []);
+
+  const cleanupTempSketchIds = () => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.querySelectorAll('img[data-zeno-sketch-id]').forEach((img) => {
+      img.removeAttribute('data-zeno-sketch-id');
+    });
+  };
+
+  const openSketchModal = (explicitImg?: HTMLImageElement | null) => {
+    if (isCollabReadOnly) return;
+    const editor = editorRef.current;
+    if (!editor) return;
+    saveEditorSelection();
+    cleanupTempSketchIds();
+
+    const collected: SketchImageOption[] = [];
+    const seenImgs = new Set<HTMLImageElement>();
+    const pushImg = (img: HTMLImageElement) => {
+      if (seenImgs.has(img)) return;
+      const src = (img.getAttribute('src') || img.src || '').trim();
+      if (!src) return;
+      seenImgs.add(img);
+      const id = `sk-${collected.length + 1}`;
+      img.setAttribute('data-zeno-sketch-id', id);
+      collected.push({
+        id,
+        src,
+        alt: (img.alt || '').trim() || `Immagine ${collected.length + 1}`,
+        width: img.naturalWidth || img.width || undefined,
+        height: img.naturalHeight || img.height || undefined,
+      });
+    };
+
+    if (explicitImg && editor.contains(explicitImg)) {
+      pushImg(explicitImg);
+    }
+
+    editor.querySelectorAll('img').forEach((node) => {
+      if (node.closest('[data-zeno-sig="1"], [data-zeno-quote="1"]')) return;
+      pushImg(node);
+    });
+
+    const explicitId =
+      explicitImg && explicitImg.getAttribute('data-zeno-sketch-id')
+        ? explicitImg.getAttribute('data-zeno-sketch-id')
+        : null;
+
+    setSketchModalState({
+      open: true,
+      mode: explicitId ? 'annotate' : 'new',
+      images: collected,
+      initialImageId: explicitId || collected[0]?.id || null,
+    });
+  };
+
+  const handleCloseSketchModal = () => {
+    cleanupTempSketchIds();
+    setSketchModalState((prev) => ({ ...prev, open: false }));
+  };
+
+  const handleInsertSketch = (result: EmailSketchInsertResult) => {
+    const editor = editorRef.current;
+    if (!editor || !result.dataUrl.startsWith('data:image/')) {
+      cleanupTempSketchIds();
+      return;
+    }
+    const doc = editor.ownerDocument;
+    const win = doc.defaultView || window;
+
+    if (result.replaceImageId) {
+      const existing = editor.querySelector(
+        `img[data-zeno-sketch-id="${result.replaceImageId}"]`
+      ) as HTMLImageElement | null;
+      if (existing) {
+        existing.src = result.dataUrl;
+        existing.alt = result.alt || 'Immagine annotata';
+        existing.style.maxWidth = '100%';
+        existing.style.height = 'auto';
+        existing.style.display = 'block';
+        cleanupTempSketchIds();
+        setBodyVersion((v) => v + 1);
+        win.requestAnimationFrame(() => selectEditorImage(existing));
+        return;
+      }
+    }
+
+    cleanupTempSketchIds();
+    const img = doc.createElement('img');
+    img.src = result.dataUrl;
+    img.alt = result.alt || 'Bozzetto';
+    img.setAttribute('style', 'max-width:100%;height:auto;display:block;');
+
+    const ctx = restoreOrCreateEditorRange();
+    if (ctx) {
+      ctx.range.deleteContents();
+      ctx.range.insertNode(img);
+      ctx.range.setStartAfter(img);
+      ctx.range.collapse(true);
+      ctx.sel.removeAllRanges();
+      ctx.sel.addRange(ctx.range);
+    } else {
+      const anchor =
+        editor.querySelector('[data-zeno-sig="1"]') ||
+        editor.querySelector('[data-zeno-quote="1"]');
+      if (anchor && anchor.parentNode === editor) {
+        editor.insertBefore(img, anchor);
+      } else {
+        editor.appendChild(img);
+      }
+    }
+    setBodyVersion((v) => v + 1);
+    win.requestAnimationFrame(() => selectEditorImage(img));
+  };
 
   const handleSendNow = async (skipAttachmentCheck = false) => {
     if (!to.trim() || submitting) return;
@@ -3351,6 +3483,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </button>
             <button
               type="button"
+              disabled={isCollabReadOnly}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveEditorSelection();
+              }}
+              onClick={() => openSketchModal()}
+              className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
+              title="Disegna un bozzetto inline o annota un'immagine"
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Disegno</span>
+            </button>
+            <button
+              type="button"
               onMouseDown={(e) => {
                 e.preventDefault();
                 saveEditorSelection();
@@ -4373,6 +4519,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      openSketchModal(selectedImageRef.current);
+                    }}
+                    title="Annota immagine"
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-blue-50 hover:text-[#0F6CBD] dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-[#479EF5]"
+                  >
+                    <PenTool className="h-3 w-3" />
+                    <span>Annota</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
                       removeSelectedImage();
                     }}
                     title="Rimuovi immagine"
@@ -4476,6 +4634,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         extraAllowedEmails={
           collabDraft ? [collabDraft.ownerEmail, ...collabDraft.collaborators.map((c) => c.email)] : []
         }
+        onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
+      />
+      <EmailSketchModal
+        open={sketchModalState.open}
+        mode={sketchModalState.mode}
+        images={sketchModalState.images}
+        initialImageId={sketchModalState.initialImageId}
+        onClose={handleCloseSketchModal}
+        onInsert={handleInsertSketch}
         onNotify={(msg, type) => onNotify(msg, type === 'error' ? 'error' : 'success')}
       />
     </div>
