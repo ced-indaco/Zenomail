@@ -30,6 +30,7 @@ import { createContact, deleteContact, WorkspaceContact } from '../lib/workspace
 import { listThreads, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
+import { ContactContextSections } from './ContactContextSections';
 import { UserAvatar } from './UserAvatar';
 
 interface ContactsViewProps {
@@ -858,6 +859,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   )}
                 </div>
               )}
+
+              <ContactContextSections
+                contact={selected}
+                allContacts={contacts}
+                recentThreads={recentThreads}
+                token={token}
+                userEmail={userEmail}
+                onOpenThreadInMail={onOpenThreadInMail}
+                onAuthExpired={onAuthExpired}
+              />
 
               {selected.source === 'personal' && (
                 <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800">
