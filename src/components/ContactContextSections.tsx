@@ -124,8 +124,12 @@ const inFlightNotes = new Map<string, Promise<ZenoNote[]>>();
 const inFlightTasks = new Map<string, Promise<Array<{ task: WorkspaceTask; listTitle: string }>>>();
 const inFlightEvents = new Map<string, Promise<WorkspaceEvent[]>>();
 const FAILED_THREAD_RETRY_MS = 60 * 1000;
+interface ThreadFetchOutcome {
+  thread: ThreadSummary | null;
+  error: string;
+}
 const fetchedThreadCache = new Map<string, ThreadSummary>();
-const inFlightThreadFetches = new Map<string, Promise<ThreadSummary | null>>();
+const inFlightThreadFetches = new Map<string, Promise<ThreadFetchOutcome>>();
 const failedThreadAttempts = new Map<string, number>();
 
 interface DocsDiagnostics {
@@ -218,6 +222,66 @@ function containsFullName(haystack: string, normalizedFullName: string): boolean
   if (words.length < 2 || normalizedFullName.length < 6) return false;
   const escaped = normalizedFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`).test(haystack);
+}
+
+/**
+ * Strictly validates that a ThreadSummary belongs to the active contact via exact email aliases
+ * or via an explicit thread ID belonging to one of the contact's matched lifecycles/projects.
+ * Never admits stale threads belonging to a previously selected contact (even on the same domain).
+ */
+function threadBelongsToContact(
+  th: ThreadSummary | null | undefined,
+  emailAliases: Set<string>,
+  verifiedLifecycleThreadIds?: Set<string>
+): boolean {
+  if (!th || !th.id) return false;
+  const normId = normalizeThreadId(th.id);
+  if (verifiedLifecycleThreadIds && verifiedLifecycleThreadIds.has(normId)) return true;
+  if (
+    verifiedLifecycleThreadIds &&
+    th.lastMessage?.threadId &&
+    verifiedLifecycleThreadIds.has(normalizeThreadId(th.lastMessage.threadId))
+  ) {
+    return true;
+  }
+  if (emailAliases.size === 0) return false;
+
+  const hasAliasInList = (emails: string[]): boolean => emails.some((e) => emailAliases.has(e));
+  const checkMsg = (
+    m?: {
+      from?: string;
+      fromEmail?: string;
+      to?: string;
+      cc?: string;
+      bcc?: string;
+      deliveredTo?: string;
+    } | null
+  ): boolean => {
+    if (!m) return false;
+    const from = extractBareEmail(m.fromEmail || m.from);
+    if (from && emailAliases.has(from)) return true;
+    const recips = [
+      ...extractEmailList(m.to),
+      ...extractEmailList(m.cc),
+      ...extractEmailList(m.bcc),
+      ...extractEmailList(m.deliveredTo),
+    ];
+    return hasAliasInList(recips);
+  };
+
+  if (checkMsg(th.lastMessage)) return true;
+  if (Array.isArray(th.messages) && th.messages.some(checkMsg)) return true;
+  if (
+    Array.isArray(th.messageToList) &&
+    th.messageToList.some((entry) => {
+      const from = extractBareEmail(entry?.fromEmail);
+      if (from && emailAliases.has(from)) return true;
+      return hasAliasInList(extractEmailList(entry?.to));
+    })
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isSafeHttpUrl(url?: string | null): boolean {
@@ -802,6 +866,11 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
 
   const sessionKey = makeSessionKey(userEmail, token);
   const mountedRef = useRef(true);
+  const activeSessionKeyRef = useRef(sessionKey);
+  activeSessionKeyRef.current = sessionKey;
+  const activeContactKeyRef = useRef('');
+  const docsRequestIdRef = useRef(0);
+  const activeLifecycleSubKeyRef = useRef('');
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -837,7 +906,10 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
 
   // Read-only Firestore subscriptions already present in Zeno Mail
   const [lifecycles, setLifecycles] = useState<ZenoEmailLifecycle[]>([]);
-  const [projectItemsByCaseId, setProjectItemsByCaseId] = useState<Record<string, ZenoProjectItem[]>>({});
+  const [projectItemsState, setProjectItemsState] = useState<{
+    subKey: string;
+    byCaseId: Record<string, ZenoProjectItem[]>;
+  }>({ subKey: '', byCaseId: {} });
   const [sharedNotes, setSharedNotes] = useState<ZenoSharedNoteDoc[]>([]);
 
   // Session-cached API reads (auto-loaded once per session, refreshable cleanly)
@@ -884,8 +956,11 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         ? rawDomain
         : '';
 
+    const verifiedRecentThreads = recentThreads.filter((t) =>
+      threadBelongsToContact(t, emailAliases)
+    );
     const recentThreadIds = new Set<string>();
-    for (const t of recentThreads) {
+    for (const t of verifiedRecentThreads) {
       if (t.id) recentThreadIds.add(normalizeThreadId(t.id));
     }
 
@@ -923,6 +998,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       fullNameNorm,
       emailAliases,
       externalDomain,
+      verifiedRecentThreads,
       recentThreadIds,
       hasExactEmail,
       hasEmailInList,
@@ -932,11 +1008,24 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, [contact.email, contact.name, allContacts, recentThreads, selfDomain]);
 
+  // Unique key for active account + contact (updated synchronously on every render)
+  const contactKey = useMemo(
+    () =>
+      `${(userEmail || 'default').trim().toLowerCase()}::${contact.resourceName || ''}::${
+        baseMatcher.primaryEmail || ''
+      }::${baseMatcher.fullNameNorm || 'unknown'}`,
+    [userEmail, contact.resourceName, baseMatcher.primaryEmail, baseMatcher.fullNameNorm]
+  );
+  activeContactKeyRef.current = contactKey;
+
   // Read-only Firestore subscriptions (mounted once per userEmail)
   useEffect(() => {
     if (!userEmail.trim()) return;
+    let active = true;
     const unsubLifecycles = subscribeEmailLifecycles({
-      onUpdate: (items) => setLifecycles(items),
+      onUpdate: (items) => {
+        if (active) setLifecycles(items);
+      },
       onError: () => {
         // Degrade silently in read-only contact context
       },
@@ -944,6 +1033,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     const unsubNotes = subscribeSharedNotes({
       userEmail,
       onUpdate: ({ sharedWithMe, ownedSharedById }) => {
+        if (!active) return;
         const ownedList = Object.values(ownedSharedById);
         const byId = new Map<string, ZenoSharedNoteDoc>();
         for (const n of [...ownedList, ...sharedWithMe]) {
@@ -956,12 +1046,13 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       },
     });
     return () => {
+      active = false;
       unsubLifecycles();
       unsubNotes();
     };
   }, [userEmail]);
 
-  // 1) Progetti e lifecycle matching (all matched IDs feed docs/threads; top 5 shown in panel)
+  // 1) Progetti e lifecycle matching (uses only verifiedRecentThreads so stale ContactsView threads never leak)
   const { allMatchedLifecycleIds, matchedLifecycles } = useMemo<{
     allMatchedLifecycleIds: Set<string>;
     matchedLifecycles: ProjectContextItem[];
@@ -1015,7 +1106,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, [lifecycles, baseMatcher, normUserEmail]);
 
-  // Subscribe read-only to project items of the top 4 matched lifecycles/projects
+  // Subscribe read-only to project items of the top 4 matched lifecycles/projects (strictly scoped by subKey)
   const matchedLifecycleSubKey = useMemo(
     () =>
       matchedLifecycles
@@ -1024,18 +1115,52 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         .join('|'),
     [matchedLifecycles]
   );
+  activeLifecycleSubKeyRef.current = `${contactKey}::${matchedLifecycleSubKey}`;
+
+  const projectItemsByCaseId = useMemo<Record<string, ZenoProjectItem[]>>(() => {
+    const expectedSubKey = `${contactKey}::${matchedLifecycleSubKey}`;
+    if (projectItemsState.subKey !== expectedSubKey) return {};
+    const filtered: Record<string, ZenoProjectItem[]> = {};
+    for (const [caseId, items] of Object.entries(projectItemsState.byCaseId)) {
+      if (allMatchedLifecycleIds.has(caseId)) {
+        filtered[caseId] = items;
+      }
+    }
+    return filtered;
+  }, [projectItemsState, contactKey, matchedLifecycleSubKey, allMatchedLifecycleIds]);
 
   useEffect(() => {
+    const expectedSubKey = `${contactKey}::${matchedLifecycleSubKey}`;
     const targets = matchedLifecycles.slice(0, 4);
     if (targets.length === 0) {
-      setProjectItemsByCaseId({});
+      setProjectItemsState({ subKey: expectedSubKey, byCaseId: {} });
       return;
     }
+    let active = true;
+    const allowedIds = new Set(targets.map((t) => t.id));
+    // Immediately clear items from previous contact's lifecycles
+    setProjectItemsState((prev) =>
+      prev.subKey === expectedSubKey ? prev : { subKey: expectedSubKey, byCaseId: {} }
+    );
     const unsubs = targets.map((t) =>
       subscribeProjectItems(
         t.id,
         (items) => {
-          setProjectItemsByCaseId((prev) => ({ ...prev, [t.id]: items }));
+          if (
+            !active ||
+            !mountedRef.current ||
+            activeLifecycleSubKeyRef.current !== expectedSubKey ||
+            !allowedIds.has(t.id)
+          ) {
+            return;
+          }
+          setProjectItemsState((prev) => ({
+            subKey: expectedSubKey,
+            byCaseId:
+              prev.subKey === expectedSubKey
+                ? { ...prev.byCaseId, [t.id]: items }
+                : { [t.id]: items },
+          }));
         },
         () => {
           // ignore
@@ -1044,43 +1169,46 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       )
     );
     return () => {
+      active = false;
       for (const u of unsubs) u();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchedLifecycleSubKey]);
+  }, [contactKey, matchedLifecycleSubKey]);
 
-  // Unified thread ID set preserving original ID casing and prioritizing recentThreads + hasAttachments
-  const { allContactThreadIds, rawThreadIdByNorm, lifecycleThreadCount } = useMemo(() => {
+  // Unified verified thread ID set: verifiedRecentThreads + matched lifecycles + active project items
+  const { allContactThreadIds, verifiedLifecycleThreadIds, rawThreadIdByNorm, lifecycleThreadCount } = useMemo(() => {
     const rawMap = new Map<string, string>();
-    const addId = (raw?: string | null) => {
+    const lcThreadIds = new Set<string>();
+    const addId = (raw: string | null | undefined, fromLifecycle: boolean) => {
       const trimmed = (raw || '').trim();
       if (!trimmed) return;
       const norm = normalizeThreadId(trimmed);
       if (!rawMap.has(norm)) rawMap.set(norm, trimmed);
+      if (fromLifecycle) lcThreadIds.add(norm);
     };
 
-    for (const t of recentThreads) addId(t.id);
+    for (const t of baseMatcher.verifiedRecentThreads) addId(t.id, false);
 
     let lcCount = 0;
     for (const lc of lifecycles) {
       if (!allMatchedLifecycleIds.has(lc.id)) continue;
       if (lc.gmailThreadId) {
-        addId(lc.gmailThreadId);
+        addId(lc.gmailThreadId, true);
         lcCount += 1;
       }
       for (const tid of lc.linkedThreadIds || []) {
         if (tid) {
-          addId(tid);
+          addId(tid, true);
           lcCount += 1;
         }
       }
       const pItems = projectItemsByCaseId[lc.id] || [];
       for (const item of pItems) {
         if (item.kind === 'thread' && item.refId) {
-          addId(item.refId);
+          addId(item.refId, true);
           lcCount += 1;
         } else if (item.kind === 'attachment' && item.secondaryRefId) {
-          addId(item.secondaryRefId);
+          addId(item.secondaryRefId, true);
           lcCount += 1;
         }
       }
@@ -1088,10 +1216,11 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
 
     return {
       allContactThreadIds: new Set<string>(rawMap.keys()),
+      verifiedLifecycleThreadIds: lcThreadIds,
       rawThreadIdByNorm: rawMap,
       lifecycleThreadCount: lcCount,
     };
-  }, [recentThreads, lifecycles, allMatchedLifecycleIds, projectItemsByCaseId]);
+  }, [baseMatcher.verifiedRecentThreads, lifecycles, allMatchedLifecycleIds, projectItemsByCaseId]);
 
   const linkedTaskIdsFromLifecycles = useMemo(() => {
     const taskIds = new Set<string>();
@@ -1106,18 +1235,13 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     return taskIds;
   }, [lifecycles, allMatchedLifecycleIds, projectItemsByCaseId]);
 
-  const contactKey = useMemo(
-    () =>
-      `${(userEmail || 'default').trim().toLowerCase()}::${
-        baseMatcher.primaryEmail || baseMatcher.fullNameNorm || contact.resourceName || 'unknown'
-      }`,
-    [userEmail, baseMatcher.primaryEmail, baseMatcher.fullNameNorm, contact.resourceName]
-  );
-
-  // Include recentThreads IDs + hasAttachments flags so hydration re-evaluates when recentThreads arrives
+  // Include verified recentThreads IDs + hasAttachments flags so hydration re-evaluates when ContactsView updates
   const recentThreadsHydrateKey = useMemo(
-    () => recentThreads.map((t) => `${t.id}:${t.hasAttachments ? 1 : 0}`).join(','),
-    [recentThreads]
+    () =>
+      baseMatcher.verifiedRecentThreads
+        .map((t) => `${t.id}:${t.hasAttachments ? 1 : 0}`)
+        .join(','),
+    [baseMatcher.verifiedRecentThreads]
   );
 
   const threadIdsKey = useMemo(
@@ -1125,30 +1249,55 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     [allContactThreadIds]
   );
 
-  const hydratedThreadsById = useMemo(
-    () => (hydratedState.contactKey === contactKey ? hydratedState.map : {}),
-    [hydratedState, contactKey]
-  );
+  // Strictly scope hydratedThreadsById during render: must match active contactKey AND pass ownership check
+  const hydratedThreadsById = useMemo<Record<string, ThreadSummary>>(() => {
+    if (hydratedState.contactKey !== contactKey) return {};
+    const scoped: Record<string, ThreadSummary> = {};
+    for (const [k, th] of Object.entries(hydratedState.map)) {
+      if (threadBelongsToContact(th, baseMatcher.emailAliases, verifiedLifecycleThreadIds)) {
+        scoped[k] = th;
+      }
+    }
+    return scoped;
+  }, [hydratedState, contactKey, baseMatcher.emailAliases, verifiedLifecycleThreadIds]);
 
+  const activeDiag = hydratedState.contactKey === contactKey ? hydratedState.diag : EMPTY_DOCS_DIAG;
   const docsRefreshTick = hydratedState.contactKey === contactKey ? hydratedState.refreshTick : 0;
 
-  // Hydrate documents:
-  // 1) Instant reuse of module fetchedThreadCache (never lost across threadIdsKey changes)
-  // 2) Passive read-only IDB scan across both `threads` and `folders` stores
-  // 3) Prioritized bounded getThread (max 4, hasAttachments === true first, in-flight deduplicated)
+  // Hydrate documents with strict contactKey + monotonic requestId guards so late responses can NEVER leak
   useEffect(() => {
     let active = true;
+    const reqId = ++docsRequestIdRef.current;
+    const reqContactKey = contactKey;
     const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
+    const emailAliasesSnapshot = new Set(baseMatcher.emailAliases);
+    const lcThreadIdsSnapshot = new Set(verifiedLifecycleThreadIds);
+    const verifiedRecentSnapshot = baseMatcher.verifiedRecentThreads;
     const prioritizedNormIds = Array.from(allContactThreadIds).slice(0, 24);
     const targetIds = new Set<string>(prioritizedNormIds);
 
-    if (targetIds.size === 0 && baseMatcher.emailAliases.size === 0) {
-      setHydratedState((prev) => ({
-        contactKey,
-        map: {},
-        diag: { ...EMPTY_DOCS_DIAG, contactKey },
-        refreshTick: prev.contactKey === contactKey ? prev.refreshTick : 0,
-      }));
+    const isStillCurrent = () =>
+      active &&
+      mountedRef.current &&
+      activeContactKeyRef.current === reqContactKey &&
+      docsRequestIdRef.current === reqId;
+
+    const belongsToThisRequest = (th?: ThreadSummary | null) =>
+      threadBelongsToContact(th, emailAliasesSnapshot, lcThreadIdsSnapshot);
+
+    // Synchronously clear previous contact's hydrated map on contactKey switch
+    setHydratedState((prev) =>
+      prev.contactKey === reqContactKey
+        ? prev
+        : {
+            contactKey: reqContactKey,
+            map: {},
+            diag: { ...EMPTY_DOCS_DIAG, contactKey: reqContactKey },
+            refreshTick: 0,
+          }
+    );
+
+    if (targetIds.size === 0 && emailAliasesSnapshot.size === 0) {
       setHydratingDocs(false);
       return;
     }
@@ -1160,7 +1309,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       (x.hasAttachments ? 1 : 0);
 
     const mergeBest = (target: Map<string, ThreadSummary>, th?: ThreadSummary | null) => {
-      if (!th || !th.id) return;
+      if (!th || !th.id || !belongsToThisRequest(th)) return;
       const k = normalizeThreadId(th.id);
       const prev = target.get(k);
       if (!prev || scoreThread(th) > scoreThread(prev)) {
@@ -1195,14 +1344,14 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         const scanResult = await scanLocalMailCacheForContact({
           accountKey,
           targetIds,
-          emailAliases: baseMatcher.emailAliases,
+          emailAliases: emailAliasesSnapshot,
         }).catch(() => ({ threads: [] as ThreadSummary[], entriesScanned: 0 }));
 
-        if (!active) return;
+        if (!isStillCurrent()) return;
 
         const merged = new Map<string, ThreadSummary>();
-        // Keep anything already fetched in memory for this account & contact
-        for (const t of recentThreads) mergeBest(merged, t);
+        // Every single source is strictly re-validated by belongsToThisRequest
+        for (const t of verifiedRecentSnapshot) mergeBest(merged, t);
         for (const normId of prioritizedNormIds) {
           const cachedMem = fetchedThreadCache.get(`${accountKey}::${normId}`);
           if (cachedMem) mergeBest(merged, cachedMem);
@@ -1210,14 +1359,14 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         for (const t of directResults) mergeBest(merged, t);
         for (const t of scanResult.threads) mergeBest(merged, t);
 
-        // Also include any fetchedThreadCache entry matching scanned threads by ID
         for (const t of scanResult.threads) {
           const normId = normalizeThreadId(t.id);
           const cachedMem = fetchedThreadCache.get(`${accountKey}::${normId}`);
           if (cachedMem) mergeBest(merged, cachedMem);
         }
 
-        const commitMerged = (extra?: Partial<DocsDiagnostics>) => {
+        const commitMerged = () => {
+          if (!isStillCurrent()) return;
           const nextObj: Record<string, ThreadSummary> = {};
           let hydratedCount = 0;
           let hasAttachmentsFlagCount = 0;
@@ -1227,8 +1376,15 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
             if (v.hasAttachments) hasAttachmentsFlagCount += 1;
           });
           setHydratedState((prev) => {
-            const combined: Record<string, ThreadSummary> =
-              prev.contactKey === contactKey ? { ...prev.map } : {};
+            if (activeContactKeyRef.current !== reqContactKey || docsRequestIdRef.current !== reqId) {
+              return prev;
+            }
+            const combined: Record<string, ThreadSummary> = {};
+            if (prev.contactKey === reqContactKey) {
+              for (const [k, v] of Object.entries(prev.map)) {
+                if (belongsToThisRequest(v)) combined[k] = v;
+              }
+            }
             for (const [k, v] of Object.entries(nextObj)) {
               const cur = combined[k];
               if (!cur || scoreThread(v) >= scoreThread(cur)) {
@@ -1236,12 +1392,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
               }
             }
             return {
-              contactKey,
+              contactKey: reqContactKey,
               map: combined,
-              refreshTick: prev.contactKey === contactKey ? prev.refreshTick : 0,
+              refreshTick: prev.contactKey === reqContactKey ? prev.refreshTick : 0,
               diag: {
-                contactKey,
-                recentCount: recentThreads.length,
+                contactKey: reqContactKey,
+                recentCount: verifiedRecentSnapshot.length,
                 lifecycleThreadCount,
                 cacheEntriesScanned: scanResult.entriesScanned,
                 cacheMatches: scanResult.threads.length,
@@ -1254,7 +1410,6 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
                 fetchSucceeded,
                 fetchFailed,
                 lastError,
-                ...extra,
               },
             };
           });
@@ -1267,7 +1422,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         const now = Date.now();
         const candidateNormIds = Array.from(
           new Set([
-            ...recentThreads.map((t) => normalizeThreadId(t.id)),
+            ...verifiedRecentSnapshot.map((t) => normalizeThreadId(t.id)),
             ...prioritizedNormIds,
           ])
         ).filter((normId) => {
@@ -1295,27 +1450,29 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         fetchAttempted = toFetch.length;
         if (toFetch.length === 0) return;
 
-        const fetchedResults = await Promise.all(
-          toFetch.map(async (normId) => {
+        const fetchedOutcomes = await Promise.all(
+          toFetch.map(async (normId): Promise<ThreadFetchOutcome> => {
             const cacheKey = `${accountKey}::${normId}`;
             const rawId = rawThreadIdByNorm.get(normId) || normId;
             let p = inFlightThreadFetches.get(cacheKey);
             if (!p) {
               p = getThread(token, rawId)
-                .then((th) => {
+                .then((th): ThreadFetchOutcome => {
                   if (th && th.id) {
                     fetchedThreadCache.set(cacheKey, th);
                     failedThreadAttempts.delete(cacheKey);
-                  } else {
-                    failedThreadAttempts.set(cacheKey, Date.now());
+                    return { thread: th, error: '' };
                   }
-                  return th;
+                  failedThreadAttempts.set(cacheKey, Date.now());
+                  return { thread: null, error: 'Risposta thread vuota' };
                 })
-                .catch((err) => {
+                .catch((err): ThreadFetchOutcome => {
                   if (err instanceof WorkspaceAuthError) throw err;
                   failedThreadAttempts.set(cacheKey, Date.now());
-                  lastError = err instanceof Error ? err.message : 'Errore recupero thread';
-                  return null;
+                  return {
+                    thread: null,
+                    error: err instanceof Error ? err.message : 'Errore recupero thread',
+                  };
                 })
                 .finally(() => {
                   inFlightThreadFetches.delete(cacheKey);
@@ -1326,28 +1483,30 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           })
         );
 
+        if (!isStillCurrent()) return;
+
         let changed = false;
-        for (const th of fetchedResults) {
-          if (th && th.id) {
-            mergeBest(merged, th);
+        for (const outcome of fetchedOutcomes) {
+          if (outcome.thread && outcome.thread.id && belongsToThisRequest(outcome.thread)) {
+            mergeBest(merged, outcome.thread);
             fetchSucceeded += 1;
             changed = true;
           } else {
             fetchFailed += 1;
+            if (outcome.error) lastError = outcome.error;
           }
         }
-        if (!active) return;
         if (changed || fetchFailed > 0) {
           commitMerged();
         }
       } catch (err) {
-        if (err instanceof WorkspaceAuthError && active) {
+        if (err instanceof WorkspaceAuthError && isStillCurrent()) {
           onAuthExpired();
-        } else {
+        } else if (isStillCurrent()) {
           lastError = err instanceof Error ? err.message : 'Errore idratazione documenti';
         }
       } finally {
-        if (active) setHydratingDocs(false);
+        if (isStillCurrent()) setHydratingDocs(false);
       }
     };
 
@@ -1396,15 +1555,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           inFlightNotes.set(sessionKey, p);
         }
         const notes = await p;
-        if (mountedRef.current) setDriveNotes(notes);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setDriveNotes(notes);
+        }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
-        } else if (mountedRef.current) {
+        } else if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
           setDriveNotes([]);
         }
       } finally {
-        if (mountedRef.current) setLoadingDriveNotes(false);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setLoadingDriveNotes(false);
+        }
       }
     },
     [token, sessionKey, onAuthExpired]
@@ -1451,15 +1614,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           inFlightTasks.set(sessionKey, p);
         }
         const all = await p;
-        if (mountedRef.current) setTasksData(all);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setTasksData(all);
+        }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
-        } else if (mountedRef.current) {
+        } else if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
           setTasksData([]);
         }
       } finally {
-        if (mountedRef.current) setLoadingTasks(false);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setLoadingTasks(false);
+        }
       }
     },
     [token, sessionKey, onAuthExpired]
@@ -1531,15 +1698,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           inFlightEvents.set(sessionKey, p);
         }
         const items = await p;
-        if (mountedRef.current) setEventsData(items);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setEventsData(items);
+        }
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
           onAuthExpired();
-        } else if (mountedRef.current) {
+        } else if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
           setEventsData([]);
         }
       } finally {
-        if (mountedRef.current) setLoadingEvents(false);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setLoadingEvents(false);
+        }
       }
     },
     [token, sessionKey, userEmail, onAuthExpired]
@@ -1595,10 +1766,15 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
 
     const allThreads = new Map<string, ThreadSummary>();
-    for (const t of recentThreads) {
-      if (t.id) allThreads.set(normalizeThreadId(t.id), t);
+    for (const t of baseMatcher.verifiedRecentThreads) {
+      if (t.id && threadBelongsToContact(t, baseMatcher.emailAliases, verifiedLifecycleThreadIds)) {
+        allThreads.set(normalizeThreadId(t.id), t);
+      }
     }
     for (const [k, t] of Object.entries(hydratedThreadsById)) {
+      if (!threadBelongsToContact(t, baseMatcher.emailAliases, verifiedLifecycleThreadIds)) {
+        continue;
+      }
       const cur = allThreads.get(k);
       if (
         !cur ||
@@ -1749,12 +1925,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       },
     };
   }, [
-    recentThreads,
+    baseMatcher,
+    verifiedLifecycleThreadIds,
     hydratedThreadsById,
     lifecycles,
     allMatchedLifecycleIds,
     projectItemsByCaseId,
-    baseMatcher,
     normUserEmail,
   ]);
 
@@ -2120,7 +2296,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         title: 'Documenti ricevuti e inviati',
         icon: <FileText className="h-3.5 w-3.5" />,
         count: matchedDocuments.length,
-        loading: hydratingDocs && matchedDocuments.length === 0,
+        loading: (hydratingDocs || hydratedState.contactKey !== contactKey) && matchedDocuments.length === 0,
         onRefresh: () => {
           const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
           for (const normId of allContactThreadIds) {
@@ -2134,7 +2310,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           }));
         },
         emptyText: import.meta.env.DEV
-          ? `Nessun documento o allegato correlato trovato nelle conversazioni note. [dev: thread=${hydratedState.diag.recentCount}+${hydratedState.diag.lifecycleThreadCount} · cache=${hydratedState.diag.cacheMatches}/${hydratedState.diag.cacheEntriesScanned} · idrati=${hydratedState.diag.hydratedCount} · flagAtt=${hydratedState.diag.hasAttachmentsFlagCount} · att=${docsCounters.rawAttachmentsFound}(-${docsCounters.filteredOutAttachments}) · link=${docsCounters.linksFound} · fetch=${hydratedState.diag.fetchSucceeded}/${hydratedState.diag.fetchAttempted}${hydratedState.diag.lastError ? ` · err=${hydratedState.diag.lastError}` : ''}]`
+          ? `Nessun documento o allegato correlato trovato nelle conversazioni note. [dev: thread=${activeDiag.recentCount}+${activeDiag.lifecycleThreadCount} · cache=${activeDiag.cacheMatches}/${activeDiag.cacheEntriesScanned} · idrati=${activeDiag.hydratedCount} · flagAtt=${activeDiag.hasAttachmentsFlagCount} · att=${docsCounters.rawAttachmentsFound}(-${docsCounters.filteredOutAttachments}) · link=${docsCounters.linksFound} · fetch=${activeDiag.fetchSucceeded}/${activeDiag.fetchAttempted}${activeDiag.lastError ? ` · err=${activeDiag.lastError}` : ''}]`
           : 'Nessun documento o allegato correlato trovato nelle conversazioni note.',
         children: matchedDocuments.map((doc) => {
           const content = (
