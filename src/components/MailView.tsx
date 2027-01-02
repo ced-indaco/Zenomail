@@ -200,6 +200,7 @@ import {
   createTask,
   DriveFile,
   getContactEmails,
+  getOfficeGoogleConversionTarget,
   listDriveFiles,
   listTaskLists,
   loadZenoNotesFromDrive,
@@ -8146,6 +8147,104 @@ export const MailView: React.FC<MailViewProps> = ({
     proposal: DetectedContactProposal;
   } | null>(null);
 
+  const [driveMenuAttKey, setDriveMenuAttKey] = useState<string | null>(null);
+  const [driveAttFeedback, setDriveAttFeedback] = useState<
+    Record<
+      string,
+      {
+        busy?: boolean;
+        error?: string;
+        driveFile?: { name: string; webViewLink?: string; label: string };
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    if (!driveMenuAttKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setDriveMenuAttKey(null);
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('[data-drive-choice-popover="1"]')) return;
+      setDriveMenuAttKey(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [driveMenuAttKey]);
+
+  const handleSaveOfficeAttachmentToDrive = async (
+    messageId: string,
+    att: EmailAttachment,
+    convertToGoogle: boolean
+  ) => {
+    const attKey = `${messageId}:${att.attachmentId}`;
+    const convTarget = convertToGoogle
+      ? getOfficeGoogleConversionTarget(att.filename, att.mimeType)
+      : null;
+    setDriveMenuAttKey(null);
+    setDriveAttFeedback((prev) => ({
+      ...prev,
+      [attKey]: { busy: true, error: undefined, driveFile: undefined },
+    }));
+    try {
+      const blob = await downloadAttachment(token, messageId, att);
+      const uploaded = await uploadFileToDrive(
+        token,
+        att.filename,
+        att.mimeType,
+        blob,
+        undefined,
+        convTarget
+          ? { targetMimeType: convTarget.mimeType, stripExtensionOnConvert: true }
+          : undefined
+      );
+      const label = convTarget ? `Convertito in ${convTarget.label}` : 'Salvato su Drive';
+      setDriveAttFeedback((prev) => ({
+        ...prev,
+        [attKey]: {
+          busy: false,
+          error: undefined,
+          driveFile: {
+            name: uploaded.name || att.filename,
+            webViewLink: uploaded.webViewLink,
+            label,
+          },
+        },
+      }));
+      onNotify(
+        convTarget
+          ? `"${att.filename}" salvato e convertito in ${convTarget.label}.`
+          : `"${att.filename}" salvato su Google Drive in formato originale.`,
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        setDriveAttFeedback((prev) => ({
+          ...prev,
+          [attKey]: { busy: false },
+        }));
+        onAuthExpired();
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'Salvataggio su Google Drive non riuscito.';
+      setDriveAttFeedback((prev) => ({
+        ...prev,
+        [attKey]: { busy: false, error: message },
+      }));
+      onNotify(message, 'error');
+    }
+  };
+
   const toPrintableMsgForReader = (msg: ParsedMessage) => ({
     subject: msg.subject,
     fromName: msg.fromName,
@@ -10381,58 +10480,168 @@ export const MailView: React.FC<MailViewProps> = ({
                       <div className="mb-4 flex flex-wrap gap-2">
                         {visibleAttachments.map((att) => {
                           const canPreview = isPreviewableAttachment(att.filename, att.mimeType);
+                          const convTarget = getOfficeGoogleConversionTarget(
+                            att.filename,
+                            att.mimeType
+                          );
+                          const attKey = `${msg.id}:${att.attachmentId}`;
+                          const driveFb = driveAttFeedback[attKey];
+                          const isMenuOpen = driveMenuAttKey === attKey;
+                          const extLabel =
+                            (att.filename || '').includes('.')
+                              ? (att.filename.split('.').pop() || '').toUpperCase().slice(0, 6)
+                              : '';
+                          const safeDriveUrl =
+                            driveFb?.driveFile?.webViewLink &&
+                            /^https?:\/\//i.test(driveFb.driveFile.webViewLink)
+                              ? driveFb.driveFile.webViewLink
+                              : '';
+
                           return (
                             <div
                               key={att.attachmentId}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                              className="relative flex flex-col gap-1"
                             >
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  canPreview
-                                    ? openGmailAttachmentPreview(msg, att)
-                                    : handleDownloadAttachment(msg.id, att)
-                                }
-                                className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
-                                title={
-                                  canPreview
-                                    ? 'Anteprima PDF/immagine in Zeno'
-                                    : 'Scarica allegato'
-                                }
-                              >
-                                <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                                <span className="max-w-[180px] truncate">{att.filename}</span>
-                              </button>
-                              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                {formatBytes(att.size)}
-                              </span>
-                              {canPreview && (
+                              <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
                                 <button
                                   type="button"
-                                  onClick={() => openGmailAttachmentPreview(msg, att)}
-                                  className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
-                                  title="Anteprima diretta in Zeno"
+                                  onClick={() =>
+                                    canPreview
+                                      ? openGmailAttachmentPreview(msg, att)
+                                      : handleDownloadAttachment(msg.id, att)
+                                  }
+                                  className="inline-flex items-center gap-1.5 text-left hover:text-[#0F6CBD] dark:hover:text-[#479EF5]"
+                                  title={
+                                    canPreview
+                                      ? 'Anteprima PDF/immagine in Zeno'
+                                      : 'Scarica allegato'
+                                  }
                                 >
-                                  <Eye className="h-3.5 w-3.5" />
+                                  <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                  <span className="max-w-[180px] truncate">{att.filename}</span>
                                 </button>
+                                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                  {formatBytes(att.size)}
+                                </span>
+                                {canPreview && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openGmailAttachmentPreview(msg, att)}
+                                    className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 dark:text-[#479EF5]"
+                                    title="Anteprima diretta in Zeno"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={downloadingAttId === att.attachmentId}
+                                  onClick={() => handleDownloadAttachment(msg.id, att)}
+                                  className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
+                                  title="Scarica allegato"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-drive-choice-popover={convTarget ? '1' : undefined}
+                                  disabled={Boolean(driveFb?.busy)}
+                                  aria-expanded={convTarget ? isMenuOpen : undefined}
+                                  aria-haspopup={convTarget ? 'menu' : undefined}
+                                  onClick={() => {
+                                    if (convTarget) {
+                                      setDriveMenuAttKey((prev) =>
+                                        prev === attKey ? null : attKey
+                                      );
+                                    } else {
+                                      requestSaveAttachmentToDrive(msg.id, att);
+                                    }
+                                  }}
+                                  className="rounded p-1 text-emerald-600 hover:bg-emerald-50 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40"
+                                  title={
+                                    convTarget
+                                      ? `Salva su Google Drive (originale o converti in ${convTarget.label})`
+                                      : 'Salva allegato su Google Drive'
+                                  }
+                                >
+                                  {driveFb?.busy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <HardDriveUpload className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              </div>
+
+                              {convTarget && isMenuOpen && (
+                                <div
+                                  data-drive-choice-popover="1"
+                                  role="menu"
+                                  aria-label={`Opzioni Google Drive per ${att.filename}`}
+                                  className="absolute right-0 top-full z-30 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() =>
+                                      void handleSaveOfficeAttachmentToDrive(msg.id, att, false)
+                                    }
+                                    className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    <HardDriveUpload className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                    <span className="min-w-0">
+                                      <span className="block text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                        Salva originale
+                                      </span>
+                                      <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                        Mantieni formato{extLabel ? ` ${extLabel}` : ' originale'} su Drive
+                                      </span>
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() =>
+                                      void handleSaveOfficeAttachmentToDrive(msg.id, att, true)
+                                    }
+                                    className="mt-0.5 flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-sky-50 dark:hover:bg-sky-950/40"
+                                  >
+                                    <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                    <span className="min-w-0">
+                                      <span className="block text-xs font-semibold text-[#0F6CBD] dark:text-[#479EF5]">
+                                        Salva e converti in {convTarget.label}
+                                      </span>
+                                      <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                        Crea un file nativo modificabile
+                                      </span>
+                                    </span>
+                                  </button>
+                                </div>
                               )}
-                              <button
-                                type="button"
-                                disabled={downloadingAttId === att.attachmentId}
-                                onClick={() => handleDownloadAttachment(msg.id, att)}
-                                className="rounded p-1 text-[#0F6CBD] hover:bg-sky-50 disabled:opacity-50 dark:text-[#479EF5]"
-                                title="Scarica allegato"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => requestSaveAttachmentToDrive(msg.id, att)}
-                                className="rounded p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400"
-                                title="Salva allegato su Google Drive"
-                              >
-                                <HardDriveUpload className="h-3.5 w-3.5" />
-                              </button>
+
+                              {driveFb?.error && (
+                                <p className="max-w-[300px] rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
+                                  {driveFb.error}
+                                </p>
+                              )}
+
+                              {driveFb?.driveFile && (
+                                <div className="inline-flex max-w-[300px] items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50/90 px-2 py-1 text-[10px] text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                  <span className="truncate font-medium">
+                                    {driveFb.driveFile.label}
+                                  </span>
+                                  {safeDriveUrl && (
+                                    <a
+                                      href={safeDriveUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex shrink-0 items-center gap-0.5 font-semibold underline hover:opacity-80"
+                                    >
+                                      Apri in Drive
+                                      <ExternalLink className="h-2.5 w-2.5" />
+                                    </a>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}

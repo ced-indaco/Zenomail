@@ -1336,28 +1336,104 @@ export async function updateDriveDocument(
   return res.json() as Promise<DriveFile>;
 }
 
+export interface GoogleOfficeConversionTarget {
+  mimeType:
+    | 'application/vnd.google-apps.document'
+    | 'application/vnd.google-apps.spreadsheet'
+    | 'application/vnd.google-apps.presentation';
+  label: 'Documenti Google' | 'Fogli Google' | 'Presentazioni Google';
+}
+
+/**
+ * Strict whitelist for convertible Office/OpenDocument/CSV attachments.
+ * Explicitly returns null for PDFs, images, audio/video, archives, and any other format.
+ */
+export function getOfficeGoogleConversionTarget(
+  filename: string,
+  mimeType?: string
+): GoogleOfficeConversionTarget | null {
+  const mime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  const name = (filename || '').trim().toLowerCase();
+
+  if (
+    mime === 'application/pdf' ||
+    name.endsWith('.pdf') ||
+    mime.startsWith('image/') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('video/') ||
+    /\.(png|jpe?g|gif|webp|svg|bmp|ico|heic|tiff?|mp3|wav|ogg|m4a|mp4|mov|avi|mkv|webm|zip|rar|7z|tar|gz)$/i.test(
+      name
+    )
+  ) {
+    return null;
+  }
+
+  // Documenti Google (Word / OpenDocument Text)
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.oasis.opendocument.text' ||
+    /\.(docx|doc|odt)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.document', label: 'Documenti Google' };
+  }
+
+  // Fogli Google (Excel / OpenDocument Spreadsheet / CSV)
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.oasis.opendocument.spreadsheet' ||
+    mime === 'text/csv' ||
+    /\.(xlsx|xls|ods|csv)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.spreadsheet', label: 'Fogli Google' };
+  }
+
+  // Presentazioni Google (PowerPoint / OpenDocument Presentation)
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    mime === 'application/vnd.ms-powerpoint' ||
+    mime === 'application/vnd.oasis.opendocument.presentation' ||
+    /\.(pptx|ppt|odp)$/i.test(name)
+  ) {
+    return {
+      mimeType: 'application/vnd.google-apps.presentation',
+      label: 'Presentazioni Google',
+    };
+  }
+
+  return null;
+}
+
 export async function uploadFileToDrive(
   token: string,
   filename: string,
   mimeType: string,
   blob: Blob,
-  parentFolderId?: string
+  parentFolderId?: string,
+  options?: { targetMimeType?: string; stripExtensionOnConvert?: boolean }
 ): Promise<DriveFile> {
+  const sourceMime = mimeType || 'application/octet-stream';
+  const targetMime = options?.targetMimeType?.trim();
+  const metadataName =
+    targetMime && options?.stripExtensionOnConvert !== false
+      ? filename.replace(/\.[^/.]+$/, '').trim() || filename
+      : filename;
   const metadata: {
     name: string;
     mimeType: string;
     parents?: string[];
   } = {
-    name: filename,
-    mimeType: mimeType || 'application/octet-stream',
+    name: metadataName,
+    mimeType: targetMime || sourceMime,
   };
   if (parentFolderId && parentFolderId !== 'root') {
     metadata.parents = [parentFolderId];
   }
-  const boundary = `zeno_drive_${Date.now()}`;
+  const boundary = `zeno_drive_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
     metadata
-  )}\r\n--${boundary}\r\nContent-Type: ${mimeType || 'application/octet-stream'}\r\n\r\n`;
+  )}\r\n--${boundary}\r\nContent-Type: ${sourceMime}\r\n\r\n`;
   const endPart = `\r\n--${boundary}--`;
 
   const body = new Blob([metaPart, blob, endPart], {
@@ -1376,7 +1452,14 @@ export async function uploadFileToDrive(
   );
   if (res.status === 401) throw new WorkspaceAuthError();
   if (!res.ok) {
-    throw new Error(`Salvataggio su Google Drive non riuscito (${res.status}).`);
+    let detail = `Salvataggio su Google Drive non riuscito (${res.status}).`;
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      if (errBody?.error?.message) detail = errBody.error.message;
+    } catch {
+      // ignore JSON parse errors
+    }
+    throw new Error(detail);
   }
   return res.json() as Promise<DriveFile>;
 }
