@@ -123,7 +123,44 @@ const eventsCache = new Map<string, CachedPayload<WorkspaceEvent[]>>();
 const inFlightNotes = new Map<string, Promise<ZenoNote[]>>();
 const inFlightTasks = new Map<string, Promise<Array<{ task: WorkspaceTask; listTitle: string }>>>();
 const inFlightEvents = new Map<string, Promise<WorkspaceEvent[]>>();
-const hydratedThreadAttempts = new Set<string>();
+const FAILED_THREAD_RETRY_MS = 60 * 1000;
+const fetchedThreadCache = new Map<string, ThreadSummary>();
+const inFlightThreadFetches = new Map<string, Promise<ThreadSummary | null>>();
+const failedThreadAttempts = new Map<string, number>();
+
+interface DocsDiagnostics {
+  contactKey: string;
+  recentCount: number;
+  lifecycleThreadCount: number;
+  cacheEntriesScanned: number;
+  cacheMatches: number;
+  hydratedCount: number;
+  hasAttachmentsFlagCount: number;
+  rawAttachmentsFound: number;
+  filteredOutAttachments: number;
+  linksFound: number;
+  fetchAttempted: number;
+  fetchSucceeded: number;
+  fetchFailed: number;
+  lastError: string;
+}
+
+const EMPTY_DOCS_DIAG: DocsDiagnostics = {
+  contactKey: '',
+  recentCount: 0,
+  lifecycleThreadCount: 0,
+  cacheEntriesScanned: 0,
+  cacheMatches: 0,
+  hydratedCount: 0,
+  hasAttachmentsFlagCount: 0,
+  rawAttachmentsFound: 0,
+  filteredOutAttachments: 0,
+  linksFound: 0,
+  fetchAttempted: 0,
+  fetchSucceeded: 0,
+  fetchFailed: 0,
+  lastError: '',
+};
 
 function isCacheFresh<T>(entry?: CachedPayload<T>): boolean {
   if (!entry) return false;
@@ -188,23 +225,68 @@ function isSafeHttpUrl(url?: string | null): boolean {
   return /^https?:\/\//i.test(clean);
 }
 
-function isRealAttachment(att: EmailAttachment): boolean {
-  const name = (att.filename || '').trim();
-  if (!name) return false;
+function inferExtensionFromMime(mime?: string): string {
+  const clean = (mime || '').split(';')[0].trim().toLowerCase();
+  const map: Record<string, string> = {
+    'application/pdf': 'pdf',
+    'application/msword': 'doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.ms-excel': 'xls',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.ms-powerpoint': 'ppt',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+    'application/zip': 'zip',
+    'application/x-zip-compressed': 'zip',
+    'application/x-rar-compressed': 'rar',
+    'application/x-7z-compressed': '7z',
+    'text/csv': 'csv',
+    'text/plain': 'txt',
+    'text/calendar': 'ics',
+    'application/ics': 'ics',
+    'message/rfc822': 'eml',
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/svg+xml': 'svg',
+    'image/bmp': 'bmp',
+  };
+  return map[clean] || '';
+}
+
+function normalizeDisplayFilename(name?: string, mime?: string, fallbackIdx = 1): string {
+  const trimmed = (name || '').trim();
+  if (trimmed) return trimmed;
+  const ext = inferExtensionFromMime(mime);
+  return ext ? `allegato-${fallbackIdx}.${ext}` : `allegato-${fallbackIdx}`;
+}
+
+function isAttachmentInlineReferenced(att: EmailAttachment, htmlBody?: string): boolean {
+  const html = (htmlBody || '').toLowerCase();
+  if (!html) return false;
+  const cid = (att.contentId || '').replace(/^<|>$/g, '').trim().toLowerCase();
+  if (cid && html.includes(`cid:${cid}`)) return true;
+  const loc = (att.contentLocation || '').trim().toLowerCase();
+  if (loc && loc.length >= 6 && html.includes(loc)) return true;
+  return false;
+}
+
+function isRealAttachment(att: EmailAttachment, htmlBody?: string): boolean {
+  if (!att) return false;
   const mime = (att.mimeType || '').toLowerCase();
+  const name = (att.filename || '').trim();
   const isImage = mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name);
-  if (att.isInline && (att.contentId || att.contentLocation) && isImage) {
+  if (isAttachmentInlineReferenced(att, htmlBody)) return false;
+  // Never filter out non-image documents (PDF, DOC, XLS, ZIP, CAD, CSV, TXT, EML, ICS, etc.)
+  if (isImage && att.isInline && att.size > 0 && att.size < 4096) {
     return false;
   }
-  if (
-    isImage &&
-    att.size > 0 &&
-    att.size < 18 * 1024 &&
-    /logo|icon|banner|signature|firma/i.test(name)
-  ) {
-    return false;
-  }
-  return true;
+  return Boolean(
+    name ||
+      att.attachmentId?.trim() ||
+      inferExtensionFromMime(mime) ||
+      (att.size && att.size > 0)
+  );
 }
 
 function countThreadAttachments(th?: ThreadSummary | null): number {
@@ -224,13 +306,19 @@ function threadHasHydratedBodyOrAttachments(th?: ThreadSummary | null): boolean 
   if (countThreadAttachments(th) > 0) return true;
   if (Array.isArray(th.messages) && th.messages.length > 0) {
     return th.messages.some(
-      (m) => Boolean((m?.htmlBody || '').trim() || (m?.textBody || '').trim() || (m?.attachments?.length || 0) > 0)
+      (m) =>
+        Boolean(
+          (m?.htmlBody || '').trim() ||
+            (m?.textBody || '').trim() ||
+            (m?.attachments?.length || 0) > 0
+        )
     );
   }
   return false;
 }
 
 interface RawPayloadPartLike {
+  partId?: string;
   filename?: string;
   mimeType?: string;
   body?: { attachmentId?: string; size?: number };
@@ -243,23 +331,31 @@ function extractAttachmentsFromRawParts(
   depth = 0,
   out: EmailAttachment[] = []
 ): EmailAttachment[] {
-  if (!root || typeof root !== 'object' || depth > 6) return out;
+  if (!root || typeof root !== 'object' || depth > 8) return out;
   const part = root as RawPayloadPartLike;
+  const mime = (part.mimeType || '').trim();
   const filename = (part.filename || '').trim();
   const attId = (part.body?.attachmentId || '').trim();
-  if (filename && attId) {
-    const hdrs = Array.isArray(part.headers) ? part.headers : [];
+  const isMultipart = /^multipart\//i.test(mime);
+  const hdrs = Array.isArray(part.headers) ? part.headers : [];
+  const disp = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-disposition')?.value || '';
+  const isDispAttachment = /attachment/i.test(disp);
+
+  if (
+    !isMultipart &&
+    (filename || (attId && !/^text\/(plain|html)$/i.test(mime)) || isDispAttachment)
+  ) {
     const cid = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-id')?.value;
     const loc = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-location')?.value;
-    const disp = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-disposition')?.value || '';
     out.push({
-      attachmentId: attId,
-      filename,
-      mimeType: part.mimeType || 'application/octet-stream',
+      attachmentId: attId || `part-${part.partId || out.length + 1}`,
+      filename: normalizeDisplayFilename(filename, mime, out.length + 1),
+      mimeType: mime || 'application/octet-stream',
       size: typeof part.body?.size === 'number' ? part.body.size : 0,
+      partId: part.partId,
       contentId: cid,
       contentLocation: loc,
-      isInline: disp.toLowerCase().includes('inline'),
+      isInline: /inline/i.test(disp) && !isDispAttachment,
     });
   }
   if (Array.isArray(part.parts)) {
@@ -270,6 +366,77 @@ function extractAttachmentsFromRawParts(
   return out;
 }
 
+interface ExtractedDriveLink {
+  key: string;
+  label: string;
+  url: string;
+}
+
+const DRIVE_LINK_RE =
+  /https:\/\/drive\.google\.com\/(?:(?:u\/\d+\/)?(?:file\/d\/([a-zA-Z0-9_-]{10,128})|drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]{10,128})|open\?[^"'<>\s]*id=([a-zA-Z0-9_-]{10,128})))/gi;
+
+function extractDriveLinksFromMessage(html?: string, text?: string): ExtractedDriveLink[] {
+  const byKey = new Map<string, ExtractedDriveLink>();
+  const addDrive = (rawUrl: string, labelHint?: string) => {
+    const cleanUrl = rawUrl.replace(/&amp;/gi, '&').replace(/[),.;!?]+$/, '').trim();
+    if (!isSafeHttpUrl(cleanUrl)) return;
+    const m = cleanUrl.match(
+      /^https:\/\/drive\.google\.com\/(?:u\/\d+\/)?(?:file\/d\/([a-zA-Z0-9_-]{10,128})|drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]{10,128})|open\?[^#]*\bid=([a-zA-Z0-9_-]{10,128}))/i
+    );
+    if (!m) return;
+    const isFolder = Boolean(m[2]);
+    const id = m[1] || m[2] || m[3];
+    if (!id) return;
+    const key = `${isFolder ? 'folder' : 'file'}:${id}`;
+    const cleanedHint = (labelHint || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const usableHint =
+      cleanedHint &&
+      !/^https?:\/\//i.test(cleanedHint) &&
+      !/^(apri|clicca qui|open)$/i.test(cleanedHint)
+        ? cleanedHint.slice(0, 60)
+        : isFolder
+        ? 'Cartella Google Drive'
+        : 'File Google Drive';
+    const existing = byKey.get(key);
+    const isDefault = (l: string) => l === 'File Google Drive' || l === 'Cartella Google Drive';
+    if (!existing || (isDefault(existing.label) && !isDefault(usableHint))) {
+      byKey.set(key, { key, label: usableHint, url: cleanUrl });
+    }
+  };
+
+  if (html && html.toLowerCase().includes('drive.google.com')) {
+    const anchorRe = /<a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = anchorRe.exec(html)) !== null) {
+      const href = match[1] || match[2] || match[3] || '';
+      if (href.toLowerCase().includes('drive.google.com')) {
+        addDrive(href, match[4]);
+      }
+      if (byKey.size >= 8) break;
+    }
+    if (byKey.size < 8) {
+      const bare = html.replace(/&amp;/gi, '&').match(DRIVE_LINK_RE) || [];
+      for (const raw of bare) {
+        addDrive(raw);
+        if (byKey.size >= 8) break;
+      }
+    }
+  }
+  if (byKey.size < 8 && text && text.toLowerCase().includes('drive.google.com')) {
+    const bare = text.match(DRIVE_LINK_RE) || [];
+    for (const raw of bare) {
+      addDrive(raw);
+      if (byKey.size >= 8) break;
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 /**
  * Defensive read-only scan across both `threads` and `folders` stores in `zeno_mail_cache_v2`.
  * Matches threads by normalized thread/message IDs OR by contact email aliases (zero network calls).
@@ -278,25 +445,26 @@ async function scanLocalMailCacheForContact(params: {
   accountKey: string;
   targetIds: Set<string>;
   emailAliases: Set<string>;
-}): Promise<ThreadSummary[]> {
-  if (typeof indexedDB === 'undefined') return [];
+}): Promise<{ threads: ThreadSummary[]; entriesScanned: number }> {
+  if (typeof indexedDB === 'undefined') return { threads: [], entriesScanned: 0 };
   const { accountKey, targetIds, emailAliases } = params;
-  if (targetIds.size === 0 && emailAliases.size === 0) return [];
+  if (targetIds.size === 0 && emailAliases.size === 0) return { threads: [], entriesScanned: 0 };
 
   return new Promise((resolve) => {
     try {
       const req = indexedDB.open('zeno_mail_cache_v2', 1);
-      req.onerror = () => resolve([]);
-      req.onblocked = () => resolve([]);
+      req.onerror = () => resolve({ threads: [], entriesScanned: 0 });
+      req.onblocked = () => resolve({ threads: [], entriesScanned: 0 });
       req.onsuccess = () => {
         const db = req.result;
+        let entriesScanned = 0;
         const finish = (items: ThreadSummary[]) => {
           try {
             db.close();
           } catch {
             // ignore
           }
-          resolve(items);
+          resolve({ threads: items, entriesScanned });
         };
 
         const storeNames = Array.from(db.objectStoreNames).filter(
@@ -331,15 +499,39 @@ async function scanLocalMailCacheForContact(params: {
             return true;
           }
           if (emailAliases.size > 0) {
-            const checkMsg = (m?: { fromEmail?: string; to?: string; cc?: string } | null) => {
+            const checkMsg = (
+              m?: {
+                from?: string;
+                fromEmail?: string;
+                to?: string;
+                cc?: string;
+                bcc?: string;
+                deliveredTo?: string;
+              } | null
+            ) => {
               if (!m) return false;
-              const from = extractBareEmail(m.fromEmail);
+              const from = extractBareEmail(m.fromEmail || m.from);
               if (from && emailAliases.has(from)) return true;
-              const recips = [...extractEmailList(m.to), ...extractEmailList(m.cc)];
+              const recips = [
+                ...extractEmailList(m.to),
+                ...extractEmailList(m.cc),
+                ...extractEmailList(m.bcc),
+                ...extractEmailList(m.deliveredTo),
+              ];
               return recips.some((e) => emailAliases.has(e));
             };
             if (checkMsg(th.lastMessage)) return true;
             if (Array.isArray(th.messages) && th.messages.some(checkMsg)) return true;
+            if (
+              Array.isArray(th.messageToList) &&
+              th.messageToList.some((entry) => {
+                const from = extractBareEmail(entry?.fromEmail);
+                if (from && emailAliases.has(from)) return true;
+                return extractEmailList(entry?.to).some((e) => emailAliases.has(e));
+              })
+            ) {
+              return true;
+            }
           }
           return false;
         };
@@ -375,6 +567,7 @@ async function scanLocalMailCacheForContact(params: {
               thread?: ThreadSummary;
             }>;
             for (const entry of entries) {
+              entriesScanned += 1;
               const entryEmail = (entry?.userEmail || '').trim().toLowerCase();
               if (accountKey && entryEmail && entryEmail !== accountKey && entryEmail !== 'default') {
                 continue;
@@ -400,6 +593,7 @@ async function scanLocalMailCacheForContact(params: {
               }
               if (Array.isArray(entry?.threads)) {
                 for (const th of entry.threads) {
+                  entriesScanned += 1;
                   consider(th);
                 }
               }
@@ -409,7 +603,7 @@ async function scanLocalMailCacheForContact(params: {
         }
       };
     } catch {
-      resolve([]);
+      resolve({ threads: [], entriesScanned: 0 });
     }
   });
 }
@@ -627,8 +821,18 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, []);
 
-  // Hydrated threads from passive IndexedDB scan + bounded one-time getThread for active contact
-  const [hydratedThreadsById, setHydratedThreadsById] = useState<Record<string, ThreadSummary>>({});
+  // Hydrated threads scoped by active contactKey + dev diagnostics (prevents stale cross-contact leakage)
+  const [hydratedState, setHydratedState] = useState<{
+    contactKey: string;
+    map: Record<string, ThreadSummary>;
+    diag: DocsDiagnostics;
+    refreshTick: number;
+  }>({
+    contactKey: '',
+    map: {},
+    diag: EMPTY_DOCS_DIAG,
+    refreshTick: 0,
+  });
   const [hydratingDocs, setHydratingDocs] = useState(false);
 
   // Read-only Firestore subscriptions already present in Zeno Mail
@@ -757,8 +961,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, [userEmail]);
 
-  // 1) Progetti e lifecycle matching (computes first so its threadIds/taskIds/items feed all other sections)
-  const matchedLifecycles = useMemo<ProjectContextItem[]>(() => {
+  // 1) Progetti e lifecycle matching (all matched IDs feed docs/threads; top 5 shown in panel)
+  const { allMatchedLifecycleIds, matchedLifecycles } = useMemo<{
+    allMatchedLifecycleIds: Set<string>;
+    matchedLifecycles: ProjectContextItem[];
+  }>(() => {
+    const allIds = new Set<string>();
     const results: ProjectContextItem[] = [];
     for (const lc of lifecycles) {
       const counterparty = extractBareEmail(lc.counterpartyEmail);
@@ -783,6 +991,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       }
 
       if (!reason) continue;
+      allIds.add(lc.id);
       results.push({
         id: lc.id,
         recordKind: lc.recordKind === 'project' ? 'project' : 'lifecycle',
@@ -795,12 +1004,15 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         reason,
       });
     }
-    return results
-      .sort((a, b) => {
-        if (a.isClosed !== b.isClosed) return a.isClosed ? 1 : -1;
-        return (b.dueAtMs || 0) - (a.dueAtMs || 0);
-      })
-      .slice(0, MAX_ITEMS);
+    return {
+      allMatchedLifecycleIds: allIds,
+      matchedLifecycles: results
+        .sort((a, b) => {
+          if (a.isClosed !== b.isClosed) return a.isClosed ? 1 : -1;
+          return (b.dueAtMs || 0) - (a.dueAtMs || 0);
+        })
+        .slice(0, MAX_ITEMS),
+    };
   }, [lifecycles, baseMatcher, normUserEmail]);
 
   // Subscribe read-only to project items of the top 4 matched lifecycles/projects
@@ -837,31 +1049,54 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [matchedLifecycleSubKey]);
 
-  // Unified thread ID set: recentThreads + matched lifecycles + project thread items
-  const allContactThreadIds = useMemo(() => {
-    const ids = new Set<string>(baseMatcher.recentThreadIds);
-    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+  // Unified thread ID set preserving original ID casing and prioritizing recentThreads + hasAttachments
+  const { allContactThreadIds, rawThreadIdByNorm, lifecycleThreadCount } = useMemo(() => {
+    const rawMap = new Map<string, string>();
+    const addId = (raw?: string | null) => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return;
+      const norm = normalizeThreadId(trimmed);
+      if (!rawMap.has(norm)) rawMap.set(norm, trimmed);
+    };
+
+    for (const t of recentThreads) addId(t.id);
+
+    let lcCount = 0;
     for (const lc of lifecycles) {
-      if (!matchedLcIds.has(lc.id)) continue;
-      if (lc.gmailThreadId) ids.add(normalizeThreadId(lc.gmailThreadId));
+      if (!allMatchedLifecycleIds.has(lc.id)) continue;
+      if (lc.gmailThreadId) {
+        addId(lc.gmailThreadId);
+        lcCount += 1;
+      }
       for (const tid of lc.linkedThreadIds || []) {
-        if (tid) ids.add(normalizeThreadId(tid));
+        if (tid) {
+          addId(tid);
+          lcCount += 1;
+        }
       }
       const pItems = projectItemsByCaseId[lc.id] || [];
       for (const item of pItems) {
         if (item.kind === 'thread' && item.refId) {
-          ids.add(normalizeThreadId(item.refId));
+          addId(item.refId);
+          lcCount += 1;
+        } else if (item.kind === 'attachment' && item.secondaryRefId) {
+          addId(item.secondaryRefId);
+          lcCount += 1;
         }
       }
     }
-    return ids;
-  }, [baseMatcher.recentThreadIds, lifecycles, matchedLifecycles, projectItemsByCaseId]);
+
+    return {
+      allContactThreadIds: new Set<string>(rawMap.keys()),
+      rawThreadIdByNorm: rawMap,
+      lifecycleThreadCount: lcCount,
+    };
+  }, [recentThreads, lifecycles, allMatchedLifecycleIds, projectItemsByCaseId]);
 
   const linkedTaskIdsFromLifecycles = useMemo(() => {
-    const matchedIds = new Set(matchedLifecycles.map((m) => m.id));
     const taskIds = new Set<string>();
     for (const lc of lifecycles) {
-      if (!matchedIds.has(lc.id)) continue;
+      if (!allMatchedLifecycleIds.has(lc.id)) continue;
       if (lc.linkedTaskId) taskIds.add(lc.linkedTaskId);
       const pItems = projectItemsByCaseId[lc.id] || [];
       for (const item of pItems) {
@@ -869,122 +1104,247 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       }
     }
     return taskIds;
-  }, [lifecycles, matchedLifecycles, projectItemsByCaseId]);
+  }, [lifecycles, allMatchedLifecycleIds, projectItemsByCaseId]);
+
+  const contactKey = useMemo(
+    () =>
+      `${(userEmail || 'default').trim().toLowerCase()}::${
+        baseMatcher.primaryEmail || baseMatcher.fullNameNorm || contact.resourceName || 'unknown'
+      }`,
+    [userEmail, baseMatcher.primaryEmail, baseMatcher.fullNameNorm, contact.resourceName]
+  );
+
+  // Include recentThreads IDs + hasAttachments flags so hydration re-evaluates when recentThreads arrives
+  const recentThreadsHydrateKey = useMemo(
+    () => recentThreads.map((t) => `${t.id}:${t.hasAttachments ? 1 : 0}`).join(','),
+    [recentThreads]
+  );
 
   const threadIdsKey = useMemo(
-    () => Array.from(allContactThreadIds).sort().slice(0, 16).join(','),
+    () => Array.from(allContactThreadIds).slice(0, 24).join(','),
     [allContactThreadIds]
   );
 
-  // Hydrate documents: 1) passive IDB scan (threads + folders + contact emails), 2) bounded one-time getThread (max 4)
+  const hydratedThreadsById = useMemo(
+    () => (hydratedState.contactKey === contactKey ? hydratedState.map : {}),
+    [hydratedState, contactKey]
+  );
+
+  const docsRefreshTick = hydratedState.contactKey === contactKey ? hydratedState.refreshTick : 0;
+
+  // Hydrate documents:
+  // 1) Instant reuse of module fetchedThreadCache (never lost across threadIdsKey changes)
+  // 2) Passive read-only IDB scan across both `threads` and `folders` stores
+  // 3) Prioritized bounded getThread (max 4, hasAttachments === true first, in-flight deduplicated)
   useEffect(() => {
     let active = true;
     const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
-    const targetIds = new Set<string>(Array.from(allContactThreadIds).slice(0, 16));
+    const prioritizedNormIds = Array.from(allContactThreadIds).slice(0, 24);
+    const targetIds = new Set<string>(prioritizedNormIds);
+
     if (targetIds.size === 0 && baseMatcher.emailAliases.size === 0) {
-      setHydratedThreadsById({});
+      setHydratedState((prev) => ({
+        contactKey,
+        map: {},
+        diag: { ...EMPTY_DOCS_DIAG, contactKey },
+        refreshTick: prev.contactKey === contactKey ? prev.refreshTick : 0,
+      }));
       setHydratingDocs(false);
       return;
     }
 
+    const scoreThread = (x: ThreadSummary) =>
+      (x.messages?.length || 0) * 100 +
+      countThreadAttachments(x) * 10 +
+      (threadHasHydratedBodyOrAttachments(x) ? 5 : 0) +
+      (x.hasAttachments ? 1 : 0);
+
+    const mergeBest = (target: Map<string, ThreadSummary>, th?: ThreadSummary | null) => {
+      if (!th || !th.id) return;
+      const k = normalizeThreadId(th.id);
+      const prev = target.get(k);
+      if (!prev || scoreThread(th) > scoreThread(prev)) {
+        target.set(k, th);
+      }
+    };
+
     const run = async () => {
       setHydratingDocs(true);
+      let fetchAttempted = 0;
+      let fetchSucceeded = 0;
+      let fetchFailed = 0;
+      let lastError = '';
+
       try {
-        // Direct keyed reads for known threadIds (fast path)
-        const directHits: ThreadSummary[] = [];
-        const idList = Array.from(targetIds);
+        // Direct keyed reads using ORIGINAL-CASE thread IDs (fast path)
         const directResults = await Promise.all(
-          idList.map(async (tid) => {
-            let found = await getCachedThread(accountKey, tid).catch(() => null);
+          prioritizedNormIds.map(async (normId) => {
+            const rawId = rawThreadIdByNorm.get(normId) || normId;
+            let found = await getCachedThread(accountKey, rawId).catch(() => null);
+            if (!found && rawId !== normId) {
+              found = await getCachedThread(accountKey, normId).catch(() => null);
+            }
             if (!found && accountKey !== 'default') {
-              found = await getCachedThread('default', tid).catch(() => null);
+              found = await getCachedThread('default', rawId).catch(() => null);
             }
             return found;
           })
         );
-        for (const hit of directResults) {
-          if (hit) directHits.push(hit);
-        }
 
         // Full read-only scan across both `threads` and `folders` stores
-        const scanned = await scanLocalMailCacheForContact({
+        const scanResult = await scanLocalMailCacheForContact({
           accountKey,
           targetIds,
           emailAliases: baseMatcher.emailAliases,
-        }).catch(() => []);
+        }).catch(() => ({ threads: [] as ThreadSummary[], entriesScanned: 0 }));
 
         if (!active) return;
 
         const merged = new Map<string, ThreadSummary>();
-        const consider = (th?: ThreadSummary | null) => {
-          if (!th || !th.id) return;
-          const k = normalizeThreadId(th.id);
-          const prev = merged.get(k);
-          const score = (x: ThreadSummary) =>
-            (x.messages?.length || 0) * 100 +
-            countThreadAttachments(x) * 10 +
-            (threadHasHydratedBodyOrAttachments(x) ? 5 : 0) +
-            (x.hasAttachments ? 1 : 0);
-          if (!prev || score(th) > score(prev)) {
-            merged.set(k, th);
-          }
+        // Keep anything already fetched in memory for this account & contact
+        for (const t of recentThreads) mergeBest(merged, t);
+        for (const normId of prioritizedNormIds) {
+          const cachedMem = fetchedThreadCache.get(`${accountKey}::${normId}`);
+          if (cachedMem) mergeBest(merged, cachedMem);
+        }
+        for (const t of directResults) mergeBest(merged, t);
+        for (const t of scanResult.threads) mergeBest(merged, t);
+
+        // Also include any fetchedThreadCache entry matching scanned threads by ID
+        for (const t of scanResult.threads) {
+          const normId = normalizeThreadId(t.id);
+          const cachedMem = fetchedThreadCache.get(`${accountKey}::${normId}`);
+          if (cachedMem) mergeBest(merged, cachedMem);
+        }
+
+        const commitMerged = (extra?: Partial<DocsDiagnostics>) => {
+          const nextObj: Record<string, ThreadSummary> = {};
+          let hydratedCount = 0;
+          let hasAttachmentsFlagCount = 0;
+          merged.forEach((v, k) => {
+            nextObj[k] = v;
+            if (threadHasHydratedBodyOrAttachments(v)) hydratedCount += 1;
+            if (v.hasAttachments) hasAttachmentsFlagCount += 1;
+          });
+          setHydratedState((prev) => {
+            const combined: Record<string, ThreadSummary> =
+              prev.contactKey === contactKey ? { ...prev.map } : {};
+            for (const [k, v] of Object.entries(nextObj)) {
+              const cur = combined[k];
+              if (!cur || scoreThread(v) >= scoreThread(cur)) {
+                combined[k] = v;
+              }
+            }
+            return {
+              contactKey,
+              map: combined,
+              refreshTick: prev.contactKey === contactKey ? prev.refreshTick : 0,
+              diag: {
+                contactKey,
+                recentCount: recentThreads.length,
+                lifecycleThreadCount,
+                cacheEntriesScanned: scanResult.entriesScanned,
+                cacheMatches: scanResult.threads.length,
+                hydratedCount,
+                hasAttachmentsFlagCount,
+                rawAttachmentsFound: 0,
+                filteredOutAttachments: 0,
+                linksFound: 0,
+                fetchAttempted,
+                fetchSucceeded,
+                fetchFailed,
+                lastError,
+                ...extra,
+              },
+            };
+          });
         };
-        for (const t of recentThreads) consider(t);
-        for (const t of directHits) consider(t);
-        for (const t of scanned) consider(t);
 
-        const initialObj: Record<string, ThreadSummary> = {};
-        merged.forEach((v, k) => {
-          initialObj[k] = v;
-        });
-        setHydratedThreadsById(initialObj);
+        commitMerged();
 
-        // Bounded on-demand hydration (max 4 threads lacking full body/attachments)
+        // Bounded on-demand hydration (max 4 unhydrated threads, prioritizing hasAttachments === true then newest)
         if (!token) return;
-        const candidateIds = Array.from(
+        const now = Date.now();
+        const candidateNormIds = Array.from(
           new Set([
-            ...recentThreads.map((t) => t.id),
-            ...idList,
+            ...recentThreads.map((t) => normalizeThreadId(t.id)),
+            ...prioritizedNormIds,
           ])
-        ).filter((tid) => {
-          const norm = normalizeThreadId(tid);
-          if (!norm) return false;
-          const attemptKey = `${accountKey}::${norm}`;
-          if (hydratedThreadAttempts.has(attemptKey)) return false;
-          const cur = merged.get(norm);
+        ).filter((normId) => {
+          if (!normId) return false;
+          const attemptKey = `${accountKey}::${normId}`;
+          if (fetchedThreadCache.has(attemptKey)) return false;
+          const failedAt = failedThreadAttempts.get(attemptKey);
+          if (failedAt && now - failedAt < FAILED_THREAD_RETRY_MS) return false;
+          const cur = merged.get(normId);
           return !cur || !threadHasHydratedBodyOrAttachments(cur);
         });
 
-        const toFetch = candidateIds.slice(0, MAX_ON_DEMAND_HYDRATE);
+        // Sort: hasAttachments === true first, then most recent internalDate
+        candidateNormIds.sort((a, b) => {
+          const ta = merged.get(a);
+          const tb = merged.get(b);
+          const attDiff = Number(Boolean(tb?.hasAttachments)) - Number(Boolean(ta?.hasAttachments));
+          if (attDiff !== 0) return attDiff;
+          const da = ta?.lastMessage?.internalDate || 0;
+          const db = tb?.lastMessage?.internalDate || 0;
+          return db - da;
+        });
+
+        const toFetch = candidateNormIds.slice(0, MAX_ON_DEMAND_HYDRATE);
+        fetchAttempted = toFetch.length;
         if (toFetch.length === 0) return;
 
-        for (const tid of toFetch) {
-          hydratedThreadAttempts.add(`${accountKey}::${normalizeThreadId(tid)}`);
-        }
-
-        const fetched = await Promise.all(
-          toFetch.map((tid) =>
-            getThread(token, tid).catch((err) => {
-              if (err instanceof WorkspaceAuthError) throw err;
-              return null;
-            })
-          )
+        const fetchedResults = await Promise.all(
+          toFetch.map(async (normId) => {
+            const cacheKey = `${accountKey}::${normId}`;
+            const rawId = rawThreadIdByNorm.get(normId) || normId;
+            let p = inFlightThreadFetches.get(cacheKey);
+            if (!p) {
+              p = getThread(token, rawId)
+                .then((th) => {
+                  if (th && th.id) {
+                    fetchedThreadCache.set(cacheKey, th);
+                    failedThreadAttempts.delete(cacheKey);
+                  } else {
+                    failedThreadAttempts.set(cacheKey, Date.now());
+                  }
+                  return th;
+                })
+                .catch((err) => {
+                  if (err instanceof WorkspaceAuthError) throw err;
+                  failedThreadAttempts.set(cacheKey, Date.now());
+                  lastError = err instanceof Error ? err.message : 'Errore recupero thread';
+                  return null;
+                })
+                .finally(() => {
+                  inFlightThreadFetches.delete(cacheKey);
+                });
+              inFlightThreadFetches.set(cacheKey, p);
+            }
+            return p;
+          })
         );
-        if (!active) return;
 
         let changed = false;
-        const nextMap = { ...initialObj };
-        for (const th of fetched) {
-          if (!th || !th.id) continue;
-          nextMap[normalizeThreadId(th.id)] = th;
-          changed = true;
+        for (const th of fetchedResults) {
+          if (th && th.id) {
+            mergeBest(merged, th);
+            fetchSucceeded += 1;
+            changed = true;
+          } else {
+            fetchFailed += 1;
+          }
         }
-        if (changed) {
-          setHydratedThreadsById(nextMap);
+        if (!active) return;
+        if (changed || fetchFailed > 0) {
+          commitMerged();
         }
       } catch (err) {
         if (err instanceof WorkspaceAuthError && active) {
           onAuthExpired();
+        } else {
+          lastError = err instanceof Error ? err.message : 'Errore idratazione documenti';
         }
       } finally {
         if (active) setHydratingDocs(false);
@@ -996,7 +1356,16 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadIdsKey, baseMatcher.primaryEmail, userEmail, token, onAuthExpired]);
+  }, [
+    contactKey,
+    threadIdsKey,
+    recentThreadsHydrateKey,
+    docsRefreshTick,
+    baseMatcher.primaryEmail,
+    userEmail,
+    token,
+    onAuthExpired,
+  ]);
 
   // Session-cached API loaders with in-flight deduplication and clean force-refresh support
   const loadDriveNotes = useCallback(
@@ -1203,8 +1572,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
   };
 
   // 2) Documenti ricevuti e inviati (from recentThreads + hydratedThreadsById + lifecycles + projectItems)
-  const matchedDocuments = useMemo<DocContextItem[]>(() => {
+  const { matchedDocuments, docsCounters } = useMemo<{
+    matchedDocuments: DocContextItem[];
+    docsCounters: {
+      rawAttachmentsFound: number;
+      filteredOutAttachments: number;
+      linksFound: number;
+    };
+  }>(() => {
     const byKey = new Map<string, DocContextItem>();
+    let rawAttachmentsFound = 0;
+    let filteredOutAttachments = 0;
+    let linksFound = 0;
+
     const addDoc = (item: DocContextItem) => {
       const normTitle = item.title.trim().toLowerCase();
       if (!normTitle) return;
@@ -1219,7 +1599,14 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       if (t.id) allThreads.set(normalizeThreadId(t.id), t);
     }
     for (const [k, t] of Object.entries(hydratedThreadsById)) {
-      allThreads.set(k, t);
+      const cur = allThreads.get(k);
+      if (
+        !cur ||
+        (t.messages?.length || 0) >= (cur.messages?.length || 0) ||
+        countThreadAttachments(t) > countThreadAttachments(cur)
+      ) {
+        allThreads.set(k, t);
+      }
     }
 
     for (const t of allThreads.values()) {
@@ -1232,8 +1619,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
 
       for (const msg of msgs) {
         if (!msg) continue;
-        const sender = extractBareEmail(msg.fromEmail);
-        const recipients = [...extractEmailList(msg.to), ...extractEmailList(msg.cc)];
+        const sender = extractBareEmail(msg.fromEmail || msg.from);
+        const recipients = [
+          ...extractEmailList(msg.to),
+          ...extractEmailList(msg.cc),
+          ...extractEmailList(msg.bcc),
+        ];
         const isFromContact = Boolean(sender && baseMatcher.emailAliases.has(sender));
         const isFromSelf = Boolean(normUserEmail && sender === normUserEmail);
         const isDomainMatch =
@@ -1257,11 +1648,17 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         const rawPayloadAtts = extractAttachmentsFromRawParts(
           (msg as unknown as { payload?: unknown })?.payload
         );
-        for (const att of [...directAtts, ...rawPayloadAtts]) {
-          if (!isRealAttachment(att)) continue;
+        const combinedAtts = [...directAtts, ...rawPayloadAtts];
+        rawAttachmentsFound += combinedAtts.length;
+        for (const att of combinedAtts) {
+          if (!isRealAttachment(att, msg.htmlBody)) {
+            filteredOutAttachments += 1;
+            continue;
+          }
+          const displayName = normalizeDisplayFilename(att.filename, att.mimeType);
           addDoc({
-            id: `att:${t.id}:${msg.id}:${att.attachmentId || att.filename}`,
-            title: att.filename,
+            id: `att:${t.id}:${msg.id}:${att.attachmentId || displayName}`,
+            title: displayName,
             directionLabel,
             subtitle: [formatBytesShort(att.size), msg.subject || ''].filter(Boolean).join(' · '),
             dateMs: msg.internalDate || 0,
@@ -1270,11 +1667,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           });
         }
 
-        const links = extractWorkspaceDocLinksFromMessage(
-          msg.htmlBody,
-          [msg.textBody || '', msg.snippet || ''].filter(Boolean).join('\n')
-        );
-        for (const link of links) {
+        const textAndSnippet = [msg.textBody || '', msg.snippet || '', t.snippet || '']
+          .filter(Boolean)
+          .join('\n');
+        const wsLinks = extractWorkspaceDocLinksFromMessage(msg.htmlBody, textAndSnippet);
+        linksFound += wsLinks.length;
+        for (const link of wsLinks) {
           addDoc({
             id: `lnk:${t.id}:${link.key}`,
             title: link.label || 'Documento Workspace',
@@ -1286,13 +1684,27 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
             reason,
           });
         }
+
+        const driveLinks = extractDriveLinksFromMessage(msg.htmlBody, textAndSnippet);
+        linksFound += driveLinks.length;
+        for (const dl of driveLinks) {
+          addDoc({
+            id: `drv:${t.id}:${dl.key}`,
+            title: dl.label,
+            directionLabel: 'Link Drive',
+            subtitle: msg.subject || dl.url,
+            dateMs: msg.internalDate || 0,
+            url: isSafeHttpUrl(dl.url) ? dl.url : undefined,
+            threadId: t.id,
+            reason,
+          });
+        }
       }
     }
 
-    // Drive files & attachment items linked to matched lifecycles/projects
-    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+    // Drive files & attachment items linked to ALL matched lifecycles/projects
     for (const lc of lifecycles) {
-      if (!matchedLcIds.has(lc.id)) continue;
+      if (!allMatchedLifecycleIds.has(lc.id)) continue;
       if (lc.driveFileName || lc.driveFileUrl) {
         addDoc({
           id: `lc:${lc.id}:drive`,
@@ -1317,20 +1729,30 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
             .join(' · '),
           dateMs: item.dateMs || item.updatedAtMs || 0,
           url: isSafeHttpUrl(item.url) ? item.url : undefined,
-          threadId: item.kind === 'attachment' ? item.secondaryRefId || lc.gmailThreadId || undefined : lc.gmailThreadId || undefined,
+          threadId:
+            item.kind === 'attachment'
+              ? item.secondaryRefId || lc.gmailThreadId || undefined
+              : lc.gmailThreadId || undefined,
           reason: 'Pratica',
         });
       }
     }
 
-    return Array.from(byKey.values())
-      .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
-      .slice(0, MAX_ITEMS);
+    return {
+      matchedDocuments: Array.from(byKey.values())
+        .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
+        .slice(0, MAX_ITEMS),
+      docsCounters: {
+        rawAttachmentsFound,
+        filteredOutAttachments,
+        linksFound,
+      },
+    };
   }, [
     recentThreads,
     hydratedThreadsById,
     lifecycles,
-    matchedLifecycles,
+    allMatchedLifecycleIds,
     projectItemsByCaseId,
     baseMatcher,
     normUserEmail,
@@ -1699,7 +2121,21 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         icon: <FileText className="h-3.5 w-3.5" />,
         count: matchedDocuments.length,
         loading: hydratingDocs && matchedDocuments.length === 0,
-        emptyText: 'Nessun documento o allegato correlato trovato nelle conversazioni note.',
+        onRefresh: () => {
+          const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
+          for (const normId of allContactThreadIds) {
+            failedThreadAttempts.delete(`${accountKey}::${normId}`);
+          }
+          setHydratedState((prev) => ({
+            contactKey,
+            map: prev.contactKey === contactKey ? prev.map : {},
+            diag: prev.contactKey === contactKey ? prev.diag : { ...EMPTY_DOCS_DIAG, contactKey },
+            refreshTick: (prev.contactKey === contactKey ? prev.refreshTick : 0) + 1,
+          }));
+        },
+        emptyText: import.meta.env.DEV
+          ? `Nessun documento o allegato correlato trovato nelle conversazioni note. [dev: thread=${hydratedState.diag.recentCount}+${hydratedState.diag.lifecycleThreadCount} · cache=${hydratedState.diag.cacheMatches}/${hydratedState.diag.cacheEntriesScanned} · idrati=${hydratedState.diag.hydratedCount} · flagAtt=${hydratedState.diag.hasAttachmentsFlagCount} · att=${docsCounters.rawAttachmentsFound}(-${docsCounters.filteredOutAttachments}) · link=${docsCounters.linksFound} · fetch=${hydratedState.diag.fetchSucceeded}/${hydratedState.diag.fetchAttempted}${hydratedState.diag.lastError ? ` · err=${hydratedState.diag.lastError}` : ''}]`
+          : 'Nessun documento o allegato correlato trovato nelle conversazioni note.',
         children: matchedDocuments.map((doc) => {
           const content = (
             <>
