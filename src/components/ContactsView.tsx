@@ -30,7 +30,11 @@ import { createContact, deleteContact, WorkspaceContact } from '../lib/workspace
 import { listThreads, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
-import { ContactContextSections } from './ContactContextSections';
+import {
+  ContactContextSections,
+  ContactThreadModal,
+  ContactThreadModalTarget,
+} from './ContactContextSections';
 import { UserAvatar } from './UserAvatar';
 
 interface ContactsViewProps {
@@ -172,6 +176,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       );
     });
   }, [contacts, tab, search]);
+
+  const [threadModalTarget, setThreadModalTarget] = useState<ContactThreadModalTarget | null>(null);
 
   const applyImportCandidates = (raw: ImportableContact[]) => {
     const seen = new Set<string>();
@@ -809,11 +815,10 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                             key={t.id}
                             type="button"
                             onClick={() => {
-                              if (onOpenThreadInMail) {
-                                onOpenThreadInMail(t.id);
-                              } else {
-                                onComposeTo(selected.email, selected.name);
-                              }
+                              setThreadModalTarget({
+                                threadId: t.id,
+                                fallbackSubject: last.subject || '',
+                              });
                             }}
                             className="flex w-full items-start justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-white dark:hover:bg-slate-800/70"
                           >
@@ -867,6 +872,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 token={token}
                 userEmail={userEmail}
                 onOpenThreadInMail={onOpenThreadInMail}
+                onOpenThreadModal={setThreadModalTarget}
                 onAuthExpired={onAuthExpired}
               />
 
@@ -1209,6 +1215,25 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           setSelected(saved);
           await onRefresh();
         }}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+      />
+
+      <ContactThreadModal
+        target={threadModalTarget}
+        initialThread={
+          threadModalTarget
+            ? recentThreads.find(
+                (t) =>
+                  t.id.trim().toLowerCase() ===
+                  threadModalTarget.threadId.trim().toLowerCase()
+              ) || null
+            : null
+        }
+        token={token}
+        userEmail={userEmail}
+        onClose={() => setThreadModalTarget(null)}
+        onOpenInMail={onOpenThreadInMail}
         onAuthExpired={onAuthExpired}
         onNotify={onNotify}
       />

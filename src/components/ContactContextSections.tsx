@@ -6,17 +6,30 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  Download,
   ExternalLink,
   FileText,
   FolderKanban,
+  HardDriveUpload,
   ListTodo,
   Loader2,
+  Mail,
   MapPin,
+  Paperclip,
   RefreshCw,
+  Sparkles,
   StickyNote,
   Video,
+  X,
 } from 'lucide-react';
-import { EmailAttachment, getThread, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
+import {
+  downloadAttachment,
+  EmailAttachment,
+  getThread,
+  ThreadSummary,
+  WorkspaceAuthError,
+} from '../lib/gmailApi';
+import { sanitizeEmailHtmlWithImages } from '../lib/emailImages';
 import { getCachedThread } from '../lib/mailCache';
 import type { FollowUpItem } from '../lib/followUpService';
 import {
@@ -31,17 +44,26 @@ import {
 } from '../lib/notesShareService';
 import { extractWorkspaceDocLinksFromMessage } from '../lib/workspaceLinks';
 import {
+  DriveFile,
   listCalendars,
   listEvents,
   listTaskLists,
   listTasks,
   loadZenoNotesFromDrive,
   resolveEventAccentColor,
+  uploadFileToDrive,
   WorkspaceContact,
   WorkspaceEvent,
   WorkspaceTask,
   ZenoNote,
 } from '../lib/workspaceApis';
+
+export interface ContactThreadModalTarget {
+  threadId: string;
+  highlightFilename?: string;
+  highlightAttachmentId?: string;
+  fallbackSubject?: string;
+}
 
 interface ContactContextSectionsProps {
   contact: WorkspaceContact;
@@ -50,6 +72,7 @@ interface ContactContextSectionsProps {
   token: string;
   userEmail: string;
   onOpenThreadInMail?: (threadId: string) => void;
+  onOpenThreadModal?: (target: ContactThreadModalTarget) => void;
   onAuthExpired: () => void;
 }
 
@@ -791,6 +814,7 @@ interface DocContextItem {
   dateMs: number;
   url?: string;
   threadId?: string;
+  attachmentId?: string;
   reason: MatchReason;
 }
 
@@ -853,6 +877,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
   token,
   userEmail,
   onOpenThreadInMail,
+  onOpenThreadModal,
   onAuthExpired,
 }) => {
   const [expanded, setExpanded] = useState<Record<SectionKey, boolean>>({
@@ -1839,6 +1864,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
             subtitle: [formatBytesShort(att.size), msg.subject || ''].filter(Boolean).join(' · '),
             dateMs: msg.internalDate || 0,
             threadId: t.id,
+            attachmentId: att.attachmentId || undefined,
             reason,
           });
         }
@@ -2335,7 +2361,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
                 )}
                 {doc.url ? (
                   <ExternalLink className="h-3 w-3" />
-                ) : doc.threadId && onOpenThreadInMail ? (
+                ) : doc.threadId && (onOpenThreadModal || onOpenThreadInMail) ? (
                   <ChevronRight className="h-3 w-3" />
                 ) : null}
               </div>
@@ -2356,12 +2382,23 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
             );
           }
 
-          if (doc.threadId && onOpenThreadInMail) {
+          if (doc.threadId && (onOpenThreadModal || onOpenThreadInMail)) {
             return (
               <button
                 key={doc.id}
                 type="button"
-                onClick={() => onOpenThreadInMail(doc.threadId!)}
+                onClick={() => {
+                  if (onOpenThreadModal) {
+                    onOpenThreadModal({
+                      threadId: doc.threadId!,
+                      highlightFilename: doc.title,
+                      highlightAttachmentId: doc.attachmentId,
+                      fallbackSubject: doc.subtitle,
+                    });
+                  } else if (onOpenThreadInMail) {
+                    onOpenThreadInMail(doc.threadId!);
+                  }
+                }}
                 className="flex w-full items-start justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
               >
                 {content}
@@ -2473,17 +2510,26 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
                   {item.dueAtMs > 0 ? ` · Scad. ${formatDateIt(item.dueAtMs)}` : ''}
                 </p>
               </div>
-              {item.threadId && onOpenThreadInMail && (
+              {item.threadId && (onOpenThreadModal || onOpenThreadInMail) && (
                 <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
             </>
           );
-          if (item.threadId && onOpenThreadInMail) {
+          if (item.threadId && (onOpenThreadModal || onOpenThreadInMail)) {
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onOpenThreadInMail(item.threadId)}
+                onClick={() => {
+                  if (onOpenThreadModal) {
+                    onOpenThreadModal({
+                      threadId: item.threadId,
+                      fallbackSubject: item.title,
+                    });
+                  } else if (onOpenThreadInMail) {
+                    onOpenThreadInMail(item.threadId);
+                  }
+                }}
                 className="flex w-full items-start justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
               >
                 {inner}
@@ -2532,18 +2578,27 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
                   {fu.remindAt > 0 ? ` · Promemoria ${formatDateIt(fu.remindAt)}` : ''}
                 </p>
               </div>
-              {fu.threadId && onOpenThreadInMail && (
+              {fu.threadId && (onOpenThreadModal || onOpenThreadInMail) && (
                 <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
             </>
           );
 
-          if (fu.threadId && onOpenThreadInMail) {
+          if (fu.threadId && (onOpenThreadModal || onOpenThreadInMail)) {
             return (
               <button
                 key={fu.id}
                 type="button"
-                onClick={() => onOpenThreadInMail(fu.threadId)}
+                onClick={() => {
+                  if (onOpenThreadModal) {
+                    onOpenThreadModal({
+                      threadId: fu.threadId,
+                      fallbackSubject: fu.subject,
+                    });
+                  } else if (onOpenThreadInMail) {
+                    onOpenThreadInMail(fu.threadId);
+                  }
+                }}
                 className="flex w-full items-start justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
               >
                 {inner}
@@ -2620,6 +2675,778 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           );
         }),
       })}
+    </div>
+  );
+};
+
+// ==========================================
+// THREAD & ATTACHMENT PREVIEW MODAL (CONTACTS)
+// ==========================================
+
+interface GoogleConversionTarget {
+  mimeType: string;
+  label: string;
+}
+
+function isPdfAttachment(att: EmailAttachment): boolean {
+  const mime = (att.mimeType || '').split(';')[0].trim().toLowerCase();
+  const name = (att.filename || '').trim().toLowerCase();
+  return mime === 'application/pdf' || name.endsWith('.pdf');
+}
+
+function getAttachmentGoogleConversionTarget(att: EmailAttachment): GoogleConversionTarget | null {
+  if (isPdfAttachment(att)) return null;
+  const mime = (att.mimeType || '').split(';')[0].trim().toLowerCase();
+  const name = (att.filename || '').trim().toLowerCase();
+
+  // Google Docs
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.oasis.opendocument.text' ||
+    mime === 'application/rtf' ||
+    mime === 'text/plain' ||
+    mime === 'text/html' ||
+    /\.(docx|doc|odt|rtf|txt|html|htm)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.document', label: 'Google Documenti' };
+  }
+
+  // Google Sheets
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.oasis.opendocument.spreadsheet' ||
+    mime === 'text/csv' ||
+    mime === 'text/tab-separated-values' ||
+    /\.(xlsx|xls|ods|csv|tsv)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.spreadsheet', label: 'Fogli Google' };
+  }
+
+  // Google Slides
+  if (
+    mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    mime === 'application/vnd.ms-powerpoint' ||
+    mime === 'application/vnd.oasis.opendocument.presentation' ||
+    /\.(pptx|ppt|odp)$/i.test(name)
+  ) {
+    return { mimeType: 'application/vnd.google-apps.presentation', label: 'Presentazioni Google' };
+  }
+
+  return null;
+}
+
+async function uploadBlobToDriveWithConversion(
+  token: string,
+  filename: string,
+  sourceMime: string,
+  blob: Blob,
+  target: GoogleConversionTarget
+): Promise<DriveFile> {
+  const cleanSourceMime = sourceMime || 'application/octet-stream';
+  const baseName = filename.replace(/\.[^/.]+$/, '').trim() || filename;
+  const metadata = {
+    name: baseName,
+    mimeType: target.mimeType,
+  };
+  const boundary = `zeno_contact_conv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
+    metadata
+  )}\r\n--${boundary}\r\nContent-Type: ${cleanSourceMime}\r\n\r\n`;
+  const endPart = `\r\n--${boundary}--`;
+  const body = new Blob([metaPart, blob, endPart], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+    }
+  );
+  if (res.status === 401) throw new WorkspaceAuthError();
+  if (!res.ok) {
+    let detail = `Conversione su Google Drive non riuscita (${res.status}).`;
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      if (errBody?.error?.message) detail = errBody.error.message;
+    } catch {
+      // ignore JSON parse errors
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<DriveFile>;
+}
+
+function formatDateTimeIt(ms?: number | null): string {
+  if (!ms || Number.isNaN(ms)) return '';
+  return new Date(ms).toLocaleString('it-IT', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+interface AttachmentFeedback {
+  busy?: 'download' | 'drive' | 'convert';
+  error?: string;
+  driveFile?: { name: string; webViewLink?: string; label: string };
+}
+
+export interface ContactThreadModalProps {
+  target: ContactThreadModalTarget | null;
+  initialThread?: ThreadSummary | null;
+  token: string;
+  userEmail: string;
+  onClose: () => void;
+  onOpenInMail?: (threadId: string) => void;
+  onAuthExpired: () => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
+}
+
+export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
+  target,
+  initialThread,
+  token,
+  userEmail,
+  onClose,
+  onOpenInMail,
+  onAuthExpired,
+  onNotify,
+}) => {
+  const [thread, setThread] = useState<ThreadSummary | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({});
+  const [attFeedback, setAttFeedback] = useState<Record<string, AttachmentFeedback>>({});
+  const reqIdRef = useRef(0);
+  const highlightedElRef = useRef<HTMLDivElement | null>(null);
+  const scrolledKeyRef = useRef('');
+
+  const targetThreadId = (target?.threadId || '').trim();
+  const targetNormId = normalizeThreadId(targetThreadId);
+  const targetAttId = (target?.highlightAttachmentId || '').trim();
+  const targetFilenameNorm = (target?.highlightFilename || '').trim().toLowerCase();
+
+  // Close with ESC
+  useEffect(() => {
+    if (!target) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [target, onClose]);
+
+  // Cache-first readonly load, falling back to single-thread getThread only if body/attachments missing
+  useEffect(() => {
+    if (!target || !targetThreadId) {
+      setThread(null);
+      setLoading(false);
+      setLoadError(null);
+      setExpandedMsgIds({});
+      setAttFeedback({});
+      scrolledKeyRef.current = '';
+      return;
+    }
+
+    let active = true;
+    const reqId = ++reqIdRef.current;
+    const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
+    setLoadError(null);
+    setAttFeedback({});
+    scrolledKeyRef.current = '';
+
+    const load = async () => {
+      let best: ThreadSummary | null = null;
+      const consider = (cand?: ThreadSummary | null) => {
+        if (!cand || !cand.id) return;
+        if (normalizeThreadId(cand.id) !== targetNormId) return;
+        if (
+          !best ||
+          (threadHasHydratedBodyOrAttachments(cand) && !threadHasHydratedBodyOrAttachments(best)) ||
+          (cand.messages?.length || 0) > (best.messages?.length || 0) ||
+          countThreadAttachments(cand) > countThreadAttachments(best)
+        ) {
+          best = cand;
+        }
+      };
+
+      consider(initialThread);
+      consider(fetchedThreadCache.get(`${accountKey}::${targetNormId}`));
+
+      // Readonly local IndexedDB cache check
+      const fromDb =
+        (await getCachedThread(accountKey, targetThreadId).catch(() => null)) ||
+        (targetThreadId !== targetNormId
+          ? await getCachedThread(accountKey, targetNormId).catch(() => null)
+          : null) ||
+        (accountKey !== 'default'
+          ? await getCachedThread('default', targetThreadId).catch(() => null)
+          : null);
+      consider(fromDb);
+
+      if (!active || reqIdRef.current !== reqId) return;
+      if (best) {
+        setThread(best);
+      } else {
+        setThread(null);
+      }
+
+      const needsFetch = !best || !threadHasHydratedBodyOrAttachments(best);
+      if (!needsFetch) {
+        setLoading(false);
+        return;
+      }
+
+      if (!token) {
+        setLoading(false);
+        if (!best) setLoadError('Sessione non disponibile per caricare il messaggio.');
+        return;
+      }
+
+      setLoading(true);
+      try {
+        const full = await getThread(token, targetThreadId);
+        if (!active || reqIdRef.current !== reqId) return;
+        if (full && full.id) {
+          fetchedThreadCache.set(`${accountKey}::${targetNormId}`, full);
+          setThread(full);
+        } else if (!best) {
+          setLoadError('Conversazione non trovata.');
+        }
+      } catch (err) {
+        if (!active || reqIdRef.current !== reqId) return;
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (!best) {
+          setLoadError(
+            err instanceof Error ? err.message : 'Impossibile caricare la conversazione.'
+          );
+        }
+      } finally {
+        if (active && reqIdRef.current === reqId) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [target, targetThreadId, targetNormId, initialThread, token, userEmail, onAuthExpired]);
+
+  const messages = useMemo(() => {
+    if (!thread) return [];
+    const list =
+      Array.isArray(thread.messages) && thread.messages.length > 0
+        ? thread.messages
+        : thread.lastMessage
+        ? [thread.lastMessage]
+        : [];
+    return [...list].sort((a, b) => (a.internalDate || 0) - (b.internalDate || 0));
+  }, [thread]);
+
+  const isHighlightedAttachment = useCallback(
+    (att: EmailAttachment, displayName: string): boolean => {
+      if (targetAttId && att.attachmentId && att.attachmentId === targetAttId) return true;
+      if (targetFilenameNorm) {
+        const cleanDisplay = displayName.trim().toLowerCase();
+        const cleanRaw = (att.filename || '').trim().toLowerCase();
+        if (cleanDisplay === targetFilenameNorm || cleanRaw === targetFilenameNorm) return true;
+      }
+      return false;
+    },
+    [targetAttId, targetFilenameNorm]
+  );
+
+  // Auto-expand latest message and any message containing the highlighted attachment
+  useEffect(() => {
+    if (messages.length === 0) return;
+    const next: Record<string, boolean> = {};
+    let foundHighlight = false;
+    for (const msg of messages) {
+      const direct = Array.isArray(msg.attachments) ? msg.attachments : [];
+      const rawParts = extractAttachmentsFromRawParts(
+        (msg as unknown as { payload?: unknown })?.payload
+      );
+      const hasMatch = [...direct, ...rawParts].some((att) => {
+        if (!isRealAttachment(att, msg.htmlBody)) return false;
+        const name = normalizeDisplayFilename(att.filename, att.mimeType);
+        return isHighlightedAttachment(att, name);
+      });
+      if (hasMatch) {
+        next[msg.id] = true;
+        foundHighlight = true;
+      }
+    }
+    const last = messages[messages.length - 1];
+    if (last && (!foundHighlight || messages.length === 1)) {
+      next[last.id] = true;
+    }
+    setExpandedMsgIds(next);
+  }, [messages, isHighlightedAttachment]);
+
+  // Smoothly bring highlighted attachment into view once expanded
+  useEffect(() => {
+    if (!target || (!targetAttId && !targetFilenameNorm) || messages.length === 0) return;
+    const key = `${targetThreadId}::${targetAttId}::${targetFilenameNorm}`;
+    if (scrolledKeyRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      if (highlightedElRef.current) {
+        highlightedElRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        scrolledKeyRef.current = key;
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [target, targetThreadId, targetAttId, targetFilenameNorm, messages, expandedMsgIds]);
+
+  const handleAttachmentAction = async (
+    action: 'download' | 'drive' | 'convert',
+    msgId: string,
+    att: EmailAttachment,
+    displayName: string
+  ) => {
+    const key = `${msgId}:${att.attachmentId || displayName}`;
+    setAttFeedback((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], busy: action, error: undefined },
+    }));
+
+    try {
+      const effectiveAtt: EmailAttachment = {
+        ...att,
+        filename: displayName,
+        mimeType: att.mimeType || 'application/octet-stream',
+      };
+      const blob = await downloadAttachment(token, msgId, effectiveAtt);
+
+      if (action === 'download') {
+        triggerBrowserDownload(blob, displayName);
+        setAttFeedback((prev) => ({
+          ...prev,
+          [key]: { ...prev[key], busy: undefined, error: undefined },
+        }));
+        onNotify?.(`Download di "${displayName}" avviato.`, 'success');
+        return;
+      }
+
+      if (action === 'drive') {
+        const uploaded = await uploadFileToDrive(
+          token,
+          displayName,
+          effectiveAtt.mimeType,
+          blob
+        );
+        setAttFeedback((prev) => ({
+          ...prev,
+          [key]: {
+            busy: undefined,
+            error: undefined,
+            driveFile: {
+              name: uploaded.name || displayName,
+              webViewLink: uploaded.webViewLink,
+              label: 'Salvato su Drive',
+            },
+          },
+        }));
+        onNotify?.(`"${displayName}" salvato su Google Drive.`, 'success');
+        return;
+      }
+
+      const convTarget = getAttachmentGoogleConversionTarget(effectiveAtt);
+      if (!convTarget) {
+        throw new Error('Formato non convertibile in documento nativo Google.');
+      }
+      const converted = await uploadBlobToDriveWithConversion(
+        token,
+        displayName,
+        effectiveAtt.mimeType,
+        blob,
+        convTarget
+      );
+      setAttFeedback((prev) => ({
+        ...prev,
+        [key]: {
+          busy: undefined,
+          error: undefined,
+          driveFile: {
+            name: converted.name || displayName,
+            webViewLink: converted.webViewLink,
+            label: `Convertito in ${convTarget.label}`,
+          },
+        },
+      }));
+      onNotify?.(`"${displayName}" convertito in ${convTarget.label} su Drive.`, 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        onAuthExpired();
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'Operazione sull’allegato non riuscita.';
+      setAttFeedback((prev) => ({
+        ...prev,
+        [key]: { ...prev[key], busy: undefined, error: message },
+      }));
+      onNotify?.(message, 'error');
+    }
+  };
+
+  if (!target) return null;
+
+  const modalTitle =
+    messages[messages.length - 1]?.subject ||
+    thread?.lastMessage?.subject ||
+    target.fallbackSubject ||
+    'Conversazione email';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 backdrop-blur-[2px] sm:p-6 dark:bg-black/65"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
+    >
+      <div
+        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3.5 sm:px-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <Mail className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+              <h2 className="truncate font-display text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
+                {modalTitle}
+              </h2>
+              {messages.length > 1 && (
+                <span className="shrink-0 rounded-md bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+                  {messages.length} msg
+                </span>
+              )}
+            </div>
+            {(target.highlightFilename || target.highlightAttachmentId) && (
+              <p className="mt-1 flex items-center gap-1 truncate text-[11px] text-[#0F6CBD] dark:text-[#479EF5]">
+                <Paperclip className="h-3 w-3 shrink-0" />
+                Allegato in evidenza:{' '}
+                <span className="font-semibold">{target.highlightFilename || 'Allegato'}</span>
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onOpenInMail && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenInMail(thread?.id || targetThreadId);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Apri in Mail</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Chiudi"
+              title="Chiudi (ESC)"
+              className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+          {loading && messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-12 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-6 w-6 animate-spin text-[#0F6CBD] dark:text-[#479EF5]" />
+              <span>Caricamento conversazione…</span>
+            </div>
+          ) : loadError && messages.length === 0 ? (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+              {loadError}
+            </div>
+          ) : messages.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Nessun contenuto disponibile per questa conversazione.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {loading && (
+                <div className="flex items-center gap-2 rounded-lg border border-sky-100 bg-sky-50/70 px-3 py-1.5 text-[11px] text-[#0F6CBD] dark:border-sky-900/40 dark:bg-sky-950/30 dark:text-[#479EF5]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Aggiornamento corpo e allegati in corso…
+                </div>
+              )}
+
+              {messages.map((msg) => {
+                const isOpen = Boolean(expandedMsgIds[msg.id]);
+                const directAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
+                const rawAtts = extractAttachmentsFromRawParts(
+                  (msg as unknown as { payload?: unknown })?.payload
+                );
+                const seenAtt = new Set<string>();
+                const realAtts: Array<{ att: EmailAttachment; displayName: string }> = [];
+                for (const att of [...directAtts, ...rawAtts]) {
+                  if (!isRealAttachment(att, msg.htmlBody)) continue;
+                  const displayName = normalizeDisplayFilename(att.filename, att.mimeType);
+                  const dedupeKey = `${att.attachmentId || ''}:${displayName.toLowerCase()}`;
+                  if (seenAtt.has(dedupeKey)) continue;
+                  seenAtt.add(dedupeKey);
+                  realAtts.push({ att, displayName });
+                }
+
+                const sanitizedHtml =
+                  isOpen && msg.htmlBody ? sanitizeEmailHtmlWithImages(msg.htmlBody) : '';
+
+                return (
+                  <div
+                    key={msg.id}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/40"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedMsgIds((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                      }
+                      className="flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-100/70 dark:hover:bg-slate-800/50"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {msg.fromName || msg.fromEmail || msg.from || 'Mittente'}
+                          </span>
+                          {msg.fromName && msg.fromEmail && (
+                            <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              &lt;{msg.fromEmail}&gt;
+                            </span>
+                          )}
+                          {realAtts.length > 0 && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                              <Paperclip className="h-2.5 w-2.5" />
+                              {realAtts.length}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          A: {msg.to || '—'}
+                          {msg.cc ? ` · Cc: ${msg.cc}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5 text-[10px] text-slate-400">
+                        <span className="font-mono tabular-nums">
+                          {formatDateTimeIt(msg.internalDate)}
+                        </span>
+                        {isOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                      </div>
+                    </button>
+
+                    {isOpen && (
+                      <div className="border-t border-slate-200 bg-white px-4 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+                        {sanitizedHtml ? (
+                          <div className="overflow-x-auto rounded-lg border border-slate-100 bg-white p-3 text-xs leading-relaxed text-slate-800 dark:border-slate-800">
+                            <div
+                              className="prose prose-sm max-w-none break-words [&_a]:text-[#0F6CBD] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_table]:max-w-full"
+                              dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+                            />
+                          </div>
+                        ) : (
+                          <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                            {msg.textBody || msg.snippet || '(Messaggio privo di testo)'}
+                          </p>
+                        )}
+
+                        {realAtts.length > 0 && (
+                          <div className="mt-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+                            <p className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                              <Paperclip className="h-3 w-3" />
+                              Allegati ({realAtts.length})
+                            </p>
+                            <div className="space-y-2">
+                              {realAtts.map(({ att, displayName }) => {
+                                const fbKey = `${msg.id}:${att.attachmentId || displayName}`;
+                                const fb = attFeedback[fbKey];
+                                const highlighted = isHighlightedAttachment(att, displayName);
+                                const convTarget = getAttachmentGoogleConversionTarget(att);
+                                const canDownload = Boolean(
+                                  att.attachmentId || att.inlineBase64Data
+                                );
+                                const isBusy = Boolean(fb?.busy);
+
+                                return (
+                                  <div
+                                    key={fbKey}
+                                    ref={highlighted ? highlightedElRef : undefined}
+                                    className={`rounded-xl border p-2.5 transition-colors ${
+                                      highlighted
+                                        ? 'border-[#0F6CBD]/60 bg-sky-50/70 ring-2 ring-[#0F6CBD]/25 dark:border-[#479EF5]/60 dark:bg-sky-950/35 dark:ring-[#479EF5]/25'
+                                        : 'border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/50'
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                                        <FileText className="h-4 w-4 shrink-0 text-[#0F6CBD] dark:text-[#479EF5]" />
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-1.5">
+                                            <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                              {displayName}
+                                            </p>
+                                            {highlighted && (
+                                              <span className="shrink-0 rounded bg-[#0F6CBD] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white dark:bg-[#479EF5] dark:text-slate-950">
+                                                In evidenza
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                                            {[formatBytesShort(att.size), att.mimeType]
+                                              .filter(Boolean)
+                                              .join(' · ')}
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={!canDownload || isBusy}
+                                          onClick={() =>
+                                            void handleAttachmentAction(
+                                              'download',
+                                              msg.id,
+                                              att,
+                                              displayName
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                                        >
+                                          {fb?.busy === 'download' ? (
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                          ) : (
+                                            <Download className="h-3 w-3" />
+                                          )}
+                                          Download
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          disabled={!canDownload || isBusy}
+                                          onClick={() =>
+                                            void handleAttachmentAction(
+                                              'drive',
+                                              msg.id,
+                                              att,
+                                              displayName
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5] dark:hover:bg-sky-950"
+                                        >
+                                          {fb?.busy === 'drive' ? (
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                          ) : (
+                                            <HardDriveUpload className="h-3 w-3" />
+                                          )}
+                                          Drive
+                                        </button>
+
+                                        {convTarget && (
+                                          <button
+                                            type="button"
+                                            disabled={!canDownload || isBusy}
+                                            onClick={() =>
+                                              void handleAttachmentAction(
+                                                'convert',
+                                                msg.id,
+                                                att,
+                                                displayName
+                                              )
+                                            }
+                                            title={`Salva su Drive e converti in ${convTarget.label}`}
+                                            className="inline-flex items-center gap-1 rounded-lg bg-[#0F6CBD] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#0c5aa0] disabled:opacity-50 dark:bg-[#2F85DE] dark:hover:bg-[#1f71c7]"
+                                          >
+                                            {fb?.busy === 'convert' ? (
+                                              <Loader2 className="h-3 w-3 animate-spin" />
+                                            ) : (
+                                              <Sparkles className="h-3 w-3" />
+                                            )}
+                                            Drive & Converti
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {fb?.error && (
+                                      <p className="mt-2 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:bg-red-950/40 dark:text-red-300">
+                                        {fb.error}
+                                      </p>
+                                    )}
+
+                                    {fb?.driveFile && (
+                                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                        <span className="truncate">
+                                          {fb.driveFile.label}:{' '}
+                                          <span className="font-semibold">{fb.driveFile.name}</span>
+                                        </span>
+                                        {isSafeHttpUrl(fb.driveFile.webViewLink) && (
+                                          <a
+                                            href={fb.driveFile.webViewLink}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex shrink-0 items-center gap-1 font-semibold underline hover:opacity-80"
+                                          >
+                                            Apri in Drive
+                                            <ExternalLink className="h-3 w-3" />
+                                          </a>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 };
