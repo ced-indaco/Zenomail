@@ -9440,6 +9440,220 @@ export const MailView: React.FC<MailViewProps> = ({
               )}
             </div>
           )}
+
+          {/* [10] Contatti di questa conversazione (known: 3D card -> Contatti; unknown: ContactEditModal) */}
+          {(() => {
+            const byEmail = new Map<
+              string,
+              {
+                email: string;
+                displayName: string;
+                roles: Array<'from' | 'to' | 'cc' | 'bcc'>;
+                proposal: DetectedContactProposal;
+              }
+            >();
+            for (const m of msgs) {
+              const proposals = detectContactProposalsForMessage(
+                {
+                  from: m.from,
+                  fromName: m.fromName,
+                  fromEmail: m.fromEmail,
+                  to: m.to,
+                  cc: m.cc,
+                },
+                selfEmailSet,
+                contactByEmail
+              );
+              for (const prop of proposals) {
+                const emailKey = normalizeRawEmail(prop.email) || prop.email.trim().toLowerCase();
+                if (!emailKey) continue;
+                const existing = byEmail.get(emailKey);
+                if (!existing) {
+                  byEmail.set(emailKey, {
+                    email: emailKey,
+                    displayName: (prop.suggestedDisplayName || '').trim(),
+                    roles: [...prop.roles],
+                    proposal: prop,
+                  });
+                } else {
+                  for (const r of prop.roles) {
+                    if (!existing.roles.includes(r)) existing.roles.push(r);
+                  }
+                  const candName = (prop.suggestedDisplayName || '').trim();
+                  if (candName && candName.length > existing.displayName.length) {
+                    existing.displayName = candName;
+                  }
+                  if (!existing.proposal.matchedContact && prop.matchedContact) {
+                    existing.proposal = prop;
+                  }
+                }
+              }
+            }
+
+            const convContacts = Array.from(byEmail.values()).sort((a, b) => {
+              const aKnown = a.proposal.matchedContact ? 0 : 1;
+              const bKnown = b.proposal.matchedContact ? 0 : 1;
+              return aKnown - bKnown;
+            });
+
+            if (convContacts.length === 0) return null;
+
+            const knownCount = convContacts.filter((c) => Boolean(c.proposal.matchedContact)).length;
+            const unknownCount = convContacts.length - knownCount;
+
+            const formatRoleHint = (roles: Array<'from' | 'to' | 'cc' | 'bcc'>): string =>
+              roles
+                .filter((r) => r === 'from' || r === 'to' || r === 'cc')
+                .map((r) => (r === 'from' ? 'Mittente' : r === 'to' ? 'A' : 'Cc'))
+                .join(', ');
+
+            const openInContacts = (contact: WorkspaceContact) => {
+              try {
+                sessionStorage.setItem(
+                  'zeno_pending_contact_selection',
+                  JSON.stringify({
+                    email: (contact.email || '').trim().toLowerCase(),
+                    resourceName: contact.resourceName || '',
+                    name: contact.name || '',
+                    nonce: Date.now(),
+                  })
+                );
+              } catch {
+                // ignore storage errors
+              }
+
+              // Desktop sidebar launcher (App.tsx is protected / untouched)
+              const desktopContactsBtn = document.querySelector<HTMLButtonElement>(
+                'button[title="Contatti e Directory"]'
+              );
+              if (desktopContactsBtn) {
+                desktopContactsBtn.click();
+                return;
+              }
+
+              // Mobile launcher sheet fallback
+              const mobileMoreBtn = Array.from(
+                document.querySelectorAll<HTMLButtonElement>('nav button')
+              ).find((btn) => (btn.textContent || '').trim() === 'Altro');
+              if (mobileMoreBtn) {
+                mobileMoreBtn.click();
+                window.setTimeout(() => {
+                  const sheetContactsBtn = Array.from(
+                    document.querySelectorAll<HTMLButtonElement>('button')
+                  ).find((btn) => (btn.textContent || '').trim() === 'Contatti');
+                  sheetContactsBtn?.click();
+                }, 60);
+                return;
+              }
+
+              window.dispatchEvent(new CustomEvent('zeno-preselect-contact'));
+            };
+
+            return (
+              <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50/70 dark:border-slate-700/80 dark:bg-slate-800/40">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 px-3 py-1.5 dark:border-slate-700/70">
+                  <span className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <Users className="h-3.5 w-3.5 text-[#0F6CBD] dark:text-[#479EF5]" />
+                    <span>Contatti di questa conversazione</span>
+                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 ring-1 ring-slate-200 tabular-nums dark:bg-slate-900 dark:text-slate-200 dark:ring-slate-700">
+                      {convContacts.length}
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-2 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    {knownCount > 0 && (
+                      <span className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200">
+                        <UserCheck className="h-3 w-3 text-[#0F6CBD] dark:text-[#479EF5]" />
+                        {knownCount} {knownCount === 1 ? 'noto' : 'noti'}
+                      </span>
+                    )}
+                    {unknownCount > 0 && (
+                      <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                        <UserPlus className="h-3 w-3" />
+                        {unknownCount} {unknownCount === 1 ? 'nuovo' : 'nuovi'}
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+                  {convContacts.map((entry) => {
+                    const matched = entry.proposal.matchedContact;
+                    const roleHint = formatRoleHint(entry.roles);
+
+                    if (matched) {
+                      const label = (matched.name || entry.displayName || entry.email).trim();
+                      const sub =
+                        matched.organization && matched.organization.trim()
+                          ? matched.organization.trim()
+                          : entry.email;
+                      return (
+                        <button
+                          key={`known:${entry.email}`}
+                          type="button"
+                          onClick={() => openInContacts(matched)}
+                          title={`Apri ${label} in Contatti${roleHint ? ` · ${roleHint}` : ''} (${entry.email})`}
+                          className="group inline-flex max-w-full cursor-pointer items-center gap-2 rounded-xl border border-slate-300/90 border-b-[3px] border-b-slate-400/80 bg-gradient-to-b from-white via-white to-slate-100/90 px-2.5 py-1.5 text-left text-slate-900 shadow-[0_3px_0_0_rgba(148,163,184,0.38),0_6px_14px_-6px_rgba(15,23,42,0.22),inset_0_1px_0_0_rgba(255,255,255,0.95)] hover:border-[#0F6CBD]/60 hover:border-b-[#0F6CBD]/75 hover:shadow-[0_4px_0_0_rgba(15,108,189,0.24),0_10px_18px_-8px_rgba(15,108,189,0.3),inset_0_1px_0_0_rgba(255,255,255,1)] active:border-b active:shadow-[0_1px_0_0_rgba(15,108,189,0.22),inset_0_1px_2px_rgba(15,23,42,0.12)] motion-safe:transition-all motion-safe:duration-150 motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0.5 motion-reduce:transform-none motion-reduce:transition-none dark:border-slate-600/85 dark:border-b-slate-950 dark:from-slate-700/95 dark:via-slate-800 dark:to-slate-900/95 dark:text-slate-100 dark:shadow-[0_3px_0_0_rgba(2,6,23,0.85),0_6px_16px_-6px_rgba(0,0,0,0.55),inset_0_1px_0_0_rgba(255,255,255,0.14)] dark:hover:border-[#479EF5]/60 dark:hover:border-b-[#1d4ed8]/70 dark:hover:shadow-[0_4px_0_0_rgba(37,99,235,0.4),0_10px_18px_-8px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.2)]"
+                        >
+                          <UserAvatar
+                            name={label}
+                            email={entry.email}
+                            contacts={mergedContacts}
+                            selfEmail={userEmail}
+                            selfPhotoUrl={selfPhotoUrl}
+                            presenceStatus={resolvePresence(entry.email)}
+                            size="sm"
+                          />
+                          <span className="min-w-0 max-w-[200px]">
+                            <span className="block truncate text-[11px] font-bold leading-tight text-slate-900 group-hover:text-[#0F6CBD] dark:text-slate-100 dark:group-hover:text-[#479EF5]">
+                              {label}
+                            </span>
+                            {sub && sub.toLowerCase() !== label.toLowerCase() && (
+                              <span className="block truncate text-[10px] leading-tight text-slate-500 dark:text-slate-400">
+                                {sub}
+                              </span>
+                            )}
+                          </span>
+                          <UserCheck className="h-3 w-3 shrink-0 text-[#0F6CBD] opacity-80 dark:text-[#479EF5]" />
+                        </button>
+                      );
+                    }
+
+                    const displayLabel = entry.displayName || entry.email;
+                    const showEmailSub =
+                      Boolean(entry.displayName) &&
+                      entry.displayName.toLowerCase() !== entry.email.toLowerCase();
+
+                    return (
+                      <button
+                        key={`unknown:${entry.email}`}
+                        type="button"
+                        onClick={() =>
+                          openQuickContactEdit(entry.email, entry.displayName, entry.proposal)
+                        }
+                        title={`Salva ${displayLabel} in Google Contacts${roleHint ? ` · ${roleHint}` : ''} (${entry.email})`}
+                        className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-400/80 bg-white/60 px-2.5 py-1.5 text-left text-slate-700 transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/80 hover:text-[#0F6CBD] motion-reduce:transition-none dark:border-slate-600 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:border-[#479EF5] dark:hover:bg-sky-950/40 dark:hover:text-[#479EF5]"
+                      >
+                        <UserPlus className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                        <span className="min-w-0 max-w-[200px]">
+                          <span className="block truncate text-[11px] font-semibold leading-tight">
+                            {displayLabel}
+                          </span>
+                          {showEmailSub && (
+                            <span className="block truncate font-mono text-[10px] leading-tight text-slate-500 dark:text-slate-400">
+                              {entry.email}
+                            </span>
+                          )}
+                        </span>
+                        <span className="shrink-0 rounded bg-slate-200/75 px-1 py-0.5 text-[9px] font-bold uppercase tracking-wide text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          Salva
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
         </div>
           );
         })()}

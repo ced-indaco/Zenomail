@@ -29,6 +29,7 @@ import {
 import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
 import { listThreads, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
+import { normalizeCanonicalEmail, normalizeRawEmail } from '../lib/contactDetection';
 import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
 import {
   ContactContextSections,
@@ -178,6 +179,80 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   }, [contacts, tab, search]);
 
   const [threadModalTarget, setThreadModalTarget] = useState<ContactThreadModalTarget | null>(null);
+
+  useEffect(() => {
+    const PENDING_KEY = 'zeno_pending_contact_selection';
+    const applyPendingSelection = () => {
+      let raw: string | null = null;
+      try {
+        raw = sessionStorage.getItem(PENDING_KEY);
+      } catch {
+        return;
+      }
+      if (!raw) return;
+
+      let payload: {
+        email?: string;
+        resourceName?: string;
+        name?: string;
+        nonce?: number;
+      } | null = null;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        try {
+          sessionStorage.removeItem(PENDING_KEY);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const nonce = typeof payload?.nonce === 'number' ? payload.nonce : 0;
+      if (!nonce || Date.now() - nonce > 15_000) {
+        try {
+          sessionStorage.removeItem(PENDING_KEY);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const targetRes = (payload?.resourceName || '').trim();
+      const targetEmailExact = normalizeRawEmail(payload?.email);
+      const targetEmailCanon = normalizeCanonicalEmail(payload?.email);
+
+      let match: WorkspaceContact | undefined;
+      if (targetRes) {
+        match = contacts.find((c) => c.resourceName === targetRes);
+      }
+      if (!match && (targetEmailExact || targetEmailCanon)) {
+        match = contacts.find((c) => {
+          const exact = normalizeRawEmail(c.email);
+          const canon = normalizeCanonicalEmail(c.email);
+          return Boolean(
+            (targetEmailExact && exact === targetEmailExact) ||
+              (targetEmailCanon && canon === targetEmailCanon)
+          );
+        });
+      }
+
+      if (match) {
+        setSelected(match);
+        try {
+          sessionStorage.removeItem(PENDING_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    applyPendingSelection();
+    window.addEventListener('zeno-preselect-contact', applyPendingSelection);
+    return () => {
+      window.removeEventListener('zeno-preselect-contact', applyPendingSelection);
+    };
+  }, [contacts]);
 
   const applyImportCandidates = (raw: ImportableContact[]) => {
     const seen = new Set<string>();
