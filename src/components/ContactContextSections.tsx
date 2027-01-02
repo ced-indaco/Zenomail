@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarDays,
   CheckCircle2,
@@ -12,15 +12,18 @@ import {
   ListTodo,
   Loader2,
   MapPin,
+  RefreshCw,
   StickyNote,
   Video,
 } from 'lucide-react';
-import { EmailAttachment, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
+import { EmailAttachment, getThread, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { getCachedThread } from '../lib/mailCache';
-import { loadFollowUps } from '../lib/followUpService';
+import type { FollowUpItem } from '../lib/followUpService';
 import {
   subscribeEmailLifecycles,
+  subscribeProjectItems,
   ZenoEmailLifecycle,
+  ZenoProjectItem,
 } from '../lib/lifecycleService';
 import {
   subscribeSharedNotes,
@@ -72,6 +75,9 @@ type MatchReason =
 
 const MAX_ITEMS = 5;
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const EMPTY_CACHE_TTL_MS = 30 * 1000;
+const MAX_ON_DEMAND_HYDRATE = 4;
+const FOLLOWUP_STORAGE_KEY = 'zeno_followups_v1';
 const CALENDAR_STATE_PREFIX = 'zeno_cal_state_v1:';
 const HOLIDAY_CAL_SUFFIX = '#holiday@group.v.calendar.google.com';
 
@@ -104,25 +110,28 @@ const FREE_EMAIL_DOMAINS = new Set([
   'protonmail.com',
 ]);
 
-interface CachedTasksPayload {
+interface CachedPayload<T> {
   ts: number;
-  items: Array<{ task: WorkspaceTask; listTitle: string }>;
+  items: T;
+  hadError?: boolean;
 }
 
-interface CachedEventsPayload {
-  ts: number;
-  items: WorkspaceEvent[];
-}
+// Session-scoped in-memory caches and in-flight deduplication (zero network loops)
+const driveNotesCache = new Map<string, CachedPayload<ZenoNote[]>>();
+const tasksCache = new Map<string, CachedPayload<Array<{ task: WorkspaceTask; listTitle: string }>>>();
+const eventsCache = new Map<string, CachedPayload<WorkspaceEvent[]>>();
+const inFlightNotes = new Map<string, Promise<ZenoNote[]>>();
+const inFlightTasks = new Map<string, Promise<Array<{ task: WorkspaceTask; listTitle: string }>>>();
+const inFlightEvents = new Map<string, Promise<WorkspaceEvent[]>>();
+const hydratedThreadAttempts = new Set<string>();
 
-interface CachedDriveNotesPayload {
-  ts: number;
-  items: ZenoNote[];
+function isCacheFresh<T>(entry?: CachedPayload<T>): boolean {
+  if (!entry) return false;
+  if (entry.hadError) return false;
+  const age = Date.now() - entry.ts;
+  const isEmpty = Array.isArray(entry.items) && entry.items.length === 0;
+  return age < (isEmpty ? EMPTY_CACHE_TTL_MS : CACHE_TTL_MS);
 }
-
-// Session-scoped in-memory caches (never stored in localStorage, prevent repeated API fetches)
-const driveNotesCache = new Map<string, CachedDriveNotesPayload>();
-const tasksCache = new Map<string, CachedTasksPayload>();
-const eventsCache = new Map<string, CachedEventsPayload>();
 
 function makeSessionKey(userEmail: string, token: string): string {
   const email = (userEmail || 'default').trim().toLowerCase();
@@ -150,6 +159,10 @@ function getEmailDomain(email?: string | null): string {
   const bare = extractBareEmail(email);
   const idx = bare.lastIndexOf('@');
   return idx >= 0 ? bare.slice(idx + 1).trim().toLowerCase() : '';
+}
+
+function normalizeThreadId(raw?: string | null): string {
+  return (raw || '').trim().toLowerCase();
 }
 
 function normalizeTextForMatch(raw?: string | null): string {
@@ -183,10 +196,276 @@ function isRealAttachment(att: EmailAttachment): boolean {
   if (att.isInline && (att.contentId || att.contentLocation) && isImage) {
     return false;
   }
-  if (isImage && att.size > 0 && att.size < 18 * 1024 && /logo|icon|banner|signature|firma/i.test(name)) {
+  if (
+    isImage &&
+    att.size > 0 &&
+    att.size < 18 * 1024 &&
+    /logo|icon|banner|signature|firma/i.test(name)
+  ) {
     return false;
   }
   return true;
+}
+
+function countThreadAttachments(th?: ThreadSummary | null): number {
+  if (!th) return 0;
+  let total = 0;
+  if (Array.isArray(th.messages)) {
+    for (const m of th.messages) {
+      total += Array.isArray(m?.attachments) ? m.attachments.length : 0;
+    }
+  }
+  total += Array.isArray(th.lastMessage?.attachments) ? th.lastMessage.attachments.length : 0;
+  return total;
+}
+
+function threadHasHydratedBodyOrAttachments(th?: ThreadSummary | null): boolean {
+  if (!th) return false;
+  if (countThreadAttachments(th) > 0) return true;
+  if (Array.isArray(th.messages) && th.messages.length > 0) {
+    return th.messages.some(
+      (m) => Boolean((m?.htmlBody || '').trim() || (m?.textBody || '').trim() || (m?.attachments?.length || 0) > 0)
+    );
+  }
+  return false;
+}
+
+interface RawPayloadPartLike {
+  filename?: string;
+  mimeType?: string;
+  body?: { attachmentId?: string; size?: number };
+  headers?: Array<{ name?: string; value?: string }>;
+  parts?: RawPayloadPartLike[];
+}
+
+function extractAttachmentsFromRawParts(
+  root: unknown,
+  depth = 0,
+  out: EmailAttachment[] = []
+): EmailAttachment[] {
+  if (!root || typeof root !== 'object' || depth > 6) return out;
+  const part = root as RawPayloadPartLike;
+  const filename = (part.filename || '').trim();
+  const attId = (part.body?.attachmentId || '').trim();
+  if (filename && attId) {
+    const hdrs = Array.isArray(part.headers) ? part.headers : [];
+    const cid = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-id')?.value;
+    const loc = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-location')?.value;
+    const disp = hdrs.find((h) => (h?.name || '').toLowerCase() === 'content-disposition')?.value || '';
+    out.push({
+      attachmentId: attId,
+      filename,
+      mimeType: part.mimeType || 'application/octet-stream',
+      size: typeof part.body?.size === 'number' ? part.body.size : 0,
+      contentId: cid,
+      contentLocation: loc,
+      isInline: disp.toLowerCase().includes('inline'),
+    });
+  }
+  if (Array.isArray(part.parts)) {
+    for (const child of part.parts) {
+      extractAttachmentsFromRawParts(child, depth + 1, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Defensive read-only scan across both `threads` and `folders` stores in `zeno_mail_cache_v2`.
+ * Matches threads by normalized thread/message IDs OR by contact email aliases (zero network calls).
+ */
+async function scanLocalMailCacheForContact(params: {
+  accountKey: string;
+  targetIds: Set<string>;
+  emailAliases: Set<string>;
+}): Promise<ThreadSummary[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  const { accountKey, targetIds, emailAliases } = params;
+  if (targetIds.size === 0 && emailAliases.size === 0) return [];
+
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('zeno_mail_cache_v2', 1);
+      req.onerror = () => resolve([]);
+      req.onblocked = () => resolve([]);
+      req.onsuccess = () => {
+        const db = req.result;
+        const finish = (items: ThreadSummary[]) => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          resolve(items);
+        };
+
+        const storeNames = Array.from(db.objectStoreNames).filter(
+          (name) => name === 'threads' || name === 'folders'
+        );
+        if (storeNames.length === 0) {
+          finish([]);
+          return;
+        }
+
+        const bestById = new Map<string, { th: ThreadSummary; score: number }>();
+
+        const scoreThread = (th: ThreadSummary): number =>
+          (th.messages?.length || 0) * 100 +
+          countThreadAttachments(th) * 10 +
+          (threadHasHydratedBodyOrAttachments(th) ? 5 : 0) +
+          (th.hasAttachments ? 1 : 0);
+
+        const matchesThread = (th?: ThreadSummary | null): boolean => {
+          if (!th) return false;
+          if (targetIds.has(normalizeThreadId(th.id))) return true;
+          if (targetIds.has(normalizeThreadId(th.lastMessage?.id))) return true;
+          if (targetIds.has(normalizeThreadId(th.lastMessage?.threadId))) return true;
+          if (
+            Array.isArray(th.messages) &&
+            th.messages.some(
+              (m) =>
+                targetIds.has(normalizeThreadId(m?.id)) ||
+                targetIds.has(normalizeThreadId(m?.threadId))
+            )
+          ) {
+            return true;
+          }
+          if (emailAliases.size > 0) {
+            const checkMsg = (m?: { fromEmail?: string; to?: string; cc?: string } | null) => {
+              if (!m) return false;
+              const from = extractBareEmail(m.fromEmail);
+              if (from && emailAliases.has(from)) return true;
+              const recips = [...extractEmailList(m.to), ...extractEmailList(m.cc)];
+              return recips.some((e) => emailAliases.has(e));
+            };
+            if (checkMsg(th.lastMessage)) return true;
+            if (Array.isArray(th.messages) && th.messages.some(checkMsg)) return true;
+          }
+          return false;
+        };
+
+        const consider = (th?: ThreadSummary | null) => {
+          if (!th || !th.id || !matchesThread(th)) return;
+          const idKey = normalizeThreadId(th.id);
+          const sc = scoreThread(th);
+          const prev = bestById.get(idKey);
+          if (!prev || sc > prev.score) {
+            bestById.set(idKey, { th, score: sc });
+          }
+        };
+
+        const tx = db.transaction(storeNames, 'readonly');
+        tx.onerror = () => finish(Array.from(bestById.values()).map((v) => v.th));
+        tx.onabort = () => finish(Array.from(bestById.values()).map((v) => v.th));
+
+        let pending = storeNames.length;
+        const doneOne = () => {
+          pending -= 1;
+          if (pending <= 0) {
+            finish(Array.from(bestById.values()).map((v) => v.th));
+          }
+        };
+
+        if (storeNames.includes('threads')) {
+          const getAllReq = tx.objectStore('threads').getAll();
+          getAllReq.onerror = doneOne;
+          getAllReq.onsuccess = () => {
+            const entries = (getAllReq.result || []) as Array<{
+              userEmail?: string;
+              thread?: ThreadSummary;
+            }>;
+            for (const entry of entries) {
+              const entryEmail = (entry?.userEmail || '').trim().toLowerCase();
+              if (accountKey && entryEmail && entryEmail !== accountKey && entryEmail !== 'default') {
+                continue;
+              }
+              consider(entry?.thread);
+            }
+            doneOne();
+          };
+        }
+
+        if (storeNames.includes('folders')) {
+          const getAllReq = tx.objectStore('folders').getAll();
+          getAllReq.onerror = doneOne;
+          getAllReq.onsuccess = () => {
+            const entries = (getAllReq.result || []) as Array<{
+              userEmail?: string;
+              threads?: ThreadSummary[];
+            }>;
+            for (const entry of entries) {
+              const entryEmail = (entry?.userEmail || '').trim().toLowerCase();
+              if (accountKey && entryEmail && entryEmail !== accountKey && entryEmail !== 'default') {
+                continue;
+              }
+              if (Array.isArray(entry?.threads)) {
+                for (const th of entry.threads) {
+                  consider(th);
+                }
+              }
+            }
+            doneOne();
+          };
+        }
+      };
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+function readAllFollowUpsDefensive(userEmail: string): FollowUpItem[] {
+  try {
+    const raw = localStorage.getItem(FOLLOWUP_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const clean = (userEmail || '').trim().toLowerCase();
+    const now = Date.now();
+    return (parsed as FollowUpItem[])
+      .filter((item) => {
+        if (!item || item.status === 'dismissed') return false;
+        const owner = (item.userEmail || '').trim().toLowerCase();
+        if (!clean) return true;
+        return owner === clean || owner === 'default' || owner === '';
+      })
+      .map((item) => {
+        if (item.status === 'waiting' && item.remindAt <= now) {
+          return { ...item, status: 'due' as const };
+        }
+        return item;
+      })
+      .sort((a, b) => {
+        const rank = (s: string) => (s === 'due' ? 0 : s === 'waiting' ? 1 : 2);
+        const rDiff = rank(a.status) - rank(b.status);
+        if (rDiff !== 0) return rDiff;
+        return (a.remindAt || 0) - (b.remindAt || 0);
+      });
+  } catch {
+    return [];
+  }
+}
+
+function readSelectedCalendarIds(userEmail: string): string[] | null {
+  try {
+    const keys = [
+      (userEmail || '').trim().toLowerCase(),
+      'default',
+    ].filter(Boolean);
+    for (const key of keys) {
+      const raw = localStorage.getItem(`${CALENDAR_STATE_PREFIX}${encodeURIComponent(key)}`);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { selectedCalIds?: unknown };
+      if (!Array.isArray(parsed?.selectedCalIds)) continue;
+      const list = parsed.selectedCalIds.filter(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0
+      );
+      if (list.length > 0) return list;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function formatBytesShort(bytes?: number): string {
@@ -246,22 +525,6 @@ function getEventTimes(ev: WorkspaceEvent): { startMs: number; endMs: number } {
   };
 }
 
-function readSelectedCalendarIds(userEmail: string): string[] | null {
-  try {
-    const safe = (userEmail || 'default').trim().toLowerCase() || 'default';
-    const raw = localStorage.getItem(`${CALENDAR_STATE_PREFIX}${encodeURIComponent(safe)}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { selectedCalIds?: unknown };
-    if (!Array.isArray(parsed?.selectedCalIds)) return null;
-    const list = parsed.selectedCalIds.filter(
-      (id): id is string => typeof id === 'string' && id.trim().length > 0
-    );
-    return list.length > 0 ? list : null;
-  } catch {
-    return null;
-  }
-}
-
 interface DocContextItem {
   id: string;
   title: string;
@@ -300,6 +563,7 @@ interface ProjectContextItem {
   isClosed: boolean;
   dueAtMs: number;
   threadId: string;
+  isSharedRecord: boolean;
   reason: MatchReason;
 }
 
@@ -343,40 +607,63 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
   });
 
   const sessionKey = makeSessionKey(userEmail, token);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  // Local passive IDB cache hydrated only for already-fetched recentThreads (zero network calls)
-  const [cachedThreadsById, setCachedThreadsById] = useState<Record<string, ThreadSummary>>({});
+  // Re-read follow-ups when window regains focus or storage changes
+  const [followUpTick, setFollowUpTick] = useState(0);
+  useEffect(() => {
+    const bump = () => setFollowUpTick((v) => v + 1);
+    window.addEventListener('focus', bump);
+    window.addEventListener('storage', bump);
+    return () => {
+      window.removeEventListener('focus', bump);
+      window.removeEventListener('storage', bump);
+    };
+  }, []);
+
+  // Hydrated threads from passive IndexedDB scan + bounded one-time getThread for active contact
+  const [hydratedThreadsById, setHydratedThreadsById] = useState<Record<string, ThreadSummary>>({});
+  const [hydratingDocs, setHydratingDocs] = useState(false);
 
   // Read-only Firestore subscriptions already present in Zeno Mail
   const [lifecycles, setLifecycles] = useState<ZenoEmailLifecycle[]>([]);
+  const [projectItemsByCaseId, setProjectItemsByCaseId] = useState<Record<string, ZenoProjectItem[]>>({});
   const [sharedNotes, setSharedNotes] = useState<ZenoSharedNoteDoc[]>([]);
 
-  // Lazy-loaded session-cached API reads (only triggered when the user expands the section)
-  const [driveNotes, setDriveNotes] = useState<ZenoNote[] | null>(
-    () => driveNotesCache.get(sessionKey)?.items ?? null
-  );
+  // Session-cached API reads (auto-loaded once per session, refreshable cleanly)
+  const [driveNotes, setDriveNotes] = useState<ZenoNote[] | null>(() => {
+    const cached = driveNotesCache.get(sessionKey);
+    return isCacheFresh(cached) ? cached!.items : null;
+  });
   const [loadingDriveNotes, setLoadingDriveNotes] = useState(false);
 
-  const [tasksData, setTasksData] = useState<Array<{ task: WorkspaceTask; listTitle: string }> | null>(
-    () => tasksCache.get(sessionKey)?.items ?? null
-  );
+  const [tasksData, setTasksData] = useState<Array<{ task: WorkspaceTask; listTitle: string }> | null>(() => {
+    const cached = tasksCache.get(sessionKey);
+    return isCacheFresh(cached) ? cached!.items : null;
+  });
   const [loadingTasks, setLoadingTasks] = useState(false);
 
-  const [eventsData, setEventsData] = useState<WorkspaceEvent[] | null>(
-    () => eventsCache.get(sessionKey)?.items ?? null
-  );
+  const [eventsData, setEventsData] = useState<WorkspaceEvent[] | null>(() => {
+    const cached = eventsCache.get(sessionKey);
+    return isCacheFresh(cached) ? cached!.items : null;
+  });
   const [loadingEvents, setLoadingEvents] = useState(false);
 
   const normUserEmail = useMemo(() => extractBareEmail(userEmail), [userEmail]);
   const selfDomain = useMemo(() => getEmailDomain(normUserEmail), [normUserEmail]);
 
-  const matcher = useMemo(() => {
+  const baseMatcher = useMemo(() => {
     const primaryEmail = extractBareEmail(contact.email);
     const fullNameNorm = normalizeTextForMatch(contact.name);
     const emailAliases = new Set<string>();
     if (primaryEmail) emailAliases.add(primaryEmail);
 
-    // Include aliases sharing the exact same multi-word normalized full name
     const fullNameWords = fullNameNorm.split(' ').filter((w) => w.length >= 2);
     if (fullNameWords.length >= 2 && fullNameNorm.length >= 6) {
       for (const c of allContacts) {
@@ -393,9 +680,9 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         ? rawDomain
         : '';
 
-    const threadIds = new Set<string>();
+    const recentThreadIds = new Set<string>();
     for (const t of recentThreads) {
-      if (t.id) threadIds.add(t.id);
+      if (t.id) recentThreadIds.add(normalizeThreadId(t.id));
     }
 
     const hasExactEmail = (raw?: string | null): boolean => {
@@ -418,7 +705,10 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     const hasExternalDomainInText = (raw?: string | null): boolean => {
       if (!externalDomain || !raw) return false;
       const lower = raw.toLowerCase();
-      return lower.includes(`@${externalDomain}`) || new RegExp(`\\b${externalDomain.replace(/\./g, '\\.')}\\b`).test(lower);
+      return (
+        lower.includes(`@${externalDomain}`) ||
+        new RegExp(`\\b${externalDomain.replace(/\./g, '\\.')}\\b`).test(lower)
+      );
     };
 
     const hasFullName = (raw?: string | null): boolean =>
@@ -429,7 +719,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       fullNameNorm,
       emailAliases,
       externalDomain,
-      threadIds,
+      recentThreadIds,
       hasExactEmail,
       hasEmailInList,
       hasExternalDomainInList,
@@ -438,33 +728,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, [contact.email, contact.name, allContacts, recentThreads, selfDomain]);
 
-  // Passive IndexedDB lookup only for the already-fetched recentThreads (max 8, zero network)
-  useEffect(() => {
-    let cancelled = false;
-    const ids = recentThreads.map((t) => t.id).filter(Boolean).slice(0, 8);
-    if (ids.length === 0) {
-      setCachedThreadsById({});
-      return;
-    }
-    void Promise.all(
-      ids.map(async (id) => {
-        const found = await getCachedThread(userEmail, id).catch(() => null);
-        return found ? ([id, found] as const) : null;
-      })
-    ).then((rows) => {
-      if (cancelled) return;
-      const map: Record<string, ThreadSummary> = {};
-      for (const r of rows) {
-        if (r) map[r[0]] = r[1];
-      }
-      setCachedThreadsById(map);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [recentThreads, userEmail]);
-
-  // Read-only Firestore subscriptions (mounted once per session inside ContactContextSections)
+  // Read-only Firestore subscriptions (mounted once per userEmail)
   useEffect(() => {
     if (!userEmail.trim()) return;
     const unsubLifecycles = subscribeEmailLifecycles({
@@ -493,151 +757,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     };
   }, [userEmail]);
 
-  // Sync cached session payloads if token/userEmail changed
-  useEffect(() => {
-    const cachedNotes = driveNotesCache.get(sessionKey);
-    setDriveNotes(
-      cachedNotes && Date.now() - cachedNotes.ts < CACHE_TTL_MS ? cachedNotes.items : null
-    );
-    const cachedT = tasksCache.get(sessionKey);
-    setTasksData(cachedT && Date.now() - cachedT.ts < CACHE_TTL_MS ? cachedT.items : null);
-    const cachedE = eventsCache.get(sessionKey);
-    setEventsData(cachedE && Date.now() - cachedE.ts < CACHE_TTL_MS ? cachedE.items : null);
-  }, [sessionKey]);
-
-  const ensureDriveNotesLoaded = useCallback(async () => {
-    if (!token) return;
-    const cached = driveNotesCache.get(sessionKey);
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-      setDriveNotes(cached.items);
-      return;
-    }
-    if (loadingDriveNotes) return;
-    setLoadingDriveNotes(true);
-    try {
-      const res = await loadZenoNotesFromDrive(token);
-      driveNotesCache.set(sessionKey, { ts: Date.now(), items: res.notes });
-      setDriveNotes(res.notes);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
-      } else {
-        setDriveNotes([]);
-      }
-    } finally {
-      setLoadingDriveNotes(false);
-    }
-  }, [token, sessionKey, loadingDriveNotes, onAuthExpired]);
-
-  const ensureTasksLoaded = useCallback(async () => {
-    if (!token) return;
-    const cached = tasksCache.get(sessionKey);
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-      setTasksData(cached.items);
-      return;
-    }
-    if (loadingTasks) return;
-    setLoadingTasks(true);
-    try {
-      const lists = (await listTaskLists(token)).slice(0, 4);
-      const all: Array<{ task: WorkspaceTask; listTitle: string }> = [];
-      const fetched = await Promise.all(
-        lists.map((l) =>
-          listTasks(token, l.id)
-            .then((tasks) => tasks.map((task) => ({ task, listTitle: l.title || 'Attività' })))
-            .catch((err) => {
-              if (err instanceof WorkspaceAuthError) throw err;
-              return [];
-            })
-        )
-      );
-      for (const batch of fetched) {
-        all.push(...batch);
-      }
-      tasksCache.set(sessionKey, { ts: Date.now(), items: all });
-      setTasksData(all);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
-      } else {
-        setTasksData([]);
-      }
-    } finally {
-      setLoadingTasks(false);
-    }
-  }, [token, sessionKey, loadingTasks, onAuthExpired]);
-
-  const ensureEventsLoaded = useCallback(async () => {
-    if (!token) return;
-    const cached = eventsCache.get(sessionKey);
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-      setEventsData(cached.items);
-      return;
-    }
-    if (loadingEvents) return;
-    setLoadingEvents(true);
-    try {
-      const calendars = await listCalendars(token);
-      const nonHoliday = calendars.filter(
-        (c) => !c.id.toLowerCase().endsWith(HOLIDAY_CAL_SUFFIX)
-      );
-      const primaryCal = nonHoliday.find((c) => c.primary);
-      const savedSelected = readSelectedCalendarIds(userEmail);
-      let targetCalendars = nonHoliday;
-      if (savedSelected && savedSelected.length > 0) {
-        const set = new Set(savedSelected);
-        targetCalendars = nonHoliday.filter((c) => set.has(c.id) || c.primary);
-      }
-      if (targetCalendars.length === 0 && primaryCal) {
-        targetCalendars = [primaryCal];
-      }
-      const picked = targetCalendars.slice(0, 4);
-
-      const now = new Date();
-      const timeMin = now.toISOString();
-      const timeMax = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
-      const batches = await Promise.all(
-        picked.map((cal) =>
-          listEvents(token, cal.id, timeMin, timeMax, cal.backgroundColor).catch((err) => {
-            if (err instanceof WorkspaceAuthError) throw err;
-            return [];
-          })
-        )
-      );
-      const byId = new Map<string, WorkspaceEvent>();
-      for (const batch of batches) {
-        for (const ev of batch) {
-          const key = ev.iCalUID || `${ev.calendarId || 'primary'}:${ev.id}`;
-          if (!byId.has(key)) byId.set(key, ev);
-        }
-      }
-      const items = Array.from(byId.values());
-      eventsCache.set(sessionKey, { ts: Date.now(), items });
-      setEventsData(items);
-    } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        onAuthExpired();
-      } else {
-        setEventsData([]);
-      }
-    } finally {
-      setLoadingEvents(false);
-    }
-  }, [token, sessionKey, userEmail, loadingEvents, onAuthExpired]);
-
-  const toggleSection = (key: SectionKey) => {
-    setExpanded((prev) => {
-      const nextOpen = !prev[key];
-      if (nextOpen) {
-        if (key === 'notes' && driveNotes === null) void ensureDriveNotesLoaded();
-        if (key === 'tasks' && tasksData === null) void ensureTasksLoaded();
-        if (key === 'events' && eventsData === null) void ensureEventsLoaded();
-      }
-      return { ...prev, [key]: nextOpen };
-    });
-  };
-
-  // 1) Progetti e lifecycle (needed also for matching Drive files / linked tasks)
+  // 1) Progetti e lifecycle matching (computes first so its threadIds/taskIds/items feed all other sections)
   const matchedLifecycles = useMemo<ProjectContextItem[]>(() => {
     const results: ProjectContextItem[] = [];
     for (const lc of lifecycles) {
@@ -649,16 +769,16 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       );
 
       let reason: MatchReason | null = null;
-      if (matcher.hasEmailInList(allLcEmails)) {
+      if (baseMatcher.hasEmailInList(allLcEmails)) {
         reason = 'Diretto';
       } else if (
-        (lc.gmailThreadId && matcher.threadIds.has(lc.gmailThreadId)) ||
-        (lc.linkedThreadIds || []).some((tid) => matcher.threadIds.has(tid))
+        (lc.gmailThreadId && baseMatcher.recentThreadIds.has(normalizeThreadId(lc.gmailThreadId))) ||
+        (lc.linkedThreadIds || []).some((tid) => baseMatcher.recentThreadIds.has(normalizeThreadId(tid)))
       ) {
         reason = 'Thread';
-      } else if (matcher.hasFullName(lc.counterpartyName)) {
+      } else if (baseMatcher.hasFullName(lc.counterpartyName)) {
         reason = 'Nome';
-      } else if (counterparty && matcher.hasExternalDomainInList([counterparty])) {
+      } else if (counterparty && baseMatcher.hasExternalDomainInList([counterparty])) {
         reason = 'Dominio';
       }
 
@@ -671,6 +791,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         isClosed: Boolean(lc.isClosed),
         dueAtMs: lc.dueAtMs || 0,
         threadId: lc.gmailThreadId || lc.linkedThreadIds?.[0] || '',
+        isSharedRecord: Boolean(lc.isSharedRecord),
         reason,
       });
     }
@@ -680,35 +801,430 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         return (b.dueAtMs || 0) - (a.dueAtMs || 0);
       })
       .slice(0, MAX_ITEMS);
-  }, [lifecycles, matcher, normUserEmail]);
+  }, [lifecycles, baseMatcher, normUserEmail]);
+
+  // Subscribe read-only to project items of the top 4 matched lifecycles/projects
+  const matchedLifecycleSubKey = useMemo(
+    () =>
+      matchedLifecycles
+        .slice(0, 4)
+        .map((m) => `${m.id}:${m.isSharedRecord ? 1 : 0}`)
+        .join('|'),
+    [matchedLifecycles]
+  );
+
+  useEffect(() => {
+    const targets = matchedLifecycles.slice(0, 4);
+    if (targets.length === 0) {
+      setProjectItemsByCaseId({});
+      return;
+    }
+    const unsubs = targets.map((t) =>
+      subscribeProjectItems(
+        t.id,
+        (items) => {
+          setProjectItemsByCaseId((prev) => ({ ...prev, [t.id]: items }));
+        },
+        () => {
+          // ignore
+        },
+        t.isSharedRecord
+      )
+    );
+    return () => {
+      for (const u of unsubs) u();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matchedLifecycleSubKey]);
+
+  // Unified thread ID set: recentThreads + matched lifecycles + project thread items
+  const allContactThreadIds = useMemo(() => {
+    const ids = new Set<string>(baseMatcher.recentThreadIds);
+    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+    for (const lc of lifecycles) {
+      if (!matchedLcIds.has(lc.id)) continue;
+      if (lc.gmailThreadId) ids.add(normalizeThreadId(lc.gmailThreadId));
+      for (const tid of lc.linkedThreadIds || []) {
+        if (tid) ids.add(normalizeThreadId(tid));
+      }
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind === 'thread' && item.refId) {
+          ids.add(normalizeThreadId(item.refId));
+        }
+      }
+    }
+    return ids;
+  }, [baseMatcher.recentThreadIds, lifecycles, matchedLifecycles, projectItemsByCaseId]);
 
   const linkedTaskIdsFromLifecycles = useMemo(() => {
     const matchedIds = new Set(matchedLifecycles.map((m) => m.id));
     const taskIds = new Set<string>();
     for (const lc of lifecycles) {
-      if (matchedIds.has(lc.id) && lc.linkedTaskId) {
-        taskIds.add(lc.linkedTaskId);
+      if (!matchedIds.has(lc.id)) continue;
+      if (lc.linkedTaskId) taskIds.add(lc.linkedTaskId);
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind === 'task' && item.refId) taskIds.add(item.refId);
       }
     }
     return taskIds;
-  }, [lifecycles, matchedLifecycles]);
+  }, [lifecycles, matchedLifecycles, projectItemsByCaseId]);
 
-  // 2) Documenti ricevuti e inviati (from recentThreads + passive IDB cache + matched lifecycles)
+  const threadIdsKey = useMemo(
+    () => Array.from(allContactThreadIds).sort().slice(0, 16).join(','),
+    [allContactThreadIds]
+  );
+
+  // Hydrate documents: 1) passive IDB scan (threads + folders + contact emails), 2) bounded one-time getThread (max 4)
+  useEffect(() => {
+    let active = true;
+    const accountKey = (userEmail || 'default').trim().toLowerCase() || 'default';
+    const targetIds = new Set<string>(Array.from(allContactThreadIds).slice(0, 16));
+    if (targetIds.size === 0 && baseMatcher.emailAliases.size === 0) {
+      setHydratedThreadsById({});
+      setHydratingDocs(false);
+      return;
+    }
+
+    const run = async () => {
+      setHydratingDocs(true);
+      try {
+        // Direct keyed reads for known threadIds (fast path)
+        const directHits: ThreadSummary[] = [];
+        const idList = Array.from(targetIds);
+        const directResults = await Promise.all(
+          idList.map(async (tid) => {
+            let found = await getCachedThread(accountKey, tid).catch(() => null);
+            if (!found && accountKey !== 'default') {
+              found = await getCachedThread('default', tid).catch(() => null);
+            }
+            return found;
+          })
+        );
+        for (const hit of directResults) {
+          if (hit) directHits.push(hit);
+        }
+
+        // Full read-only scan across both `threads` and `folders` stores
+        const scanned = await scanLocalMailCacheForContact({
+          accountKey,
+          targetIds,
+          emailAliases: baseMatcher.emailAliases,
+        }).catch(() => []);
+
+        if (!active) return;
+
+        const merged = new Map<string, ThreadSummary>();
+        const consider = (th?: ThreadSummary | null) => {
+          if (!th || !th.id) return;
+          const k = normalizeThreadId(th.id);
+          const prev = merged.get(k);
+          const score = (x: ThreadSummary) =>
+            (x.messages?.length || 0) * 100 +
+            countThreadAttachments(x) * 10 +
+            (threadHasHydratedBodyOrAttachments(x) ? 5 : 0) +
+            (x.hasAttachments ? 1 : 0);
+          if (!prev || score(th) > score(prev)) {
+            merged.set(k, th);
+          }
+        };
+        for (const t of recentThreads) consider(t);
+        for (const t of directHits) consider(t);
+        for (const t of scanned) consider(t);
+
+        const initialObj: Record<string, ThreadSummary> = {};
+        merged.forEach((v, k) => {
+          initialObj[k] = v;
+        });
+        setHydratedThreadsById(initialObj);
+
+        // Bounded on-demand hydration (max 4 threads lacking full body/attachments)
+        if (!token) return;
+        const candidateIds = Array.from(
+          new Set([
+            ...recentThreads.map((t) => t.id),
+            ...idList,
+          ])
+        ).filter((tid) => {
+          const norm = normalizeThreadId(tid);
+          if (!norm) return false;
+          const attemptKey = `${accountKey}::${norm}`;
+          if (hydratedThreadAttempts.has(attemptKey)) return false;
+          const cur = merged.get(norm);
+          return !cur || !threadHasHydratedBodyOrAttachments(cur);
+        });
+
+        const toFetch = candidateIds.slice(0, MAX_ON_DEMAND_HYDRATE);
+        if (toFetch.length === 0) return;
+
+        for (const tid of toFetch) {
+          hydratedThreadAttempts.add(`${accountKey}::${normalizeThreadId(tid)}`);
+        }
+
+        const fetched = await Promise.all(
+          toFetch.map((tid) =>
+            getThread(token, tid).catch((err) => {
+              if (err instanceof WorkspaceAuthError) throw err;
+              return null;
+            })
+          )
+        );
+        if (!active) return;
+
+        let changed = false;
+        const nextMap = { ...initialObj };
+        for (const th of fetched) {
+          if (!th || !th.id) continue;
+          nextMap[normalizeThreadId(th.id)] = th;
+          changed = true;
+        }
+        if (changed) {
+          setHydratedThreadsById(nextMap);
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError && active) {
+          onAuthExpired();
+        }
+      } finally {
+        if (active) setHydratingDocs(false);
+      }
+    };
+
+    void run();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadIdsKey, baseMatcher.primaryEmail, userEmail, token, onAuthExpired]);
+
+  // Session-cached API loaders with in-flight deduplication and clean force-refresh support
+  const loadDriveNotes = useCallback(
+    async (force = false) => {
+      if (!token) return;
+      const cached = driveNotesCache.get(sessionKey);
+      if (!force && isCacheFresh(cached)) {
+        setDriveNotes(cached!.items);
+        return;
+      }
+      setLoadingDriveNotes(true);
+      try {
+        let p = !force ? inFlightNotes.get(sessionKey) : undefined;
+        if (!p) {
+          p = loadZenoNotesFromDrive(token)
+            .then((res) => {
+              driveNotesCache.set(sessionKey, { ts: Date.now(), items: res.notes });
+              return res.notes;
+            })
+            .catch((err) => {
+              if (err instanceof WorkspaceAuthError) throw err;
+              driveNotesCache.set(sessionKey, { ts: Date.now(), items: [], hadError: true });
+              return [];
+            })
+            .finally(() => {
+              inFlightNotes.delete(sessionKey);
+            });
+          inFlightNotes.set(sessionKey, p);
+        }
+        const notes = await p;
+        if (mountedRef.current) setDriveNotes(notes);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (mountedRef.current) {
+          setDriveNotes([]);
+        }
+      } finally {
+        if (mountedRef.current) setLoadingDriveNotes(false);
+      }
+    },
+    [token, sessionKey, onAuthExpired]
+  );
+
+  const loadTasks = useCallback(
+    async (force = false) => {
+      if (!token) return;
+      const cached = tasksCache.get(sessionKey);
+      if (!force && isCacheFresh(cached)) {
+        setTasksData(cached!.items);
+        return;
+      }
+      setLoadingTasks(true);
+      try {
+        let p = !force ? inFlightTasks.get(sessionKey) : undefined;
+        if (!p) {
+          p = (async () => {
+            const lists = (await listTaskLists(token)).slice(0, 6);
+            const fetched = await Promise.all(
+              lists.map((l) =>
+                listTasks(token, l.id)
+                  .then((tasks) =>
+                    tasks.map((task) => ({ task, listTitle: l.title || 'Attività' }))
+                  )
+                  .catch((err) => {
+                    if (err instanceof WorkspaceAuthError) throw err;
+                    return [];
+                  })
+              )
+            );
+            const all = fetched.flat();
+            tasksCache.set(sessionKey, { ts: Date.now(), items: all });
+            return all;
+          })()
+            .catch((err) => {
+              if (err instanceof WorkspaceAuthError) throw err;
+              tasksCache.set(sessionKey, { ts: Date.now(), items: [], hadError: true });
+              return [];
+            })
+            .finally(() => {
+              inFlightTasks.delete(sessionKey);
+            });
+          inFlightTasks.set(sessionKey, p);
+        }
+        const all = await p;
+        if (mountedRef.current) setTasksData(all);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (mountedRef.current) {
+          setTasksData([]);
+        }
+      } finally {
+        if (mountedRef.current) setLoadingTasks(false);
+      }
+    },
+    [token, sessionKey, onAuthExpired]
+  );
+
+  const loadEvents = useCallback(
+    async (force = false) => {
+      if (!token) return;
+      const cached = eventsCache.get(sessionKey);
+      if (!force && isCacheFresh(cached)) {
+        setEventsData(cached!.items);
+        return;
+      }
+      setLoadingEvents(true);
+      try {
+        let p = !force ? inFlightEvents.get(sessionKey) : undefined;
+        if (!p) {
+          p = (async () => {
+            const calendars = await listCalendars(token);
+            const nonHoliday = calendars.filter(
+              (c) => !c.id.toLowerCase().endsWith(HOLIDAY_CAL_SUFFIX)
+            );
+            const primaryCal = nonHoliday.find((c) => c.primary);
+            const savedSelected = readSelectedCalendarIds(userEmail);
+            let targetCalendars = nonHoliday;
+            if (savedSelected && savedSelected.length > 0) {
+              const set = new Set(savedSelected);
+              targetCalendars = nonHoliday.filter((c) => set.has(c.id) || c.primary);
+            }
+            if (targetCalendars.length === 0 && primaryCal) {
+              targetCalendars = [primaryCal];
+            }
+            // Ensure primary is always queried first
+            targetCalendars = [...targetCalendars].sort(
+              (a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary))
+            );
+            const picked = targetCalendars.slice(0, 4);
+
+            const now = new Date();
+            const timeMin = now.toISOString();
+            const timeMax = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
+            const batches = await Promise.all(
+              picked.map((cal) =>
+                listEvents(token, cal.id, timeMin, timeMax, cal.backgroundColor).catch((err) => {
+                  if (err instanceof WorkspaceAuthError) throw err;
+                  return [];
+                })
+              )
+            );
+            const byId = new Map<string, WorkspaceEvent>();
+            for (const batch of batches) {
+              for (const ev of batch) {
+                const key = ev.iCalUID || `${ev.calendarId || 'primary'}:${ev.id}`;
+                if (!byId.has(key)) byId.set(key, ev);
+              }
+            }
+            const items = Array.from(byId.values());
+            eventsCache.set(sessionKey, { ts: Date.now(), items });
+            return items;
+          })()
+            .catch((err) => {
+              if (err instanceof WorkspaceAuthError) throw err;
+              eventsCache.set(sessionKey, { ts: Date.now(), items: [], hadError: true });
+              return [];
+            })
+            .finally(() => {
+              inFlightEvents.delete(sessionKey);
+            });
+          inFlightEvents.set(sessionKey, p);
+        }
+        const items = await p;
+        if (mountedRef.current) setEventsData(items);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          onAuthExpired();
+        } else if (mountedRef.current) {
+          setEventsData([]);
+        }
+      } finally {
+        if (mountedRef.current) setLoadingEvents(false);
+      }
+    },
+    [token, sessionKey, userEmail, onAuthExpired]
+  );
+
+  // Auto-load session caches once per session so Note/Attività/Appuntamenti futuri show real counts right away
+  useEffect(() => {
+    if (!token) return;
+    void loadDriveNotes(false);
+    void loadTasks(false);
+    void loadEvents(false);
+  }, [sessionKey, token, loadDriveNotes, loadTasks, loadEvents]);
+
+  const toggleSection = (key: SectionKey) => {
+    setExpanded((prev) => {
+      const nextOpen = !prev[key];
+      if (nextOpen) {
+        if (key === 'notes' && !isCacheFresh(driveNotesCache.get(sessionKey))) {
+          void loadDriveNotes(false);
+        }
+        if (key === 'tasks' && !isCacheFresh(tasksCache.get(sessionKey))) {
+          void loadTasks(false);
+        }
+        if (key === 'events' && !isCacheFresh(eventsCache.get(sessionKey))) {
+          void loadEvents(false);
+        }
+      }
+      return { ...prev, [key]: nextOpen };
+    });
+  };
+
+  // 2) Documenti ricevuti e inviati (from recentThreads + hydratedThreadsById + lifecycles + projectItems)
   const matchedDocuments = useMemo<DocContextItem[]>(() => {
     const byKey = new Map<string, DocContextItem>();
     const addDoc = (item: DocContextItem) => {
-      const k = `${item.title.toLowerCase()}::${item.url || item.threadId || ''}`;
+      const normTitle = item.title.trim().toLowerCase();
+      if (!normTitle) return;
+      const k = `${normTitle}::${item.url || item.threadId || ''}`;
       if (!byKey.has(k)) {
         byKey.set(k, item);
       }
     };
 
+    const allThreads = new Map<string, ThreadSummary>();
     for (const t of recentThreads) {
-      const hydrated = cachedThreadsById[t.id];
+      if (t.id) allThreads.set(normalizeThreadId(t.id), t);
+    }
+    for (const [k, t] of Object.entries(hydratedThreadsById)) {
+      allThreads.set(k, t);
+    }
+
+    for (const t of allThreads.values()) {
       const msgs =
-        hydrated?.messages && hydrated.messages.length > 0
-          ? hydrated.messages
-          : t.messages && t.messages.length > 0
+        Array.isArray(t.messages) && t.messages.length > 0
           ? t.messages
           : t.lastMessage
           ? [t.lastMessage]
@@ -718,12 +1234,12 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         if (!msg) continue;
         const sender = extractBareEmail(msg.fromEmail);
         const recipients = [...extractEmailList(msg.to), ...extractEmailList(msg.cc)];
-        const isFromContact = matcher.emailAliases.has(sender);
+        const isFromContact = Boolean(sender && baseMatcher.emailAliases.has(sender));
         const isFromSelf = Boolean(normUserEmail && sender === normUserEmail);
         const isDomainMatch =
           !isFromContact &&
-          (matcher.hasExternalDomainInList([sender]) ||
-            matcher.hasExternalDomainInList(recipients));
+          (baseMatcher.hasExternalDomainInList([sender]) ||
+            baseMatcher.hasExternalDomainInList(recipients));
         const directionLabel: DocContextItem['directionLabel'] = isFromContact
           ? 'Ricevuto'
           : isFromSelf
@@ -731,13 +1247,17 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           : 'Ricevuto';
         const reason: MatchReason = isFromContact
           ? 'Email'
-          : isFromSelf && matcher.hasEmailInList(recipients)
+          : isFromSelf && baseMatcher.hasEmailInList(recipients)
           ? 'Email'
           : isDomainMatch
           ? 'Dominio'
           : 'Thread';
 
-        for (const att of msg.attachments || []) {
+        const directAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
+        const rawPayloadAtts = extractAttachmentsFromRawParts(
+          (msg as unknown as { payload?: unknown })?.payload
+        );
+        for (const att of [...directAtts, ...rawPayloadAtts]) {
           if (!isRealAttachment(att)) continue;
           addDoc({
             id: `att:${t.id}:${msg.id}:${att.attachmentId || att.filename}`,
@@ -750,7 +1270,10 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
           });
         }
 
-        const links = extractWorkspaceDocLinksFromMessage(msg.htmlBody, msg.textBody);
+        const links = extractWorkspaceDocLinksFromMessage(
+          msg.htmlBody,
+          [msg.textBody || '', msg.snippet || ''].filter(Boolean).join('\n')
+        );
         for (const link of links) {
           addDoc({
             id: `lnk:${t.id}:${link.key}`,
@@ -766,44 +1289,76 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       }
     }
 
-    // Drive files explicitly linked to matched lifecycles/projects
+    // Drive files & attachment items linked to matched lifecycles/projects
     const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
     for (const lc of lifecycles) {
       if (!matchedLcIds.has(lc.id)) continue;
-      if (!lc.driveFileName && !lc.driveFileUrl) continue;
-      addDoc({
-        id: `lc:${lc.id}:drive`,
-        title: lc.driveFileName || 'File Drive collegato',
-        directionLabel: 'Pratica',
-        subtitle: lc.subject || lc.templateName || 'Pratica',
-        dateMs: lc.updatedAtMs || lc.createdAtMs || 0,
-        url: isSafeHttpUrl(lc.driveFileUrl) ? lc.driveFileUrl : undefined,
-        threadId: lc.gmailThreadId || undefined,
-        reason: 'Pratica',
-      });
+      if (lc.driveFileName || lc.driveFileUrl) {
+        addDoc({
+          id: `lc:${lc.id}:drive`,
+          title: lc.driveFileName || 'File Drive collegato',
+          directionLabel: 'Pratica',
+          subtitle: lc.subject || lc.templateName || 'Pratica',
+          dateMs: lc.updatedAtMs || lc.createdAtMs || 0,
+          url: isSafeHttpUrl(lc.driveFileUrl) ? lc.driveFileUrl : undefined,
+          threadId: lc.gmailThreadId || undefined,
+          reason: 'Pratica',
+        });
+      }
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind !== 'attachment' && item.kind !== 'drive') continue;
+        addDoc({
+          id: `pi:${lc.id}:${item.id}`,
+          title: item.title || 'Documento pratica',
+          directionLabel: 'Pratica',
+          subtitle: [formatBytesShort(item.sizeBytes), item.subtitle || lc.subject || '']
+            .filter(Boolean)
+            .join(' · '),
+          dateMs: item.dateMs || item.updatedAtMs || 0,
+          url: isSafeHttpUrl(item.url) ? item.url : undefined,
+          threadId: item.kind === 'attachment' ? item.secondaryRefId || lc.gmailThreadId || undefined : lc.gmailThreadId || undefined,
+          reason: 'Pratica',
+        });
+      }
     }
 
     return Array.from(byKey.values())
       .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
       .slice(0, MAX_ITEMS);
-  }, [recentThreads, cachedThreadsById, lifecycles, matchedLifecycles, matcher, normUserEmail]);
+  }, [
+    recentThreads,
+    hydratedThreadsById,
+    lifecycles,
+    matchedLifecycles,
+    projectItemsByCaseId,
+    baseMatcher,
+    normUserEmail,
+  ]);
 
-  // 3) Follow-up (100% localStorage)
+  // 3) Follow-up (defensive localStorage read + normalized aliases + lifecycle threadIds + name match)
   const matchedFollowUps = useMemo<FollowUpContextItem[]>(() => {
-    const all = loadFollowUps(userEmail);
+    void followUpTick;
+    const all = readAllFollowUpsDefensive(userEmail);
     const results: FollowUpContextItem[] = [];
     for (const item of all) {
       const recipients = extractEmailList(item.to);
+      const normTid = normalizeThreadId(item.threadId);
+      const textBlob = `${item.to || ''} ${item.subject || ''} ${item.snippet || ''}`;
       let reason: MatchReason | null = null;
-      if (matcher.hasEmailInList(recipients)) {
+      if (baseMatcher.hasEmailInList(recipients) || baseMatcher.hasExactEmail(item.to)) {
         reason = 'Email';
-      } else if (item.threadId && matcher.threadIds.has(item.threadId)) {
+      } else if (normTid && allContactThreadIds.has(normTid)) {
         reason = 'Thread';
-      } else if (matcher.hasExternalDomainInList(recipients)) {
+      } else if (baseMatcher.hasFullName(textBlob)) {
+        reason = 'Nome';
+      } else if (
+        baseMatcher.hasExternalDomainInList(recipients) ||
+        baseMatcher.hasExternalDomainInText(item.to)
+      ) {
         reason = 'Dominio';
       }
-      if (!reason) continue;
-      if (item.status === 'dismissed') continue;
+      if (!reason || item.status === 'dismissed') continue;
       results.push({
         id: item.id,
         threadId: item.threadId,
@@ -814,23 +1369,23 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       });
     }
     return results.slice(0, MAX_ITEMS);
-  }, [userEmail, matcher]);
+  }, [userEmail, baseMatcher, allContactThreadIds, followUpTick]);
 
-  // 4) Note (Firestore shared notes + lazy-cached Drive notes)
+  // 4) Note (Drive notes + Firestore shared notes + project item notes)
   const matchedNotes = useMemo<NoteContextItem[]>(() => {
     const byId = new Map<string, NoteContextItem>();
 
     const checkTextReason = (text: string): MatchReason | null => {
-      if (matcher.hasExactEmail(text)) return 'Email';
-      if (matcher.hasFullName(text)) return 'Nome';
-      if (matcher.hasExternalDomainInText(text)) return 'Dominio';
+      if (baseMatcher.hasExactEmail(text)) return 'Email';
+      if (baseMatcher.hasFullName(text)) return 'Nome';
+      if (baseMatcher.hasExternalDomainInText(text)) return 'Dominio';
       return null;
     };
 
     for (const n of driveNotes || []) {
       const sharedEmails = (n.sharedWithEmails || []).map((e) => extractBareEmail(e));
       let reason: MatchReason | null = null;
-      if (matcher.hasEmailInList(sharedEmails)) {
+      if (baseMatcher.hasEmailInList(sharedEmails)) {
         reason = 'Condivisa';
       } else {
         reason = checkTextReason(`${n.title || ''} ${n.content || ''}`);
@@ -849,7 +1404,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
 
     for (const sn of sharedNotes) {
       let reason: MatchReason | null = null;
-      if (!sn.isOwnedByMe && matcher.hasFullName(sn.ownerName)) {
+      if (!sn.isOwnedByMe && baseMatcher.hasFullName(sn.ownerName)) {
         reason = 'Autore';
       } else {
         reason = checkTextReason(`${sn.title || ''} ${sn.content || ''}`);
@@ -866,38 +1421,57 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       });
     }
 
+    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+    for (const lc of lifecycles) {
+      if (!matchedLcIds.has(lc.id)) continue;
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind !== 'note') continue;
+        const id = `pi-note:${lc.id}:${item.id}`;
+        if (byId.has(id)) continue;
+        byId.set(id, {
+          id,
+          title: item.title || `Nota · ${lc.subject || 'Pratica'}`,
+          snippet: (item.notes || item.subtitle || '').replace(/\s+/g, ' ').trim().slice(0, 110),
+          updatedAtMs: item.updatedAtMs || item.createdAtMs || 0,
+          pinned: false,
+          isShared: Boolean(lc.isSharedRecord),
+          reason: 'Pratica',
+        });
+      }
+    }
+
     return Array.from(byId.values())
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
       })
       .slice(0, MAX_ITEMS);
-  }, [driveNotes, sharedNotes, matcher]);
+  }, [driveNotes, sharedNotes, lifecycles, matchedLifecycles, projectItemsByCaseId, baseMatcher]);
 
-  // 5) Attività (lazy-cached Google Tasks)
+  // 5) Attività (Google Tasks + project item tasks)
   const matchedTasks = useMemo<TaskContextItem[]>(() => {
-    if (!tasksData) return [];
-    const results: TaskContextItem[] = [];
-    for (const { task, listTitle } of tasksData) {
+    const byId = new Map<string, TaskContextItem>();
+    for (const { task, listTitle } of tasksData || []) {
       if (!task.title?.trim()) continue;
       const combined = `${task.title} ${task.notes || ''}`;
       let reason: MatchReason | null = null;
       if (linkedTaskIdsFromLifecycles.has(task.id)) {
         reason = 'Pratica';
-      } else if (matcher.hasExactEmail(combined)) {
+      } else if (baseMatcher.hasExactEmail(combined)) {
         reason = 'Email';
-      } else if (matcher.hasFullName(combined)) {
+      } else if (baseMatcher.hasFullName(combined)) {
         reason = 'Nome';
-      } else if (matcher.hasExternalDomainInText(combined)) {
+      } else if (baseMatcher.hasExternalDomainInText(combined)) {
         reason = 'Dominio';
       } else if (
-        Array.from(matcher.threadIds).some((tid) => tid.length >= 8 && combined.includes(tid))
+        Array.from(allContactThreadIds).some((tid) => tid.length >= 8 && combined.toLowerCase().includes(tid))
       ) {
         reason = 'Thread';
       }
       if (!reason) continue;
       const dueMs = task.due ? new Date(task.due).getTime() : 0;
-      results.push({
+      byId.set(task.id, {
         id: task.id,
         title: task.title.trim(),
         listTitle,
@@ -906,7 +1480,27 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         reason,
       });
     }
-    return results
+
+    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+    for (const lc of lifecycles) {
+      if (!matchedLcIds.has(lc.id)) continue;
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind !== 'task') continue;
+        const tid = item.refId || `pi-task:${lc.id}:${item.id}`;
+        if (byId.has(tid)) continue;
+        byId.set(tid, {
+          id: tid,
+          title: item.title || 'Attività pratica',
+          listTitle: lc.subject || lc.templateName || 'Pratica',
+          completed: item.status === 'completed' || item.status === 'done',
+          dueMs: item.dateMs || 0,
+          reason: 'Pratica',
+        });
+      }
+    }
+
+    return Array.from(byId.values())
       .sort((a, b) => {
         if (a.completed !== b.completed) return a.completed ? 1 : -1;
         if (a.dueMs && b.dueMs) return a.dueMs - b.dueMs;
@@ -915,14 +1509,22 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         return 0;
       })
       .slice(0, MAX_ITEMS);
-  }, [tasksData, matcher, linkedTaskIdsFromLifecycles]);
+  }, [
+    tasksData,
+    baseMatcher,
+    linkedTaskIdsFromLifecycles,
+    allContactThreadIds,
+    lifecycles,
+    matchedLifecycles,
+    projectItemsByCaseId,
+  ]);
 
-  // 6) Appuntamenti futuri (lazy-cached Google Calendar events)
+  // 6) Appuntamenti futuri (Google Calendar events + project item future events)
   const matchedEvents = useMemo<EventContextItem[]>(() => {
-    if (!eventsData) return [];
     const nowMs = Date.now();
-    const results: EventContextItem[] = [];
-    for (const ev of eventsData) {
+    const byId = new Map<string, EventContextItem>();
+
+    for (const ev of eventsData || []) {
       if (ev.status === 'cancelled') continue;
       const { startMs, endMs } = getEventTimes(ev);
       if (endMs < nowMs) continue;
@@ -933,19 +1535,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         ev.organizer?.displayName || '',
         ...(ev.attendees || []).map((a) => a.displayName || ''),
       ].join(' ');
-      const textFields = `${ev.summary || ''} ${ev.description || ''}`;
+      const textFields = `${ev.summary || ''} ${ev.description || ''} ${ev.location || ''}`;
 
       let reason: MatchReason | null = null;
-      if (matcher.hasEmailInList(attendeeEmails)) {
+      if (baseMatcher.hasEmailInList(attendeeEmails)) {
         reason = 'Partecipante';
-      } else if (organizerEmail && matcher.emailAliases.has(organizerEmail)) {
+      } else if (organizerEmail && baseMatcher.emailAliases.has(organizerEmail)) {
         reason = 'Organizzatore';
-      } else if (matcher.hasFullName(participantNames) || matcher.hasFullName(textFields)) {
-        reason = 'Nome';
-      } else if (matcher.hasExactEmail(textFields)) {
+      } else if (baseMatcher.hasExactEmail(textFields)) {
         reason = 'Email';
+      } else if (baseMatcher.hasFullName(participantNames) || baseMatcher.hasFullName(textFields)) {
+        reason = 'Nome';
       } else if (
-        matcher.hasExternalDomainInList(
+        baseMatcher.hasExternalDomainInList(
           [organizerEmail, ...attendeeEmails].filter((e) => e && e !== normUserEmail)
         )
       ) {
@@ -953,8 +1555,9 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       }
 
       if (!reason) continue;
-      results.push({
-        id: `${ev.calendarId || 'primary'}:${ev.id}`,
+      const key = `${ev.calendarId || 'primary'}:${ev.id}`;
+      byId.set(key, {
+        id: key,
         title: (ev.summary || '').trim() || '(Senza titolo)',
         whenLabel: formatEventDateRange(ev),
         startMs,
@@ -965,8 +1568,38 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         reason,
       });
     }
-    return results.sort((a, b) => a.startMs - b.startMs).slice(0, MAX_ITEMS);
-  }, [eventsData, matcher, normUserEmail]);
+
+    const matchedLcIds = new Set(matchedLifecycles.map((m) => m.id));
+    for (const lc of lifecycles) {
+      if (!matchedLcIds.has(lc.id)) continue;
+      const pItems = projectItemsByCaseId[lc.id] || [];
+      for (const item of pItems) {
+        if (item.kind !== 'calendar') continue;
+        const endMs = item.endDateMs || item.dateMs || 0;
+        if (!item.dateMs || endMs < nowMs) continue;
+        const id = `pi-ev:${lc.id}:${item.id}`;
+        if (byId.has(id)) continue;
+        byId.set(id, {
+          id,
+          title: item.title || 'Appuntamento pratica',
+          whenLabel: new Date(item.dateMs).toLocaleDateString('it-IT', {
+            weekday: 'short',
+            day: '2-digit',
+            month: 'short',
+          }),
+          startMs: item.dateMs,
+          hasMeet: Boolean(item.url && item.url.includes('meet.google.com')),
+          accentColor: '#0F6CBD',
+          htmlLink: isSafeHttpUrl(item.url) ? item.url : undefined,
+          reason: 'Pratica',
+        });
+      }
+    }
+
+    return Array.from(byId.values())
+      .sort((a, b) => a.startMs - b.startMs)
+      .slice(0, MAX_ITEMS);
+  }, [eventsData, baseMatcher, normUserEmail, lifecycles, matchedLifecycles, projectItemsByCaseId]);
 
   const renderBadge = (reason: MatchReason) => (
     <span
@@ -984,45 +1617,57 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     key: SectionKey;
     title: string;
     icon: React.ReactNode;
-    count: number | null;
+    count: number;
     loading?: boolean;
-    lazyHint?: boolean;
+    onRefresh?: () => void;
     emptyText: string;
     children: React.ReactNode;
   }) => {
     const isOpen = expanded[params.key];
     return (
       <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/40">
-        <button
-          type="button"
-          onClick={() => toggleSection(params.key)}
-          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-100/80 dark:hover:bg-slate-800/60"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="shrink-0 text-[#0F6CBD] dark:text-[#479EF5]">{params.icon}</span>
-            <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-              {params.title}
-            </span>
-            {params.loading ? (
-              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-slate-400" />
-            ) : params.count !== null ? (
-              <span className="shrink-0 rounded-md bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 tabular-nums dark:bg-slate-800 dark:text-slate-300">
-                {params.count}
+        <div className="flex items-center justify-between gap-1 pr-2">
+          <button
+            type="button"
+            onClick={() => toggleSection(params.key)}
+            className="flex min-w-0 flex-1 items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-100/80 dark:hover:bg-slate-800/60"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 text-[#0F6CBD] dark:text-[#479EF5]">{params.icon}</span>
+              <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {params.title}
               </span>
-            ) : params.lazyHint ? (
-              <span className="shrink-0 text-[10px] text-slate-400">Apri</span>
-            ) : null}
-          </div>
-          {isOpen ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              {params.loading ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-slate-400" />
+              ) : (
+                <span className="shrink-0 rounded-md bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+                  {params.count}
+                </span>
+              )}
+            </div>
+            {isOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            )}
+          </button>
+          {isOpen && params.onRefresh && (
+            <button
+              type="button"
+              disabled={params.loading}
+              onClick={params.onRefresh}
+              title={`Aggiorna ${params.title}`}
+              aria-label={`Aggiorna ${params.title}`}
+              className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <RefreshCw className={`h-3 w-3 ${params.loading ? 'animate-spin' : ''}`} />
+            </button>
           )}
-        </button>
+        </div>
 
         {isOpen && (
           <div className="border-t border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-            {params.loading ? (
+            {params.loading && params.count === 0 ? (
               <div className="flex items-center gap-2 px-3 py-3 text-[11px] text-slate-500 dark:text-slate-400">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F6CBD]" />
                 Caricamento in corso…
@@ -1053,7 +1698,8 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         title: 'Documenti ricevuti e inviati',
         icon: <FileText className="h-3.5 w-3.5" />,
         count: matchedDocuments.length,
-        emptyText: 'Nessun documento o allegato correlato trovato nelle fonti locali.',
+        loading: hydratingDocs && matchedDocuments.length === 0,
+        emptyText: 'Nessun documento o allegato correlato trovato nelle conversazioni note.',
         children: matchedDocuments.map((doc) => {
           const content = (
             <>
@@ -1123,9 +1769,9 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         key: 'notes',
         title: 'Note',
         icon: <StickyNote className="h-3.5 w-3.5" />,
-        count: driveNotes === null && matchedNotes.length === 0 ? null : matchedNotes.length,
-        loading: loadingDriveNotes,
-        lazyHint: driveNotes === null,
+        count: matchedNotes.length,
+        loading: loadingDriveNotes && driveNotes === null,
+        onRefresh: () => void loadDriveNotes(true),
         emptyText: 'Nessuna nota correlata trovata per questo contatto.',
         children: matchedNotes.map((note) => (
           <div key={note.id} className="px-3 py-2">
@@ -1155,9 +1801,9 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         key: 'tasks',
         title: 'Attività',
         icon: <ListTodo className="h-3.5 w-3.5" />,
-        count: tasksData === null ? null : matchedTasks.length,
-        loading: loadingTasks,
-        lazyHint: tasksData === null,
+        count: matchedTasks.length,
+        loading: loadingTasks && tasksData === null,
+        onRefresh: () => void loadTasks(true),
         emptyText: 'Nessuna attività correlata trovata in Google Tasks.',
         children: matchedTasks.map((task) => (
           <div key={task.id} className="flex items-start gap-2 px-3 py-2">
@@ -1208,7 +1854,10 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
                   {renderBadge(item.reason)}
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                  Stato: <span className="font-medium text-slate-600 dark:text-slate-300">{item.stageLabel}</span>
+                  Stato:{' '}
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
+                    {item.stageLabel}
+                  </span>
                   {item.dueAtMs > 0 ? ` · Scad. ${formatDateIt(item.dueAtMs)}` : ''}
                 </p>
               </div>
@@ -1301,9 +1950,9 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
         key: 'events',
         title: 'Appuntamenti futuri',
         icon: <CalendarDays className="h-3.5 w-3.5" />,
-        count: eventsData === null ? null : matchedEvents.length,
-        loading: loadingEvents,
-        lazyHint: eventsData === null,
+        count: matchedEvents.length,
+        loading: loadingEvents && eventsData === null,
+        onRefresh: () => void loadEvents(true),
         emptyText: 'Nessun appuntamento futuro trovato nei prossimi 90 giorni.',
         children: matchedEvents.map((ev) => {
           const inner = (
