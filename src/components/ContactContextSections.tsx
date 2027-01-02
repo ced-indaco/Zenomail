@@ -52,6 +52,7 @@ import {
 import { extractWorkspaceDocLinksFromMessage } from '../lib/workspaceLinks';
 import {
   DriveFile,
+  getContactEmails,
   listCalendars,
   listEvents,
   listTaskLists,
@@ -971,13 +972,19 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
     const fullNameNorm = normalizeTextForMatch(contact.name);
     const emailAliases = new Set<string>();
     if (primaryEmail) emailAliases.add(primaryEmail);
+    for (const rawAlias of getContactEmails(contact)) {
+      const bare = extractBareEmail(rawAlias);
+      if (bare) emailAliases.add(bare);
+    }
 
     const fullNameWords = fullNameNorm.split(' ').filter((w) => w.length >= 2);
     if (fullNameWords.length >= 2 && fullNameNorm.length >= 6) {
       for (const c of allContacts) {
         if (normalizeTextForMatch(c.name) === fullNameNorm) {
-          const e = extractBareEmail(c.email);
-          if (e) emailAliases.add(e);
+          for (const rawAlias of getContactEmails(c)) {
+            const e = extractBareEmail(rawAlias);
+            if (e) emailAliases.add(e);
+          }
         }
       }
     }
@@ -1038,7 +1045,7 @@ export const ContactContextSections: React.FC<ContactContextSectionsProps> = ({
       hasExternalDomainInText,
       hasFullName,
     };
-  }, [contact.email, contact.name, allContacts, recentThreads, selfDomain]);
+  }, [contact.email, contact.emails, contact.name, allContacts, recentThreads, selfDomain]);
 
   // Unique key for active account + contact (updated synchronously on every render)
   const contactKey = useMemo(

@@ -1,5 +1,5 @@
 import { parseEmailAddress, splitEmailHeaderList } from './gmailApi';
-import type { WorkspaceContact } from './workspaceApis';
+import { getContactEmails, type WorkspaceContact } from './workspaceApis';
 
 export type ParticipantRole = 'from' | 'to' | 'cc' | 'bcc';
 export type ContactDetectionStatus = 'new' | 'update' | 'aligned';
@@ -472,13 +472,16 @@ export function buildCanonicalContactIndex(
 ): Map<string, WorkspaceContact> {
   const map = new Map<string, WorkspaceContact>();
   for (const c of contacts) {
-    const exact = normalizeRawEmail(c.email);
-    const canon = normalizeCanonicalEmail(c.email);
-    for (const key of [exact, canon]) {
-      if (!key) continue;
-      const prev = map.get(key);
-      if (!prev || (prev.source !== 'personal' && c.source === 'personal')) {
-        map.set(key, c);
+    const allEmails = getContactEmails(c);
+    for (const rawEmail of allEmails) {
+      const exact = normalizeRawEmail(rawEmail);
+      const canon = normalizeCanonicalEmail(rawEmail);
+      for (const key of [exact, canon]) {
+        if (!key) continue;
+        const prev = map.get(key);
+        if (!prev || (prev.source !== 'personal' && c.source === 'personal')) {
+          map.set(key, c);
+        }
       }
     }
   }

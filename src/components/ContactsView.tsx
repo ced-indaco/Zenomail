@@ -26,7 +26,13 @@ import {
   parseCsvContacts,
   parseVcfContacts,
 } from '../lib/contactImporter';
-import { createContact, deleteContact, WorkspaceContact } from '../lib/workspaceApis';
+import {
+  createContact,
+  deleteContact,
+  getContactEmails,
+  getContactPhones,
+  WorkspaceContact,
+} from '../lib/workspaceApis';
 import { listThreads, ThreadSummary, WorkspaceAuthError } from '../lib/gmailApi';
 import { normalizeEmailKey, PRESENCE_META, ZenoPresenceStatus } from '../lib/presenceService';
 import { normalizeCanonicalEmail, normalizeRawEmail } from '../lib/contactDetection';
@@ -103,20 +109,26 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [mutating, setMutating] = useState(false);
 
   const selectedEmail = (selected?.email || '').trim();
+  const selectedAllEmails = getContactEmails(selected);
+  const selectedAllEmailsKey = selectedAllEmails.map((e) => e.toLowerCase()).join('|');
 
   const fetchRecentContactThreads = useCallback(
-    async (contactEmail: string, signal?: AbortSignal) => {
-      const cleanEmail = contactEmail.trim();
-      if (!cleanEmail) {
+    async (contactEmails: string | string[], signal?: AbortSignal) => {
+      const list = (Array.isArray(contactEmails) ? contactEmails : [contactEmails])
+        .map((e) => e.trim())
+        .filter(Boolean);
+      const unique = Array.from(new Set(list.map((e) => e.toLowerCase()))).slice(0, 6);
+      if (unique.length === 0) {
         setRecentThreads([]);
         setThreadsError(null);
         return;
       }
+      const queryExpr = unique.map((e) => `from:${e} OR to:${e}`).join(' OR ');
       setLoadingThreads(true);
       setThreadsError(null);
       try {
         const res = await listThreads(token, {
-          q: `(from:${cleanEmail} OR to:${cleanEmail})`,
+          q: `(${queryExpr})`,
           maxResults: 8,
           signal,
         });
@@ -144,23 +156,26 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   );
 
   useEffect(() => {
-    if (!selectedEmail) {
+    const queryEmails = selectedAllEmailsKey ? selectedAllEmailsKey.split('|') : [];
+    if (queryEmails.length === 0) {
       setRecentThreads([]);
       setThreadsError(null);
       setLoadingThreads(false);
       return;
     }
     const controller = new AbortController();
-    void fetchRecentContactThreads(selectedEmail, controller.signal);
+    void fetchRecentContactThreads(queryEmails, controller.signal);
     return () => {
       controller.abort();
     };
-  }, [selectedEmail, fetchRecentContactThreads]);
+  }, [selectedAllEmailsKey, fetchRecentContactThreads]);
 
   const existingEmailSet = useMemo(() => {
     const s = new Set<string>();
     for (const c of contacts) {
-      if (c.email) s.add(c.email.trim().toLowerCase());
+      for (const e of getContactEmails(c)) {
+        if (e) s.add(e.trim().toLowerCase());
+      }
     }
     return s;
   }, [contacts]);
@@ -170,9 +185,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     return contacts.filter((c) => {
       if (tab !== 'all' && c.source !== tab) return false;
       if (!q) return true;
+      const allEmails = getContactEmails(c);
+      const allPhones = getContactPhones(c);
       return (
         c.name.toLowerCase().includes(q) ||
-        c.email.toLowerCase().includes(q) ||
+        allEmails.some((e) => e.toLowerCase().includes(q)) ||
+        allPhones.some((p) => p.toLowerCase().includes(q)) ||
         (c.organization || '').toLowerCase().includes(q)
       );
     });
@@ -227,14 +245,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         match = contacts.find((c) => c.resourceName === targetRes);
       }
       if (!match && (targetEmailExact || targetEmailCanon)) {
-        match = contacts.find((c) => {
-          const exact = normalizeRawEmail(c.email);
-          const canon = normalizeCanonicalEmail(c.email);
-          return Boolean(
-            (targetEmailExact && exact === targetEmailExact) ||
-              (targetEmailCanon && canon === targetEmailCanon)
-          );
-        });
+        match = contacts.find((c) =>
+          getContactEmails(c).some((rawEmail) => {
+            const exact = normalizeRawEmail(rawEmail);
+            const canon = normalizeCanonicalEmail(rawEmail);
+            return Boolean(
+              (targetEmailExact && exact === targetEmailExact) ||
+                (targetEmailCanon && canon === targetEmailCanon)
+            );
+          })
+        );
       }
 
       if (match) {
@@ -419,7 +439,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setShowNew(true)}
+                  onClick={() => setEditTarget({ email: '', name: '' })}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3 text-xs font-semibold text-white"
                 >
                   <UserPlus className="h-4 w-4" />
@@ -498,7 +518,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => setShowNew(true)}
+              onClick={() => setEditTarget({ email: '', name: '' })}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F6CBD] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c5aa0]"
             >
               <UserPlus className="h-4 w-4" />
@@ -779,23 +799,39 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </div>
 
               <div className="mt-6 space-y-3 border-t border-slate-200 pt-5 text-sm dark:border-slate-800">
-                {selected.email && (
-                  <div className="flex items-center gap-3">
-                    <Mail className="h-4 w-4 text-slate-400" />
-                    <span className="text-slate-800 dark:text-slate-200">{selected.email}</span>
+                {getContactEmails(selected).length > 0 && (
+                  <div className="space-y-2">
+                    {getContactEmails(selected).map((addr, idx, arr) => (
+                      <div key={`sel-email-${addr.toLowerCase()}`} className="flex flex-wrap items-center gap-2.5">
+                        <Mail className="h-4 w-4 shrink-0 text-slate-400" />
+                        <span className="break-all text-slate-800 dark:text-slate-200">{addr}</span>
+                        {idx === 0 && arr.length > 1 && (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                            Primario
+                          </span>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
-                {selected.phone && (
-                  <div className="flex items-center gap-3">
-                    <Phone className="h-4 w-4 text-slate-400" />
-                    <span className="font-mono text-slate-800 dark:text-slate-200">
-                      {selected.phone}
-                    </span>
+                {getContactPhones(selected).length > 0 && (
+                  <div className="space-y-2">
+                    {getContactPhones(selected).map((num, idx, arr) => (
+                      <div key={`sel-phone-${num}`} className="flex flex-wrap items-center gap-2.5">
+                        <Phone className="h-4 w-4 shrink-0 text-slate-400" />
+                        <span className="font-mono text-slate-800 dark:text-slate-200">{num}</span>
+                        {idx === 0 && arr.length > 1 && (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#0F6CBD] dark:bg-sky-950/60 dark:text-[#479EF5]">
+                            Primario
+                          </span>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
                 {selected.organization && (
                   <div className="flex items-center gap-3">
-                    <Building2 className="h-4 w-4 text-slate-400" />
+                    <Building2 className="h-4 w-4 shrink-0 text-slate-400" />
                     <span className="text-slate-800 dark:text-slate-200">
                       {selected.organization}
                     </span>
@@ -834,11 +870,13 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       {onSearchInMail && (
                         <button
                           type="button"
-                          onClick={() =>
-                            onSearchInMail(
-                              `(from:${selected.email.trim()} OR to:${selected.email.trim()})`
-                            )
-                          }
+                          onClick={() => {
+                            const expr = selectedAllEmails
+                              .slice(0, 6)
+                              .map((e) => `from:${e.trim()} OR to:${e.trim()}`)
+                              .join(' OR ');
+                            if (expr) onSearchInMail(`(${expr})`);
+                          }}
                           className="text-[11px] font-semibold text-[#0F6CBD] hover:underline dark:text-[#479EF5]"
                         >
                           Vedi tutte in Posta
@@ -861,7 +899,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       <p>{threadsError}</p>
                       <button
                         type="button"
-                        onClick={() => void fetchRecentContactThreads(selected.email)}
+                        onClick={() => void fetchRecentContactThreads(selectedAllEmails)}
                         className="mt-1.5 font-semibold underline"
                       >
                         Riprova
@@ -875,9 +913,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     <div className="divide-y divide-slate-100 overflow-hidden rounded-lg border border-slate-200 bg-slate-50/40 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
                       {recentThreads.map((t) => {
                         const last = t.lastMessage;
-                        const contactLower = selected.email.trim().toLowerCase();
-                        const isFromContact =
-                          (last.fromEmail || '').trim().toLowerCase() === contactLower;
+                        const contactEmailSet = new Set(
+                          selectedAllEmails.map((e) => e.trim().toLowerCase())
+                        );
+                        const isFromContact = contactEmailSet.has(
+                          (last.fromEmail || '').trim().toLowerCase()
+                        );
                         const dateLabel = last.internalDate
                           ? new Date(last.internalDate).toLocaleDateString('it-IT', {
                               day: '2-digit',

@@ -552,25 +552,82 @@ export interface WorkspaceContact {
   givenName?: string;
   familyName?: string;
   email: string;
+  emails?: string[];
   phone?: string;
+  phones?: string[];
   organization?: string;
   jobTitle?: string;
   photoUrl?: string;
   source: 'personal' | 'directory';
 }
 
+/** Returns deduplicated, trimmed email addresses (case-insensitive) preserving order (primary first). */
+export function normalizeContactEmailList(
+  rawEmails?: Array<string | undefined | null>,
+  fallbackEmail?: string | null
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val?: string | null) => {
+    const clean = (val || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const e of rawEmails || []) push(e);
+  push(fallbackEmail);
+  return out;
+}
+
+/** Returns deduplicated, trimmed phone numbers (ignoring whitespace/punctuation dupes) preserving order (primary first). */
+export function normalizeContactPhoneList(
+  rawPhones?: Array<string | undefined | null>,
+  fallbackPhone?: string | null
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val?: string | null) => {
+    const clean = (val || '').trim();
+    if (!clean) return;
+    const key = clean.replace(/[\s().-]+/g, '').toLowerCase() || clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const p of rawPhones || []) push(p);
+  push(fallbackPhone);
+  return out;
+}
+
+/** Backward-compatible getter: returns all unique emails for a contact with primary email first. */
+export function getContactEmails(contact?: Partial<WorkspaceContact> | null): string[] {
+  if (!contact) return [];
+  return normalizeContactEmailList([contact.email, ...(contact.emails || [])], null);
+}
+
+/** Backward-compatible getter: returns all unique phone numbers for a contact with primary phone first. */
+export function getContactPhones(contact?: Partial<WorkspaceContact> | null): string[] {
+  if (!contact) return [];
+  return normalizeContactPhoneList([contact.phone, ...(contact.phones || [])], null);
+}
+
 interface RawPerson {
   resourceName: string;
   etag?: string;
   names?: { displayName?: string; givenName?: string; familyName?: string }[];
-  emailAddresses?: { value?: string }[];
-  phoneNumbers?: { value?: string }[];
+  emailAddresses?: { value?: string; type?: string }[];
+  phoneNumbers?: { value?: string; type?: string }[];
   organizations?: { name?: string; title?: string }[];
   photos?: { url?: string }[];
 }
 
 function mapRawPerson(p: RawPerson, source: 'personal' | 'directory'): WorkspaceContact | null {
-  const email = p.emailAddresses?.[0]?.value || '';
+  const emails = normalizeContactEmailList((p.emailAddresses || []).map((e) => e.value));
+  const phones = normalizeContactPhoneList((p.phoneNumbers || []).map((ph) => ph.value));
+  const email = emails[0] || '';
+  const phone = phones[0];
   const nameObj = p.names?.[0];
   const name =
     nameObj?.displayName ||
@@ -584,7 +641,9 @@ function mapRawPerson(p: RawPerson, source: 'personal' | 'directory'): Workspace
     givenName: nameObj?.givenName,
     familyName: nameObj?.familyName,
     email,
-    phone: p.phoneNumbers?.[0]?.value,
+    emails,
+    phone,
+    phones,
     organization: p.organizations?.[0]?.name,
     jobTitle: p.organizations?.[0]?.title,
     photoUrl: p.photos?.[0]?.url,
@@ -708,7 +767,9 @@ export interface ContactFormPayload {
   givenName: string;
   familyName: string;
   email: string;
+  emails?: string[];
   phone?: string;
+  phones?: string[];
   organization?: string;
   jobTitle?: string;
 }
@@ -717,10 +778,14 @@ export async function createContact(
   token: string,
   payload: ContactFormPayload
 ): Promise<WorkspaceContact> {
+  const emails = normalizeContactEmailList(payload.emails, payload.email);
+  const phones = normalizeContactPhoneList(payload.phones, payload.phone);
+  const primaryEmail = emails[0] || '';
+  const primaryPhone = phones[0];
   const body = {
     names: [{ givenName: payload.givenName, familyName: payload.familyName }],
-    emailAddresses: payload.email ? [{ value: payload.email }] : [],
-    phoneNumbers: payload.phone ? [{ value: payload.phone }] : [],
+    emailAddresses: emails.map((value) => ({ value })),
+    phoneNumbers: phones.map((value) => ({ value })),
     organizations:
       payload.organization || payload.jobTitle
         ? [{ name: payload.organization || '', title: payload.jobTitle || '' }]
@@ -738,11 +803,13 @@ export async function createContact(
     mapRawPerson(created, 'personal') || {
       resourceName: created.resourceName,
       etag: created.etag,
-      name: `${payload.givenName} ${payload.familyName}`.trim() || payload.email,
+      name: `${payload.givenName} ${payload.familyName}`.trim() || primaryEmail,
       givenName: payload.givenName,
       familyName: payload.familyName,
-      email: payload.email,
-      phone: payload.phone,
+      email: primaryEmail,
+      emails,
+      phone: primaryPhone,
+      phones,
       organization: payload.organization,
       jobTitle: payload.jobTitle,
       source: 'personal',
@@ -757,22 +824,47 @@ export async function updateContact(
   knownEtag?: string
 ): Promise<WorkspaceContact> {
   let etag = knownEtag;
+  let latestPerson: RawPerson | null = null;
   try {
     const latest = await googleApiFetch<RawPerson>(
       token,
       `https://people.googleapis.com/v1/${resourceName}?personFields=names,emailAddresses,phoneNumbers,organizations,photos`
     );
+    latestPerson = latest;
     if (latest.etag) etag = latest.etag;
   } catch (err) {
     if (err instanceof WorkspaceAuthError) throw err;
     if (!etag) throw err;
   }
 
+  const emails = normalizeContactEmailList(payload.emails, payload.email);
+  const phones = normalizeContactPhoneList(payload.phones, payload.phone);
+  const primaryEmail = emails[0] || '';
+  const primaryPhone = phones[0];
+
+  const existingEmailType = new Map<string, string>();
+  for (const e of latestPerson?.emailAddresses || []) {
+    const key = (e.value || '').trim().toLowerCase();
+    if (key && e.type) existingEmailType.set(key, e.type);
+  }
+  const existingPhoneType = new Map<string, string>();
+  for (const ph of latestPerson?.phoneNumbers || []) {
+    const key = (ph.value || '').trim().replace(/[\s().-]+/g, '').toLowerCase();
+    if (key && ph.type) existingPhoneType.set(key, ph.type);
+  }
+
   const body = {
     etag,
     names: [{ givenName: payload.givenName, familyName: payload.familyName }],
-    emailAddresses: payload.email ? [{ value: payload.email }] : [],
-    phoneNumbers: payload.phone ? [{ value: payload.phone }] : [],
+    emailAddresses: emails.map((value) => {
+      const type = existingEmailType.get(value.toLowerCase());
+      return type ? { value, type } : { value };
+    }),
+    phoneNumbers: phones.map((value) => {
+      const key = value.replace(/[\s().-]+/g, '').toLowerCase();
+      const type = existingPhoneType.get(key);
+      return type ? { value, type } : { value };
+    }),
     organizations:
       payload.organization || payload.jobTitle
         ? [{ name: payload.organization || '', title: payload.jobTitle || '' }]
@@ -792,11 +884,13 @@ export async function updateContact(
     mapRawPerson(updated, 'personal') || {
       resourceName: updated.resourceName || resourceName,
       etag: updated.etag,
-      name: `${payload.givenName} ${payload.familyName}`.trim() || payload.email,
+      name: `${payload.givenName} ${payload.familyName}`.trim() || primaryEmail,
       givenName: payload.givenName,
       familyName: payload.familyName,
-      email: payload.email,
-      phone: payload.phone,
+      email: primaryEmail,
+      emails,
+      phone: primaryPhone,
+      phones,
       organization: payload.organization,
       jobTitle: payload.jobTitle,
       source: 'personal',

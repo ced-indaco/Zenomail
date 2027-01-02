@@ -199,6 +199,7 @@ import {
   createGoogleDocWithContent,
   createTask,
   DriveFile,
+  getContactEmails,
   listDriveFiles,
   listTaskLists,
   loadZenoNotesFromDrive,
@@ -272,7 +273,11 @@ import {
   resolvePreferredReplySender,
 } from '../lib/senderOptions';
 import { loadSavedAccounts } from '../lib/workspaceAuth';
-import { ContactEditModal, ContactEditTarget } from './ContactEditModal';
+import {
+  ContactEditModal,
+  ContactEditTarget,
+  UnknownContactActionModal,
+} from './ContactEditModal';
 import { UserAvatar } from './UserAvatar';
 import { OsmMapModal } from './OsmMapModal';
 import { IcsInviteCard } from './IcsInviteCard';
@@ -4628,7 +4633,15 @@ export const MailView: React.FC<MailViewProps> = ({
   const mergedContacts = useMemo(() => {
     const overrides = Object.values(optimisticContactsByKey);
     if (overrides.length === 0) return contacts;
-    return [...overrides, ...contacts];
+    const seenRes = new Set<string>();
+    const out: WorkspaceContact[] = [];
+    for (const c of [...overrides, ...contacts]) {
+      const key = c.resourceName || `${c.source}:${(c.email || '').toLowerCase()}`;
+      if (seenRes.has(key)) continue;
+      seenRes.add(key);
+      out.push(c);
+    }
+    return out;
   }, [contacts, optimisticContactsByKey]);
 
   const contactByEmail = useMemo(() => {
@@ -8127,6 +8140,12 @@ export const MailView: React.FC<MailViewProps> = ({
     };
   }, [contextMenu]);
 
+  const [unknownContactActionTarget, setUnknownContactActionTarget] = useState<{
+    email: string;
+    displayName: string;
+    proposal: DetectedContactProposal;
+  } | null>(null);
+
   const toPrintableMsgForReader = (msg: ParsedMessage) => ({
     subject: msg.subject,
     fromName: msg.fromName,
@@ -9628,9 +9647,13 @@ export const MailView: React.FC<MailViewProps> = ({
                         key={`unknown:${entry.email}`}
                         type="button"
                         onClick={() =>
-                          openQuickContactEdit(entry.email, entry.displayName, entry.proposal)
+                          setUnknownContactActionTarget({
+                            email: entry.email,
+                            displayName: entry.displayName,
+                            proposal: entry.proposal,
+                          })
                         }
-                        title={`Salva ${displayLabel} in Google Contacts${roleHint ? ` · ${roleHint}` : ''} (${entry.email})`}
+                        title={`Salva nuovo o aggiungi a contatto esistente${roleHint ? ` · ${roleHint}` : ''} (${entry.email})`}
                         className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-400/80 bg-white/60 px-2.5 py-1.5 text-left text-slate-700 transition-colors hover:border-[#0F6CBD] hover:bg-sky-50/80 hover:text-[#0F6CBD] motion-reduce:transition-none dark:border-slate-600 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:border-[#479EF5] dark:hover:bg-sky-950/40 dark:hover:text-[#479EF5]"
                       >
                         <UserPlus className="h-3.5 w-3.5 shrink-0 opacity-85" />
@@ -15232,12 +15255,47 @@ export const MailView: React.FC<MailViewProps> = ({
         target={contactEditTarget}
         onClose={() => setContactEditTarget(null)}
         onSaved={async (saved) => {
-          const key = (saved.email || '').trim().toLowerCase();
-          if (key) {
-            setOptimisticContactsByKey((prev) => ({
-              ...prev,
-              [key]: saved,
-            }));
+          const allSavedEmails = getContactEmails(saved);
+          if (allSavedEmails.length > 0) {
+            setOptimisticContactsByKey((prev) => {
+              const next = { ...prev };
+              for (const addr of allSavedEmails) {
+                next[addr.toLowerCase()] = saved;
+              }
+              return next;
+            });
+          }
+          await onContactsChanged?.();
+        }}
+        onAuthExpired={onAuthExpired}
+        onNotify={onNotify}
+      />
+
+      <UnknownContactActionModal
+        open={unknownContactActionTarget !== null}
+        token={token}
+        email={unknownContactActionTarget?.email || ''}
+        displayName={unknownContactActionTarget?.displayName}
+        contacts={mergedContacts}
+        onClose={() => setUnknownContactActionTarget(null)}
+        onCreateNew={() => {
+          if (!unknownContactActionTarget) return;
+          openQuickContactEdit(
+            unknownContactActionTarget.email,
+            unknownContactActionTarget.displayName,
+            unknownContactActionTarget.proposal
+          );
+        }}
+        onSaved={async (saved) => {
+          const allSavedEmails = getContactEmails(saved);
+          if (allSavedEmails.length > 0) {
+            setOptimisticContactsByKey((prev) => {
+              const next = { ...prev };
+              for (const addr of allSavedEmails) {
+                next[addr.toLowerCase()] = saved;
+              }
+              return next;
+            });
           }
           await onContactsChanged?.();
         }}
