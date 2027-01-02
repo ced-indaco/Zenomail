@@ -8,9 +8,10 @@ export interface ZenoReleaseInfo {
 
 export const ZENO_RELEASE_INFO: ZenoReleaseInfo = {
   appName: 'Zeno Mail',
-  version: '2.5.3',
-  updatedAtIso: '2027-01-01T15:44:00.000Z',
+  version: '2.5.4',
+  updatedAtIso: '2027-01-02T09:40:00.000Z',
   changes: [
+    'v2.5.4: introdotta la funzione di disegno inline nella composizione email e aggiornata la sezione Contatti con ultime email scambiate e Contesto relazionale (documenti/allegati con azioni Download, Drive, Drive & Converti per non-PDF e anteprima diretta dei PDF, oltre a progetti, note, attività, follow-up e appuntamenti consultabili in popup senza perdere selezione, ricerca o filtri).',
     'PeopleView: idratazione locale resiliente degli allegati in Contesto conversazione (findThreadInLocalMailCache + fetch on-demand limitato sulla conversazione selezionata) e spunte azzurre coerenti sull\'ultimo messaggio inviato.',
     'MailView: invalidazione immediata delle categorie secondarie su avanzamento historyId per azzerare il ritardo di circa 1 minuto sui contatori non letti.',
     'Avatar account: risoluzione multi-sorgente con recupero live del profilo (people/me e userinfo), filtro delle sagome predefinite Google e protezione da sovrascrittura in workspaceAuth.ts.',
