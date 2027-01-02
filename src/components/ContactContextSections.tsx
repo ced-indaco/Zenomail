@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   CalendarDays,
   CheckCircle2,
   ChevronDown,
@@ -8,6 +9,7 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   FolderKanban,
   HardDriveUpload,
@@ -22,6 +24,11 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import {
+  AttachmentPreviewModal,
+  PreviewAttachmentItem,
+} from './AttachmentPreviewModal';
+import { InlineAttachmentViewer } from './InlineAttachmentViewer';
 import {
   downloadAttachment,
   EmailAttachment,
@@ -2847,11 +2854,19 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
   const targetAttId = (target?.highlightAttachmentId || '').trim();
   const targetFilenameNorm = (target?.highlightFilename || '').trim().toLowerCase();
 
-  // Close with ESC
+  // Close with ESC (layered: fullscreen PDF -> inline PDF -> ContactThreadModal)
   useEffect(() => {
     if (!target) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('[data-zeno-pdf-fullscreen="1"]')) {
+          return;
+        }
+        if (document.querySelector('[data-zeno-pdf-inline="1"]')) {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('zeno-close-contact-pdf-preview'));
+          return;
+        }
         e.preventDefault();
         onClose();
       }
@@ -3024,6 +3039,64 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [target, targetThreadId, targetAttId, targetFilenameNorm, messages, expandedMsgIds]);
 
+  const [pdfPreviewItem, setPdfPreviewItem] = useState<PreviewAttachmentItem | null>(null);
+  const [pdfFullscreenOpen, setPdfFullscreenOpen] = useState(false);
+  const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
+
+  const closePdfPreview = useCallback(() => {
+    setPdfFullscreenOpen(false);
+    setPdfPreviewItem(null);
+    setPdfPreviewError(null);
+  }, []);
+
+  useEffect(() => {
+    closePdfPreview();
+  }, [target, targetThreadId, closePdfPreview]);
+
+  useEffect(() => {
+    const onCloseInlinePdf = () => {
+      closePdfPreview();
+    };
+    window.addEventListener('zeno-close-contact-pdf-preview', onCloseInlinePdf);
+    return () =>
+      window.removeEventListener('zeno-close-contact-pdf-preview', onCloseInlinePdf);
+  }, [closePdfPreview]);
+
+  const openPdfPreview = (
+    msgId: string,
+    att: EmailAttachment,
+    displayName: string,
+    fbKey: string
+  ) => {
+    if (!isPdfAttachment(att)) return;
+    setPdfPreviewError(null);
+    setPdfFullscreenOpen(false);
+    let cachedBlobPromise: Promise<Blob> | null = null;
+    const loadBlob = () => {
+      if (!cachedBlobPromise) {
+        cachedBlobPromise = downloadAttachment(token, msgId, {
+          ...att,
+          filename: displayName,
+          mimeType: 'application/pdf',
+        }).catch((err) => {
+          cachedBlobPromise = null;
+          if (err instanceof WorkspaceAuthError) {
+            onAuthExpired();
+          }
+          throw err;
+        });
+      }
+      return cachedBlobPromise;
+    };
+    setPdfPreviewItem({
+      id: fbKey,
+      filename: displayName,
+      mimeType: 'application/pdf',
+      size: att.size,
+      loadBlob,
+    });
+  };
+
   const handleAttachmentAction = async (
     action: 'download' | 'drive' | 'convert',
     msgId: string,
@@ -3125,17 +3198,21 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
     'Conversazione email';
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 backdrop-blur-[2px] sm:p-6 dark:bg-black/65"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={modalTitle}
-    >
+    <>
       <div
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
-        onClick={(e) => e.stopPropagation()}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 backdrop-blur-[2px] sm:p-6 dark:bg-black/65"
+        onClick={() => {
+          if (!pdfFullscreenOpen) onClose();
+        }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={modalTitle}
+        data-zeno-pdf-inline={pdfPreviewItem ? '1' : undefined}
       >
+        <div
+          className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          onClick={(e) => e.stopPropagation()}
+        >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3.5 sm:px-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="min-w-0 flex-1">
@@ -3200,15 +3277,50 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
               Nessun contenuto disponibile per questa conversazione.
             </p>
           ) : (
-            <div className="space-y-3">
-              {loading && (
-                <div className="flex items-center gap-2 rounded-lg border border-sky-100 bg-sky-50/70 px-3 py-1.5 text-[11px] text-[#0F6CBD] dark:border-sky-900/40 dark:bg-sky-950/30 dark:text-[#479EF5]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Aggiornamento corpo e allegati in corso…
+            <>
+              {pdfPreviewItem && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={closePdfPreview}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      Torna alla mail
+                    </button>
+                    <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Anteprima PDF · {pdfPreviewItem.filename}
+                    </span>
+                  </div>
+                  {pdfPreviewError && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300">
+                      {pdfPreviewError}
+                    </div>
+                  )}
+                  <InlineAttachmentViewer
+                    items={[pdfPreviewItem]}
+                    index={0}
+                    onChangeIndex={() => {}}
+                    onClose={closePdfPreview}
+                    onExpandFullscreen={() => setPdfFullscreenOpen(true)}
+                    onError={(msg) => {
+                      setPdfPreviewError(msg);
+                      onNotify?.(msg, 'error');
+                    }}
+                  />
                 </div>
               )}
 
-              {messages.map((msg) => {
+              <div className={pdfPreviewItem ? 'hidden' : 'space-y-3'}>
+                {loading && (
+                  <div className="flex items-center gap-2 rounded-lg border border-sky-100 bg-sky-50/70 px-3 py-1.5 text-[11px] text-[#0F6CBD] dark:border-sky-900/40 dark:bg-sky-950/30 dark:text-[#479EF5]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Aggiornamento corpo e allegati in corso…
+                  </div>
+                )}
+
+                {messages.map((msg) => {
                 const isOpen = Boolean(expandedMsgIds[msg.id]);
                 const directAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
                 const rawAtts = extractAttachmentsFromRawParts(
@@ -3339,6 +3451,26 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
                                       </div>
 
                                       <div className="flex flex-wrap items-center gap-1.5">
+                                        {isPdfAttachment(att) && (
+                                          <button
+                                            type="button"
+                                            disabled={!canDownload}
+                                            onClick={() =>
+                                              openPdfPreview(
+                                                msg.id,
+                                                att,
+                                                displayName,
+                                                fbKey
+                                              )
+                                            }
+                                            title="Anteprima diretta PDF in Zeno"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-[#0F6CBD] transition-colors hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-[#479EF5] dark:hover:bg-sky-950"
+                                          >
+                                            <Eye className="h-3 w-3" />
+                                            Anteprima
+                                          </button>
+                                        )}
+
                                         <button
                                           type="button"
                                           disabled={!canDownload || isBusy}
@@ -3443,10 +3575,26 @@ export const ContactThreadModal: React.FC<ContactThreadModalProps> = ({
                   </div>
                 );
               })}
-            </div>
+              </div>
+            </>
           )}
         </div>
       </div>
     </div>
+
+    {pdfFullscreenOpen && pdfPreviewItem && (
+      <div data-zeno-pdf-fullscreen="1">
+        <AttachmentPreviewModal
+          items={[pdfPreviewItem]}
+          initialIndex={0}
+          onClose={() => setPdfFullscreenOpen(false)}
+          onError={(msg) => {
+            setPdfPreviewError(msg);
+            onNotify?.(msg, 'error');
+          }}
+        />
+      </div>
+    )}
+    </>
   );
 };
